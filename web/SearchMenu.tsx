@@ -4,31 +4,29 @@ import { createPortal } from 'react-dom';
 import { CaretUpDown, Check, MagnifyingGlass } from '@phosphor-icons/react';
 import { usePlacement, type AppMenuOption } from './AppMenu';
 
-type SearchMenuProps = {
+type Common = {
   label: string;
-  value: string;
   options: AppMenuOption[];
-  onChange: (value: string) => void;
   placeholder: string;
   empty: string;
   disabled?: boolean;
   /** Options kept on top whatever is typed, such as "automatic". */
   pinned?: number;
+  /** What the trigger says with nothing chosen. */
+  none?: string;
 };
+type Single = Common & { multiple?: false; value: string; onChange: (value: string) => void };
+/** Several values: a click ticks or unticks one and the list stays open. */
+type Multiple = Common & { multiple: true; value: string[]; onChange: (value: string[]) => void };
+type SearchMenuProps = Single | Multiple;
 
 const fold = (text: string) => text.toLowerCase().replace(/[\s._-]+/g, '');
 
 /** A listbox picker with a filter field, for lists too long to scroll through. */
-export function SearchMenu({
-  label,
-  value,
-  options,
-  onChange,
-  placeholder,
-  empty,
-  disabled = false,
-  pinned = 0,
-}: SearchMenuProps) {
+export function SearchMenu(props: SearchMenuProps) {
+  const { label, options, placeholder, empty, disabled = false, pinned = 0, none = '' } = props;
+  const selected = props.multiple ? props.value : [props.value];
+  const isOn = (option: AppMenuOption) => selected.includes(option.value);
   const id = useId().replace(/:/g, '');
   const listId = `search-menu-${id}`;
   const root = useRef<HTMLDivElement>(null);
@@ -58,7 +56,7 @@ export function SearchMenu({
     setActive(
       Math.max(
         0,
-        options.findIndex((option) => option.value === value),
+        options.findIndex((option) => isOn(option)),
       ),
     );
     setOpen(true);
@@ -69,7 +67,15 @@ export function SearchMenu({
   };
   const choose = (option: AppMenuOption | undefined) => {
     if (!option) return;
-    if (option.value !== value) onChange(option.value);
+    if (props.multiple) {
+      props.onChange(
+        isOn(option)
+          ? props.value.filter((item) => item !== option.value)
+          : [...props.value, option.value],
+      );
+      return;
+    }
+    if (option.value !== props.value) props.onChange(option.value);
     close();
   };
 
@@ -116,7 +122,11 @@ export function SearchMenu({
     }
   };
 
-  const current = options.find((option) => option.value === value);
+  const shownLabel = props.multiple
+    ? props.value
+        .map((item) => options.find((option) => option.value === item)?.label ?? item)
+        .join(' / ') || none
+    : (options.find((option) => option.value === props.value)?.label ?? props.value);
   return (
     <div className="search-menu" ref={root}>
       <button
@@ -124,7 +134,7 @@ export function SearchMenu({
         type="button"
         className="ctl search-menu-trigger"
         aria-label={label}
-        title={current?.label ?? value}
+        title={shownLabel}
         aria-haspopup="listbox"
         aria-expanded={open}
         disabled={disabled}
@@ -136,7 +146,7 @@ export function SearchMenu({
           }
         }}
       >
-        <span>{current?.label ?? value}</span>
+        <span className={shownLabel === none ? 'none' : ''}>{shownLabel}</span>
         <CaretUpDown size={12} aria-hidden="true" />
       </button>
       {open &&
@@ -173,6 +183,7 @@ export function SearchMenu({
               className="search-menu-list"
               role="listbox"
               aria-label={label}
+              aria-multiselectable={props.multiple || undefined}
             >
               {shown.length ? (
                 shown.map((option, index) => (
@@ -180,7 +191,7 @@ export function SearchMenu({
                     key={option.value}
                     id={`${listId}-${index}`}
                     role="option"
-                    aria-selected={option.value === value}
+                    aria-selected={isOn(option)}
                     className={[
                       'search-menu-option',
                       index === active ? 'active' : '',
@@ -197,7 +208,7 @@ export function SearchMenu({
                     onClick={() => choose(option)}
                   >
                     <span>{option.label}</span>
-                    {option.value === value && <Check size={12} weight="bold" aria-hidden="true" />}
+                    {isOn(option) && <Check size={12} weight="bold" aria-hidden="true" />}
                   </div>
                 ))
               ) : (

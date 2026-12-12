@@ -65,7 +65,11 @@ test('serves the overview and refuses line actions while monitoring is off', asy
   expect(state.enabled).toBe(false);
   expect(state.reason).toContain('Admin Key');
   expect(state.providers).toEqual([]);
-  expect(state.recent).toEqual([]);
+  expect(await (await api('lines/checks?line=acme/m1')).json()).toEqual({
+    checks: [],
+    more: false,
+    total: 0,
+  });
   expect(state.config).toEqual({
     port: 0,
     gateway: 'http://127.0.0.1:9',
@@ -82,6 +86,7 @@ test('serves the overview and refuses line actions while monitoring is off', asy
     ['lines/check', { line: 'acme/m1' }],
     ['lines/check', { lines: ['acme/m1'] }],
     ['lines/config', { line: 'acme/m1', always: true }],
+    ['providers/config', { id: 'acme', hidden: true }],
   ] as const) {
     const response = await api(path, { method: 'POST', body: JSON.stringify(body) });
     expect(response.status).toBe(409);

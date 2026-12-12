@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import {
   ArrowClockwise,
@@ -6,25 +7,32 @@ import {
   Check,
   CircleNotch,
   ClockCounterClockwise,
+  Eye,
+  EyeSlash,
   Gear,
   Info,
   Moon,
   Monitor,
   Play,
+  Plus,
   Sun,
   WarningCircle,
   X,
 } from '@phosphor-icons/react';
 import {
+  checkOutcome,
   mergeSlots,
+  type CheckPage,
+  type CheckTrigger,
+  type HiddenReason,
   type LineCheck,
+  type LineMetrics,
   type ModelView,
   type PageState,
   type SlotState,
   type UptimeSlot,
 } from '../src/monitor-types';
 import { embedded, pluginOptions, subscribeTheme } from './magpie';
-import { AppMenu } from './AppMenu';
 import { SearchMenu } from './SearchMenu';
 import { localeFor, type Locale } from './locale';
 import './vendor/magpie-ui.css';
@@ -68,8 +76,6 @@ let language: Locale = 'zh-Hans';
 const tr = (zh: string, en: string) => (language === 'en' ? en : zh);
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
-const sameRef = (a: string | null | undefined, b: string | null | undefined) =>
-  Boolean(a && b && normalize(a) === normalize(b));
 const normalize = (id: string) =>
   id.trim().toLowerCase().replace(/[._]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
 
@@ -97,6 +103,10 @@ function ago(value: string | null | undefined) {
 const clock = (value: string | null | undefined) =>
   value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : '';
 
+const seconds = (ms: number) =>
+  ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
+const share = (value: number) => `${Math.round(value * 100)}%`;
+
 function decisionLabel(check: Pick<LineCheck, 'decision' | 'ok'>) {
   if (check.ok) return tr('指纹相符', 'Matches');
   switch (check.decision) {
@@ -108,30 +118,58 @@ function decisionLabel(check: Pick<LineCheck, 'decision' | 'ok'>) {
       return tr('无法评分', 'Unscorable');
     case 'not_model':
       return tr('不像任何参考模型', 'Not a known model');
+    case 'uncertain':
+      return tr('置信度低，重试', 'Unsure, retried');
     case 'route_mismatch':
-      return tr('路由不符', 'Route mismatch');
+      return tr('路由不符，重试', 'Misrouted, retried');
     case 'unknown_model':
-      return tr('参考库无此模型', 'Not in the reference');
+      return tr('没有目标指纹', 'No fingerprint set');
     case 'busy':
       return tr('正在检测', 'Checking');
     default:
-      return tr('检测出错', 'Check failed');
+      return tr('探针出错', 'Probe failed');
   }
 }
 
-type Tone = 'green' | 'amber' | 'red' | 'blue' | 'muted';
+const triggerLabel = (trigger: CheckTrigger | undefined) =>
+  trigger === 'manual'
+    ? tr('手动', 'By hand')
+    : trigger === 'anomaly'
+      ? tr('指标异动', 'Anomaly')
+      : trigger === 'retest'
+        ? tr('隔离复测', 'Retest')
+        : trigger === 'periodic'
+          ? tr('定时', 'Scheduled')
+          : trigger === 'config'
+            ? tr('改了指纹', 'Fingerprint changed')
+            : '—';
+
+const hiddenLabel = (reason: HiddenReason) =>
+  reason === 'manual'
+    ? tr('手动隐藏', 'Hidden by hand')
+    : reason === 'provider'
+      ? tr('provider 已隐藏', 'Provider hidden')
+      : reason === 'undetectable'
+        ? tr('无法检测（Magpie 内部决策模型）', 'Cannot be checked (Magpie’s decision model)')
+        : reason === 'missing'
+          ? tr('Magpie 中已不存在', 'Gone from Magpie')
+          : reason === 'off'
+            ? tr('provider 已关闭', 'Provider is off')
+            : tr('7 天未使用', 'Unused for 7 days');
+
+type Tone = 'green' | 'amber' | 'red' | 'blue' | 'muted' | 'black';
 
 function rowStatus(row: ModelView): { tone: Tone; label: string } {
   if (row.checking) return { tone: 'blue', label: tr('检测中', 'Checking') };
   if (row.queued) return { tone: 'blue', label: tr('排队中', 'Queued') };
-  if (row.incident) return { tone: 'red', label: tr('已隔离', 'Quarantined') };
-  if (!row.judgeable) return { tone: 'muted', label: tr('无对应指纹', 'No reference') };
+  if (row.incident) return { tone: 'black', label: tr('已隔离', 'Quarantined') };
+  if (!row.judgeable) return { tone: 'muted', label: tr('未设目标指纹', 'No fingerprint') };
   const check = row.check;
   if (!check) return { tone: 'muted', label: tr('未检测', 'Not checked') };
-  if (check.ok) return { tone: 'green', label: tr('指纹相符', 'Matches') };
-  if (check.decision === 'error' || check.decision === 'busy')
-    return { tone: 'amber', label: tr('检测出错', 'Check failed') };
-  return { tone: 'amber', label: tr('不符（未隔离）', 'Mismatch (kept on)') };
+  const outcome = checkOutcome(check);
+  if (outcome === 'pass') return { tone: 'green', label: tr('指纹相符', 'Matches') };
+  if (outcome === 'inconclusive') return { tone: 'amber', label: decisionLabel(check) };
+  return { tone: 'black', label: tr('不符（未隔离）', 'Mismatch (kept on)') };
 }
 
 function Badge({ tone, children }: { tone: Tone; children: React.ReactNode }) {
@@ -142,56 +180,114 @@ const slotLabel = (state: SlotState) =>
   state === 'up'
     ? tr('正常', 'Up')
     : state === 'degraded'
-      ? tr('有异常', 'Degraded')
+      ? tr('指标波动', 'Degraded')
       : state === 'down'
-        ? tr('已隔离', 'Quarantined')
-        : tr('无数据', 'No data');
+        ? tr('接口报错', 'Failing')
+        : state === 'mismatch'
+          ? tr('指纹不符 / 已隔离', 'Mismatch / quarantined')
+          : tr('无请求', 'No traffic');
 
-function slotTitle(slot: UptimeSlot) {
+function SlotTip({ slot }: { slot: UptimeSlot }) {
   const from = new Date(slot.from);
   const to = new Date(slot.to);
   const day = from.toLocaleDateString(undefined, { month: 'numeric', day: 'numeric' });
   const time = (value: Date) =>
     value.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
-  const checks = slot.checks
-    ? tr(` · ${slot.checks} 次检测`, ` · ${slot.checks} check${slot.checks === 1 ? '' : 's'}`)
-    : '';
-  return `${day} ${time(from)}–${time(to)} · ${slotLabel(slot.state)}${checks}`;
+  const lines: string[] = [];
+  if (slot.tries || slot.canceled)
+    lines.push(
+      tr(
+        `请求 ${slot.tries} · 失败 ${slot.failed}${slot.canceled ? ` · 取消 ${slot.canceled}` : ''}`,
+        `${slot.tries} tries · ${slot.failed} failed${slot.canceled ? ` · ${slot.canceled} canceled` : ''}`,
+      ),
+    );
+  if (slot.ownTries)
+    lines.push(
+      tr(
+        `探针请求 ${slot.ownTries} · 失败 ${slot.ownFailed}`,
+        `${slot.ownTries} probe tries · ${slot.ownFailed} failed`,
+      ),
+    );
+  const figures = [
+    slot.ttft !== null ? tr(`首字 ${seconds(slot.ttft)}`, `first token ${seconds(slot.ttft)}`) : '',
+    slot.speed !== null ? `${slot.speed.toFixed(1)} tok/s` : '',
+    slot.hitRate !== null ? tr(`缓存 ${share(slot.hitRate)}`, `cache ${share(slot.hitRate)}`) : '',
+  ].filter(Boolean);
+  if (figures.length) lines.push(figures.join(' · '));
+  if (slot.checks)
+    lines.push(
+      tr(
+        `检测 ${slot.checks} 次：相符 ${slot.passed} · 不符 ${slot.mismatched}`,
+        `${slot.checks} checks: ${slot.passed} matched · ${slot.mismatched} mismatched`,
+      ),
+    );
+  if (slot.quarantined) lines.push(tr('这段时间处于隔离中', 'Quarantined in this span'));
+  return (
+    <>
+      <strong>
+        {day} {time(from)}–{time(to)}
+        <span className={`tip-state ${slot.state}`}>{slotLabel(slot.state)}</span>
+      </strong>
+      {lines.map((line) => (
+        <span key={line}>{line}</span>
+      ))}
+      {slot.anomalies.map((item) => (
+        <span key={item} className="tip-anomaly">
+          {item}
+        </span>
+      ))}
+    </>
+  );
 }
 
-function Uptime({
-  value,
-  slots,
-  since,
-}: {
-  value: number | null;
-  slots: UptimeSlot[];
-  since?: string | null;
-}) {
+/** A hover card for the strip: Magpie's frame shows no native title tooltips. */
+function Uptime({ value, slots }: { value: number | null; slots: UptimeSlot[] }) {
+  const [hover, setHover] = useState<{ index: number; rect: DOMRect } | null>(null);
+  const tip = useRef<HTMLDivElement>(null);
+  const [place, setPlace] = useState<{ left: number; top: number } | null>(null);
+  useLayoutEffect(() => {
+    if (!hover || !tip.current) return setPlace(null);
+    const width = tip.current.offsetWidth;
+    const height = tip.current.offsetHeight;
+    const center = hover.rect.left + hover.rect.width / 2;
+    const left = Math.max(8, Math.min(center - width / 2, window.innerWidth - width - 8));
+    const above = hover.rect.top - height - 8;
+    setPlace({ left, top: above >= 8 ? above : hover.rect.bottom + 8 });
+  }, [hover]);
   const percent = value === null ? null : value * 100;
   const tone: Tone =
     percent === null ? 'muted' : percent >= 99.5 ? 'green' : percent >= 95 ? 'amber' : 'red';
-  const title =
-    percent === null
-      ? tr('还没有真正判定过的检测', 'No verdict yet')
-      : since
-        ? tr(
-            `近 7 天（自 ${clock(since)} 首次检测起）未被隔离的时间占比`,
-            `Share of the last 7 days (since the first check, ${clock(since)}) not quarantined`,
-          )
-        : tr('近 7 天未被隔离的时间占比', 'Share of the last 7 days not quarantined');
+  const slot = hover ? slots[hover.index] : null;
   return (
-    <div className="uptime">
+    <div className="uptime" onMouseLeave={() => setHover(null)}>
       <div className="uptime-bars" role="img" aria-label={tr('近 7 天状态', 'Last 7 days')}>
-        {slots.map((slot) => (
-          <i key={slot.from} className={slot.state} title={slotTitle(slot)} />
+        {slots.map((item, index) => (
+          <i
+            key={item.from}
+            className={`${item.state} ${hover?.index === index ? 'hover' : ''}`}
+            onMouseEnter={(event) =>
+              setHover({ index, rect: event.currentTarget.getBoundingClientRect() })
+            }
+          />
         ))}
       </div>
-      <b className={tone} title={title}>
+      <b className={tone}>
         {percent === null
           ? '—'
           : `${percent >= 100 ? '100' : percent <= 0 ? '0' : percent.toFixed(2)}%`}
       </b>
+      {slot &&
+        createPortal(
+          <div
+            ref={tip}
+            className="slot-tip"
+            role="tooltip"
+            style={place ? { left: place.left, top: place.top } : { visibility: 'hidden' }}
+          >
+            <SlotTip slot={slot} />
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
@@ -227,14 +323,35 @@ function Toggle({
 const percentText = (value: number | null | undefined) =>
   typeof value === 'number' ? ` ${Math.round(value * 100)}%` : '';
 
-type Row = ModelView & { providerName: string; providerOff: boolean };
+function metricsText(label: string, metrics: LineMetrics) {
+  if (!metrics.tries && !metrics.canceled) return '';
+  return [
+    label,
+    tr(`请求 ${metrics.tries}`, `${metrics.tries} tries`),
+    metrics.failed ? tr(`失败 ${metrics.failed}`, `${metrics.failed} failed`) : '',
+    metrics.ttft !== null
+      ? tr(`首字 ${seconds(metrics.ttft)}`, `first token ${seconds(metrics.ttft)}`)
+      : '',
+    metrics.speed !== null ? `${metrics.speed.toFixed(1)} tok/s` : '',
+    metrics.hitRate !== null
+      ? tr(`缓存 ${share(metrics.hitRate)}`, `cache ${share(metrics.hitRate)}`)
+      : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+type Row = ModelView & { providerName: string; providerOff: boolean; providerHidden: boolean };
 type View = 'provider' | 'claimed' | 'fingerprint';
 interface Group {
   key: string;
+  /** The provider's id, in the provider view. */
+  provider?: string;
   title: string;
   sub: string;
   off: boolean;
   missing: boolean;
+  hidden: boolean;
   uptime: number | null;
   slots: UptimeSlot[];
   rows: Row[];
@@ -245,11 +362,11 @@ const average = (values: (number | null)[]) => {
   return known.length ? known.reduce((sum, value) => sum + value, 0) / known.length : null;
 };
 
-function groupsOf(state: PageState, view: View, query: string, showOff: boolean) {
+function groupsOf(state: PageState, view: View, query: string, hidden: boolean) {
   const needle = query.trim().toLowerCase();
   const matches = (row: Row) =>
     !needle ||
-    [row.provider, row.providerName, row.model, row.claims || '', row.autoClaims || '']
+    [row.provider, row.providerName, row.model, ...row.expected]
       .join(' ')
       .toLowerCase()
       .includes(needle);
@@ -258,72 +375,73 @@ function groupsOf(state: PageState, view: View, query: string, showOff: boolean)
       ...model,
       providerName: provider.name,
       providerOff: provider.off,
+      providerHidden: provider.hidden,
     })),
   );
-  let hidden = 0;
-  const visible = rows.filter((row) => {
-    if (!matches(row)) return false;
-    if (row.providerOff && !showOff && !row.incident) {
-      hidden++;
-      return false;
-    }
-    return true;
-  });
+  const picked = rows.filter((row) => Boolean(row.hidden) === hidden && matches(row));
   const groups = new Map<string, Group>();
-  const names = new Map(state.references.map((reference) => [reference.id, reference.name]));
-  for (const row of visible) {
-    const key =
-      view === 'provider'
-        ? `provider:${row.provider}`
+  const blank = (key: string, title: string, sub = ''): Group => ({
+    key,
+    title,
+    sub,
+    off: false,
+    missing: false,
+    hidden: false,
+    uptime: null,
+    slots: [],
+    rows: [],
+  });
+  for (const row of picked) {
+    const keys: [string, () => Group][] =
+      view === 'provider' || hidden
+        ? [
+            [
+              `provider:${row.provider}`,
+              () => {
+                const provider = state.providers.find((item) => item.id === row.provider);
+                return {
+                  ...blank(
+                    `provider:${row.provider}`,
+                    row.providerName,
+                    row.providerName !== row.provider ? row.provider : '',
+                  ),
+                  provider: row.provider,
+                  off: Boolean(provider?.off),
+                  missing: Boolean(provider?.missing),
+                  hidden: Boolean(provider?.hidden),
+                  uptime: hidden ? null : (provider?.uptime ?? null),
+                  slots: hidden ? [] : (provider?.slots ?? []),
+                };
+              },
+            ],
+          ]
         : view === 'claimed'
-          ? `claimed:${normalize(row.model)}`
-          : `fingerprint:${row.claims || ''}`;
-    let group = groups.get(key);
-    if (!group) {
-      const provider = state.providers.find((item) => item.id === row.provider);
-      group =
-        view === 'provider'
-          ? {
-              key,
-              title: row.providerName,
-              sub: row.providerName !== row.provider ? row.provider : '',
-              off: Boolean(provider?.off),
-              missing: Boolean(provider?.missing),
-              uptime: provider?.uptime ?? null,
-              slots: provider?.slots ?? [],
-              rows: [],
-            }
-          : view === 'claimed'
-            ? {
-                key,
-                title: row.model,
-                sub: '',
-                off: false,
-                missing: false,
-                uptime: null,
-                slots: [],
-                rows: [],
-              }
-            : {
-                key,
-                title: row.claims || tr('没有对应的指纹', 'No matching reference'),
-                sub:
-                  row.claims && names.get(row.claims) !== row.claims
-                    ? names.get(row.claims) || ''
-                    : '',
-                off: false,
-                missing: false,
-                uptime: null,
-                slots: [],
-                rows: [],
-              };
-      groups.set(key, group);
+          ? [
+              [
+                `claimed:${normalize(row.model)}`,
+                () => blank(`claimed:${normalize(row.model)}`, row.model),
+              ],
+            ]
+          : row.expected.length
+            ? row.expected.map((model) => [
+                `fingerprint:${model}`,
+                () => blank(`fingerprint:${model}`, model),
+              ])
+            : [
+                [
+                  'fingerprint:',
+                  () => blank('fingerprint:', tr('没有目标指纹', 'No fingerprint set')),
+                ],
+              ];
+    for (const [key, make] of keys) {
+      let group = groups.get(key);
+      if (!group) groups.set(key, (group = make()));
+      group.rows.push(row);
     }
-    group.rows.push(row);
   }
   const list = [...groups.values()];
   for (const group of list)
-    if (view !== 'provider') {
+    if (view !== 'provider' && !hidden) {
       group.uptime = average(group.rows.map((row) => row.uptime));
       group.slots = mergeSlots(group.rows.map((row) => row.slots));
     }
@@ -336,7 +454,7 @@ function groupsOf(state: PageState, view: View, query: string, showOff: boolean)
           ? 3
           : 2;
   list.sort((a, b) => rank(a) - rank(b) || a.title.localeCompare(b.title));
-  return { groups: list, hidden };
+  return list;
 }
 
 function App() {
@@ -370,7 +488,6 @@ function App() {
     () => new Set(boot().initialProvider ? [`provider:${boot().initialProvider}`] : []),
   );
   const [query, setQuery] = useState('');
-  const [showOff, setShowOff] = useState(false);
   const [dialog, setDialog] = useState<'settings' | 'about' | null>(null);
   const [pending, setPending] = useState<Set<string>>(new Set());
   const focus = useRef(boot().initialProvider || '');
@@ -475,21 +592,29 @@ function App() {
       });
     }
   };
-  const check = (lines: string[], key = lines[0]) =>
-    act(`check:${key}`, 'api/lines/check', { lines });
-  const configure = (line: string, patch: Record<string, unknown>) =>
-    act(`config:${line}`, 'api/lines/config', { line, ...patch });
-  const release = (line: string) => act(`release:${line}`, 'api/lines/unquarantine', { line });
+  const actions: Actions = {
+    check: (lines, key = lines[0]) => act(`check:${key}`, 'api/lines/check', { lines }),
+    configure: (line, patch) => act(`config:${line}`, 'api/lines/config', { line, ...patch }),
+    release: (line) => act(`release:${line}`, 'api/lines/unquarantine', { line }),
+    hideProvider: (id, hidden) => act(`provider:${id}`, 'api/providers/config', { id, hidden }),
+  };
   const checkBank = () => act('bank', 'api/bank/check', {});
 
-  const { groups, hidden } = useMemo(
-    () => (state ? groupsOf(state, view, query, showOff) : { groups: [], hidden: 0 }),
-    [state, view, query, showOff, lang],
+  const groups = useMemo(
+    () => (state ? groupsOf(state, view, query, false) : []),
+    [state, view, query, lang],
   );
+  const hiddenGroups = useMemo(
+    () => (state ? groupsOf(state, 'provider', query, true) : []),
+    [state, query, lang],
+  );
+  const hiddenCount = hiddenGroups.reduce((sum, group) => sum + group.rows.length, 0);
   const totals = useMemo(() => {
-    const rows = state?.providers.flatMap((provider) => provider.models) || [];
+    const rows = (state?.providers.flatMap((provider) => provider.models) || []).filter(
+      (row) => !row.hidden,
+    );
     return {
-      providers: state?.providers.length || 0,
+      providers: new Set(rows.map((row) => row.provider)).size,
       lines: rows.length,
       active: rows.filter((row) => row.active).length,
       quarantined: rows.filter((row) => row.incident).length,
@@ -507,6 +632,20 @@ function App() {
       else next.add(key);
       return next;
     });
+  const card = (group: Group, hiddenList: boolean) => (
+    <GroupCard
+      key={group.key}
+      group={group}
+      view={hiddenList ? 'provider' : view}
+      hiddenList={hiddenList}
+      open={open.has(`${hiddenList ? 'hidden:' : ''}${group.key}`)}
+      onToggle={() => toggle(`${hiddenList ? 'hidden:' : ''}${group.key}`)}
+      enabled={Boolean(state?.enabled)}
+      pending={pending}
+      references={referenceOptions}
+      actions={actions}
+    />
+  );
 
   return (
     <div className={`app-shell ${embedded ? 'embedded' : 'standalone'}`}>
@@ -545,7 +684,6 @@ function App() {
             className="icon icon-button"
             onClick={() => void load()}
             aria-label={tr('刷新', 'Refresh')}
-            title={tr('刷新', 'Refresh')}
           >
             <ArrowClockwise size={15} />
           </button>
@@ -553,7 +691,6 @@ function App() {
             className="icon icon-button"
             onClick={() => setDialog('settings')}
             aria-label={tr('设置', 'Settings')}
-            title={tr('设置', 'Settings')}
           >
             <Gear size={15} />
           </button>
@@ -561,7 +698,6 @@ function App() {
             className="icon icon-button"
             onClick={() => setDialog('about')}
             aria-label={tr('关于与致谢', 'About')}
-            title={tr('关于与致谢', 'About')}
           >
             <Info size={15} />
           </button>
@@ -644,9 +780,7 @@ function App() {
                   )
                 : tr('参考库未加载', 'Reference data not loaded')}
               {state.bank.update.state === 'failed' && (
-                <span className="amber" title={state.bank.update.error}>
-                  {tr(' · 更新失败', ' · update failed')}
-                </span>
+                <span className="amber">{tr(' · 更新失败', ' · update failed')}</span>
               )}
               <button
                 className="text"
@@ -665,18 +799,13 @@ function App() {
             <input
               type="search"
               value={query}
-              placeholder={tr('搜索 provider 或模型', 'Search providers or models')}
+              placeholder={tr(
+                '搜索 provider、模型或指纹',
+                'Search providers, models or fingerprints',
+              )}
               onChange={(event) => setQuery(event.target.value)}
             />
-            <label className="check">
-              <input
-                type="checkbox"
-                checked={showOff}
-                onChange={(event) => setShowOff(event.target.checked)}
-              />
-              {tr('显示已关闭的 provider', 'Show providers that are off')}
-              {hidden > 0 && !showOff && <small>({hidden})</small>}
-            </label>
+            <Legend />
             <span className="filters-actions">
               <button className="text" onClick={() => setOpen(new Set(groups.map((g) => g.key)))}>
                 {tr('全部展开', 'Expand all')}
@@ -692,36 +821,34 @@ function App() {
             {query
               ? tr('没有匹配的线路。', 'No lines match.')
               : tr(
-                  '还没有线路：provider 列表里勾选的模型、用量日志里出现过的线路都会显示在这里。',
-                  'No lines yet: models ticked in a provider and lines seen in the usage log appear here.',
+                  '还没有在用的线路：近 7 天用量日志里出现过的线路，以及设了常态监测的线路会显示在这里。',
+                  'No lines in use yet: lines in the last 7 days of the usage log, and lines set to always watch, appear here.',
                 )}
           </div>
         )}
-        <div className="groups">
-          {state &&
-            groups.map((group) => (
-              <GroupCard
-                key={group.key}
-                group={group}
-                view={view}
-                open={open.has(group.key)}
-                onToggle={() => toggle(group.key)}
-                enabled={state.enabled}
-                pending={pending}
-                references={referenceOptions}
-                onCheck={check}
-                onConfigure={configure}
-                onRelease={release}
-              />
-            ))}
-        </div>
-        {state && state.recent.length > 0 && (
-          <details className="recent">
+        <div className="groups">{state && groups.map((group) => card(group, false))}</div>
+        {state && hiddenCount > 0 && (
+          <details className="fold hidden-lines">
+            <summary>
+              <EyeSlash size={14} />
+              {tr(`已隐藏（${hiddenCount}）`, `Hidden (${hiddenCount})`)}
+            </summary>
+            <p className="hint">
+              {tr(
+                '手动隐藏的、provider 已关闭或已不存在的、无法检测的，以及 7 天没用过的线路。隐藏只影响这里的显示，已隔离的线路不会被隐藏。',
+                'Lines hidden by hand, of a provider that is off or gone, that cannot be checked, or unused for 7 days. Hiding only affects this list; a quarantined line is never hidden.',
+              )}
+            </p>
+            <div className="groups">{hiddenGroups.map((group) => card(group, true))}</div>
+          </details>
+        )}
+        {state && (
+          <details className="fold recent">
             <summary>
               <ClockCounterClockwise size={14} />
-              {tr(`最近检测（${state.recent.length}）`, `Recent checks (${state.recent.length})`)}
+              {tr('全部检测记录', 'All checks')}
             </summary>
-            <CheckList checks={state.recent} showLine />
+            <CheckHistory showLine stamp={state.lastTailAt || ''} />
           </details>
         )}
       </main>
@@ -735,28 +862,53 @@ function App() {
   );
 }
 
+function Legend() {
+  const items: [SlotState, string][] = [
+    ['up', tr('正常', 'Up')],
+    ['degraded', tr('指标波动', 'Degraded')],
+    ['down', tr('接口报错', 'Failing')],
+    ['mismatch', tr('指纹不符 / 隔离', 'Mismatch')],
+    ['none', tr('无请求', 'No traffic')],
+  ];
+  return (
+    <span className="legend">
+      {items.map(([state, label]) => (
+        <span key={state}>
+          <i className={state} />
+          {label}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+interface Actions {
+  check: (lines: string[], key?: string) => void;
+  configure: (line: string, patch: Record<string, unknown>) => void;
+  release: (line: string) => void;
+  hideProvider: (id: string, hidden: boolean) => void;
+}
+
 function GroupCard({
   group,
   view,
+  hiddenList,
   open,
   onToggle,
   enabled,
   pending,
   references,
-  onCheck,
-  onConfigure,
-  onRelease,
+  actions,
 }: {
   group: Group;
   view: View;
+  hiddenList: boolean;
   open: boolean;
   onToggle: () => void;
   enabled: boolean;
   pending: Set<string>;
   references: { value: string; label: string }[];
-  onCheck: (lines: string[], key?: string) => void;
-  onConfigure: (line: string, patch: Record<string, unknown>) => void;
-  onRelease: (line: string) => void;
+  actions: Actions;
 }) {
   const quarantined = group.rows.filter((row) => row.incident).length;
   const active = group.rows.filter((row) => row.active).length;
@@ -764,7 +916,7 @@ function GroupCard({
   return (
     <section
       id={`group-${group.key}`}
-      className={`group ${open ? 'open' : ''} ${group.off || group.missing ? 'off' : ''}`}
+      className={`group ${open ? 'open' : ''} ${group.off || group.missing || hiddenList ? 'off' : ''}`}
     >
       <div className="group-head">
         <button className="group-toggle" aria-expanded={open} onClick={onToggle}>
@@ -778,8 +930,11 @@ function GroupCard({
             {group.missing && (
               <Badge tone="muted">{tr('Magpie 中已不存在', 'Gone from Magpie')}</Badge>
             )}
+            {group.hidden && <Badge tone="muted">{tr('已隐藏', 'Hidden')}</Badge>}
             {quarantined > 0 && (
-              <Badge tone="red">{tr(`${quarantined} 已隔离`, `${quarantined} quarantined`)}</Badge>
+              <Badge tone="black">
+                {tr(`${quarantined} 已隔离`, `${quarantined} quarantined`)}
+              </Badge>
             )}
             {active > 0 && <Badge tone="green">{tr(`${active} 在用`, `${active} in use`)}</Badge>}
           </span>
@@ -795,24 +950,37 @@ function GroupCard({
                 )}
           </span>
         </button>
-        <button
-          type="button"
-          className="ctl group-check"
-          disabled={!enabled || !checkable.length || pending.has(`check:${group.key}`)}
-          title={tr(
-            '检测这一组里所有能判定的线路',
-            'Check every line in this group that has a reference',
-          )}
-          onClick={() =>
-            onCheck(
-              checkable.map((row) => row.line),
-              group.key,
-            )
-          }
-        >
-          <Play size={12} />
-          {tr('全部检测', 'Check all')}
-        </button>
+        {group.provider && (
+          <button
+            type="button"
+            className="ctl square"
+            disabled={!enabled || pending.has(`provider:${group.provider}`)}
+            aria-label={
+              group.hidden
+                ? tr('取消隐藏这个 provider', 'Show this provider')
+                : tr('隐藏这个 provider', 'Hide this provider')
+            }
+            onClick={() => actions.hideProvider(group.provider!, !group.hidden)}
+          >
+            {group.hidden ? <Eye size={14} /> : <EyeSlash size={14} />}
+          </button>
+        )}
+        {!hiddenList && (
+          <button
+            type="button"
+            className="ctl group-check"
+            disabled={!enabled || !checkable.length || pending.has(`check:${group.key}`)}
+            onClick={() =>
+              actions.check(
+                checkable.map((row) => row.line),
+                group.key,
+              )
+            }
+          >
+            <Play size={12} />
+            {tr('全部检测', 'Check all')}
+          </button>
+        )}
       </div>
       {group.slots.length > 0 && (
         <div className="group-uptime">
@@ -829,9 +997,7 @@ function GroupCard({
               enabled={enabled}
               pending={pending}
               references={references}
-              onCheck={onCheck}
-              onConfigure={onConfigure}
-              onRelease={onRelease}
+              actions={actions}
             />
           ))}
         </div>
@@ -846,18 +1012,14 @@ function ModelRow({
   enabled,
   pending,
   references,
-  onCheck,
-  onConfigure,
-  onRelease,
+  actions,
 }: {
   row: Row;
   view: View;
   enabled: boolean;
   pending: Set<string>;
   references: { value: string; label: string }[];
-  onCheck: (lines: string[], key?: string) => void;
-  onConfigure: (line: string, patch: Record<string, unknown>) => void;
-  onRelease: (line: string) => void;
+  actions: Actions;
 }) {
   const [history, setHistory] = useState(false);
   const status = rowStatus(row);
@@ -865,232 +1027,339 @@ function ModelRow({
   const title = view === 'provider' ? row.model : row.providerName;
   const sub = view === 'provider' ? '' : row.model;
   const configuring = pending.has(`config:${row.line}`);
-  const fingerprintOptions = useMemo(
-    () => [
-      {
-        value: '',
-        label: row.autoClaims
-          ? tr(`自动：${row.autoClaims}`, `Auto: ${row.autoClaims}`)
-          : tr('自动：无匹配', 'Auto: no match'),
-      },
+  const options = useMemo(() => {
+    const known = new Set(references.map((option) => option.value));
+    return [
+      ...row.expected
+        .filter((model) => !known.has(model))
+        .map((model) => ({ value: model, label: model })),
       ...references,
-    ],
-    [references, row.autoClaims, language],
-  );
-  const metrics = [
-    row.ttftMs !== null ? `TTFT ${Math.round(row.ttftMs)} ms` : '',
-    row.speed !== null ? `${row.speed.toFixed(1)} tok/s` : '',
-    row.samples > 0
-      ? tr(
-          `失败 ${(row.failureRate * 100).toFixed(0)}%`,
-          `${(row.failureRate * 100).toFixed(0)}% failed`,
-        )
-      : '',
-    row.cacheHitRate !== null
-      ? tr(
-          `缓存 ${(row.cacheHitRate * 100).toFixed(0)}%`,
-          `cache ${(row.cacheHitRate * 100).toFixed(0)}%`,
-        )
-      : '',
-  ].filter(Boolean);
+    ];
+  }, [references, row.expected]);
+  const week = metricsText(tr('近 7 天', '7 days'), row.week);
+  const recent = metricsText(tr('近 30 分钟（不含探针）', '30 min (no probes)'), row.recent);
   return (
     <div className={`model-row ${row.incident ? 'quarantined' : ''}`}>
-      <div className="model-main">
+      <div className="model-top">
         <div className="model-title">
-          {row.active && (
-            <i className="live" title={tr('最近 10 分钟有请求', 'Used in the last 10 minutes')} />
-          )}
+          {row.active && <i className="live" aria-label={tr('在用', 'In use')} />}
           <strong>{title}</strong>
           {sub && <small>{sub}</small>}
           <Badge tone={status.tone}>
             {(row.checking || row.queued) && <CircleNotch size={11} className="spin" />}
             {status.label}
           </Badge>
+          {row.hidden && <Badge tone="muted">{hiddenLabel(row.hidden)}</Badge>}
           {!row.picked && !row.incident && (
             <Badge tone="muted">{tr('未在 provider 中勾选', 'Not ticked in the provider')}</Badge>
           )}
         </div>
-        <div className="model-meta">
-          {metrics.length > 0 && <span>{metrics.join(' · ')}</span>}
-          {row.lastSeen && (
-            <span>{tr(`最近使用 ${ago(row.lastSeen)}`, `used ${ago(row.lastSeen)}`)}</span>
+        <div className="model-controls">
+          <SearchMenu
+            multiple
+            label={tr('目标指纹', 'Fingerprints')}
+            value={row.expected}
+            options={options}
+            none={tr('未设目标指纹', 'No fingerprint')}
+            placeholder={tr('搜索参考模型，可多选', 'Search references; pick several')}
+            empty={tr('没有匹配的参考模型', 'No reference matches')}
+            disabled={!enabled || configuring || !references.length}
+            onChange={(expected) => actions.configure(row.line, { expected })}
+          />
+          <Toggle
+            on={row.settings.always}
+            label={tr('常态监测', 'Always watch')}
+            hint={tr(
+              '没在使用时也每个时段检测一次',
+              'Check once a slot even when it is not in use',
+            )}
+            disabled={!enabled || configuring}
+            onChange={(always) => actions.configure(row.line, { always })}
+          />
+          <Toggle
+            on={row.settings.enforce}
+            label={tr('不符即隔离', 'Quarantine')}
+            hint={tr(
+              '指纹不符时把它从 provider 的模型范围里移除；关掉则只通知',
+              'Take the model out of the provider on a mismatch; off only notifies',
+            )}
+            disabled={!enabled || configuring}
+            onChange={(enforce) => actions.configure(row.line, { enforce })}
+          />
+          {row.incident && (
+            <button
+              type="button"
+              className="ctl"
+              disabled={pending.has(`release:${row.line}`)}
+              onClick={() => actions.release(row.line)}
+            >
+              {tr('解除隔离', 'Release')}
+            </button>
           )}
-          {check && (
-            <span title={clock(check.at)}>
-              {tr(`上次检测 ${ago(check.at)}`, `checked ${ago(check.at)}`)}：{decisionLabel(check)}
-              {check.prediction && !check.ok
-                ? tr(`，指向 ${check.prediction}`, `, looks like ${check.prediction}`)
-                : ''}
-              {check.expected && !sameRef(check.expected, row.claims)
-                ? tr(`（当时按 ${check.expected} 判定）`, ` (judged against ${check.expected})`)
-                : ''}
-            </span>
-          )}
+          <button
+            type="button"
+            className="ctl primary"
+            disabled={
+              !enabled ||
+              !row.judgeable ||
+              row.checking ||
+              row.queued ||
+              pending.has(`check:${row.line}`)
+            }
+            onClick={() => actions.check([row.line])}
+          >
+            {row.checking || row.queued ? (
+              <CircleNotch size={12} className="spin" />
+            ) : (
+              <Play size={11} weight="fill" />
+            )}
+            {row.checking
+              ? tr('检测中', 'Checking')
+              : row.queued
+                ? tr('排队中', 'Queued')
+                : tr('检测', 'Check')}
+          </button>
+          <button
+            type="button"
+            className={`ctl square ${history ? 'on' : ''}`}
+            aria-expanded={history}
+            aria-label={tr('检测历史', 'Check history')}
+            onClick={() => setHistory(!history)}
+          >
+            <ClockCounterClockwise size={14} />
+          </button>
+          <button
+            type="button"
+            className="ctl square"
+            disabled={!enabled || configuring || (!row.settings.hidden && Boolean(row.incident))}
+            aria-label={
+              row.settings.hidden ? tr('取消隐藏', 'Show') : tr('隐藏这条线路', 'Hide this line')
+            }
+            onClick={() => actions.configure(row.line, { hidden: !row.settings.hidden })}
+          >
+            {row.settings.hidden ? <Eye size={14} /> : <EyeSlash size={14} />}
+          </button>
         </div>
-        <Uptime value={row.uptime} slots={row.slots} since={row.since} />
-        {row.incident && (
-          <div className="model-note red">
-            {row.incident.reason}
-            {' · '}
-            {tr(
-              `隔离于 ${ago(row.incident.createdAt)}`,
-              `quarantined ${ago(row.incident.createdAt)}`,
-            )}
-            {' · '}
-            {tr(`${ago(row.incident.retryAt)}自动复测`, `retest ${ago(row.incident.retryAt)}`)}
-            {row.incident.kind === 'provider' &&
-              tr('（已关闭整个 provider）', ' (the whole provider is off)')}
-          </div>
+      </div>
+      <div className="model-meta">
+        {week && <span>{week}</span>}
+        {recent && <span>{recent}</span>}
+        {row.lastSeen && (
+          <span>{tr(`最近使用 ${ago(row.lastSeen)}`, `used ${ago(row.lastSeen)}`)}</span>
         )}
-        {row.anomaly && !row.incident && <div className="model-note amber">{row.anomaly}</div>}
-        {check?.error && !check.ok && <div className="model-note muted">{check.error}</div>}
-        {!row.judgeable && (
-          <div className="model-note muted">
-            {tr(
-              '参考库里没有和这个名字对应的指纹，在右侧手动指定后才能检测。',
-              'No reference matches this name; pick one on the right to check it.',
-            )}
-          </div>
+        {check && (
+          <span>
+            {tr(`上次检测 ${ago(check.at)}`, `checked ${ago(check.at)}`)}：{decisionLabel(check)}
+            {check.prediction && !check.ok
+              ? tr(`，指向 ${check.prediction}`, `, looks like ${check.prediction}`)
+              : ''}
+          </span>
         )}
       </div>
-      <div className="model-controls">
-        <SearchMenu
-          label={tr('匹配指纹', 'Fingerprint')}
-          value={row.settings.expected || ''}
-          options={fingerprintOptions}
-          pinned={1}
-          placeholder={tr('搜索参考模型', 'Search references')}
-          empty={tr('没有匹配的参考模型', 'No reference matches')}
-          disabled={!enabled || configuring || !references.length}
-          onChange={(value) => onConfigure(row.line, { expected: value || null })}
-        />
-        <Toggle
-          on={row.settings.always}
-          label={tr('常态监测', 'Always watch')}
-          hint={tr(
-            '没在使用时也按周期检测这条线路',
-            'Check the line on schedule even when it is not in use',
+      <Uptime value={row.uptime} slots={row.slots} />
+      {row.incident && (
+        <div className="model-note black">
+          {row.incident.reason}
+          {' · '}
+          {tr(
+            `隔离于 ${ago(row.incident.createdAt)}`,
+            `quarantined ${ago(row.incident.createdAt)}`,
           )}
-          disabled={!enabled || configuring}
-          onChange={(always) => onConfigure(row.line, { always })}
-        />
-        <Toggle
-          on={row.settings.enforce}
-          label={tr('不符即隔离', 'Quarantine')}
-          hint={tr(
-            '指纹不符时把它从 provider 的模型范围里移除；关掉则只通知',
-            'Take the model out of the provider on a mismatch; off only notifies',
-          )}
-          disabled={!enabled || configuring}
-          onChange={(enforce) => onConfigure(row.line, { enforce })}
-        />
-        <span className="ctl-gap" />
-        {row.incident && (
+          {' · '}
+          {tr(`${ago(row.incident.retryAt)}复测`, `retest ${ago(row.incident.retryAt)}`)}
+          {row.incident.kind === 'provider' &&
+            tr('（已关闭整个 provider）', ' (the whole provider is off)')}
+        </div>
+      )}
+      {row.anomalies.length > 0 && !row.incident && (
+        <div className="model-note amber">
+          {tr('本时段指标异动：', 'Anomalies this slot: ')}
+          {row.anomalies.join('；')}
+        </div>
+      )}
+      {row.suggestion && (
+        <div className="model-note suggestion">
+          <span>
+            {tr(
+              `最近一次检测指向 ${row.suggestion}，它和目标指纹是同一模型的不同版本。确认是同一个模型的话，可以把它加为可接受的指纹。`,
+              `The last check pointed to ${row.suggestion}, another release of the expected model. If it is the same model, accept it as well.`,
+            )}
+          </span>
           <button
             type="button"
             className="ctl"
-            disabled={pending.has(`release:${row.line}`)}
-            onClick={() => onRelease(row.line)}
+            disabled={!enabled || configuring}
+            onClick={() =>
+              actions.configure(row.line, { expected: [...row.expected, row.suggestion!] })
+            }
           >
-            {tr('解除隔离', 'Release')}
+            <Plus size={12} />
+            {tr(`接受 ${row.suggestion}`, `Accept ${row.suggestion}`)}
           </button>
-        )}
-        <button
-          type="button"
-          className="ctl primary"
-          disabled={
-            !enabled ||
-            !row.judgeable ||
-            row.checking ||
-            row.queued ||
-            pending.has(`check:${row.line}`)
-          }
-          onClick={() => onCheck([row.line])}
-        >
-          {row.checking || row.queued ? (
-            <CircleNotch size={12} className="spin" />
-          ) : (
-            <Play size={11} weight="fill" />
+        </div>
+      )}
+      {check?.error && checkOutcome(check) === 'inconclusive' && (
+        <div className="model-note muted">{check.error}</div>
+      )}
+      {!row.judgeable && (
+        <div className="model-note muted">
+          {tr(
+            '参考库里没有和这个名字对应的指纹，在右上角选择目标指纹后才能检测。',
+            'No reference matches this name; pick a fingerprint above to check it.',
           )}
-          {row.checking
-            ? tr('检测中', 'Checking')
-            : row.queued
-              ? tr('排队中', 'Queued')
-              : tr('检测', 'Check')}
-        </button>
-        <button
-          type="button"
-          className={`ctl square ${history ? 'on' : ''}`}
-          aria-expanded={history}
-          aria-label={tr('检测历史', 'Check history')}
-          title={tr('检测历史', 'Check history')}
-          onClick={() => setHistory(!history)}
-        >
-          <ClockCounterClockwise size={14} />
-        </button>
-      </div>
+        </div>
+      )}
       {history && (
         <div className="model-history">
-          {row.checks.length ? (
-            <CheckList checks={row.checks} />
-          ) : (
-            <p>{tr('这条线路还没有检测记录。', 'No checks for this line yet.')}</p>
-          )}
+          <CheckHistory line={row.line} stamp={check?.at || ''} />
         </div>
       )}
     </div>
   );
 }
 
-function CheckList({ checks, showLine }: { checks: LineCheck[]; showLine?: boolean }) {
+/** A line's checks (or everyone's), newest first, a page at a time. */
+function CheckHistory({
+  line,
+  showLine,
+  stamp,
+}: {
+  line?: string;
+  showLine?: boolean;
+  /** Changes when a new check may have landed. */
+  stamp: string;
+}) {
+  const [checks, setChecks] = useState<LineCheck[]>([]);
+  const [more, setMore] = useState(false);
+  const [total, setTotal] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [problem, setProblem] = useState('');
+  const fetchPage = useCallback(
+    async (before?: string) => {
+      const params = new URLSearchParams({ limit: '15' });
+      if (line) params.set('line', line);
+      if (before) params.set('before', before);
+      return api<CheckPage>(`api/lines/checks?${params}`);
+    },
+    [line],
+  );
+  useEffect(() => {
+    let alive = true;
+    setLoading(true);
+    fetchPage()
+      .then((page) => {
+        if (!alive) return;
+        // A refresh keeps the older pages already loaded.
+        setChecks((current) => {
+          const fresh = new Set(page.checks.map((item) => `${item.line}@${item.at}`));
+          const oldest = page.checks.at(-1)?.at;
+          const kept = oldest
+            ? current.filter(
+                (item) =>
+                  Date.parse(item.at) < Date.parse(oldest) && !fresh.has(`${item.line}@${item.at}`),
+              )
+            : [];
+          if (!kept.length) setMore(page.more);
+          return [...page.checks, ...kept];
+        });
+        setTotal(page.total);
+        setProblem('');
+      })
+      .catch((e) => alive && setProblem(errorText(e)))
+      .finally(() => alive && setLoading(false));
+    return () => {
+      alive = false;
+    };
+  }, [fetchPage, stamp]);
+  const loadMore = async () => {
+    setLoading(true);
+    try {
+      const page = await fetchPage(checks.at(-1)?.at);
+      setChecks((current) => [...current, ...page.checks]);
+      setMore(page.more);
+      setProblem('');
+    } catch (e) {
+      setProblem(errorText(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+  if (!checks.length)
+    return (
+      <p className="history-empty">
+        {loading
+          ? tr('正在读取…', 'Loading…')
+          : problem || tr('还没有检测记录。', 'No checks yet.')}
+      </p>
+    );
   return (
-    <table className="checks">
-      <tbody>
-        {checks.map((check) => (
-          <tr key={`${check.line}@${check.at}`}>
-            <td title={clock(check.at)}>{ago(check.at)}</td>
-            {showLine && <td className="line">{check.line}</td>}
-            <td>
-              <Badge
-                tone={
-                  check.ok
-                    ? 'green'
-                    : check.decision === 'error' || check.decision === 'busy'
-                      ? 'amber'
-                      : 'red'
-                }
-              >
-                {decisionLabel(check)}
-              </Badge>
-            </td>
-            <td className="prediction">
-              <span>
-                {check.prediction || '—'}
-                {check.prediction ? percentText(check.probability) : ''}
-              </span>
-              {check.candidates && check.candidates.length > 1 && (
-                <small
-                  title={check.candidates
-                    .map((item) => `${item.model}${percentText(item.probability)}`)
-                    .join('\n')}
-                >
-                  {tr('其次', 'then')} {check.candidates[1].model}
-                  {percentText(check.candidates[1].probability)}
-                </small>
-              )}
-            </td>
-            <td className="expected">
-              {check.expected ? tr(`按 ${check.expected} 判定`, `vs ${check.expected}`) : ''}
-            </td>
-            <td>
-              {tr(`${check.samples} 个样本`, `${check.samples} samples`)}
-              {check.durationMs ? ` · ${(check.durationMs / 1000).toFixed(1)}s` : ''}
-            </td>
-            <td className="error">{check.error || ''}</td>
+    <div className="history">
+      <table className="checks">
+        <thead>
+          <tr>
+            <th>{tr('时间', 'Time')}</th>
+            {showLine && <th>{tr('线路', 'Line')}</th>}
+            <th>{tr('触发', 'Trigger')}</th>
+            <th>{tr('结果', 'Result')}</th>
+            <th>{tr('检测结果（概率）', 'Detected (probability)')}</th>
+            <th>{tr('目标指纹', 'Expected')}</th>
+            <th>{tr('样本 · 耗时', 'Samples · time')}</th>
+            <th>{tr('说明', 'Note')}</th>
           </tr>
-        ))}
-      </tbody>
-    </table>
+        </thead>
+        <tbody>
+          {checks.map((check) => {
+            const outcome = checkOutcome(check);
+            return (
+              <tr key={`${check.line}@${check.at}`}>
+                <td className="time">
+                  <span>{ago(check.at)}</span>
+                  <small>{clock(check.at)}</small>
+                </td>
+                {showLine && <td className="line">{check.line}</td>}
+                <td>{triggerLabel(check.trigger)}</td>
+                <td>
+                  <Badge
+                    tone={outcome === 'pass' ? 'green' : outcome === 'mismatch' ? 'black' : 'amber'}
+                  >
+                    {decisionLabel(check)}
+                  </Badge>
+                </td>
+                <td className="prediction">
+                  <span>
+                    {check.prediction || '—'}
+                    {check.prediction ? percentText(check.probability) : ''}
+                  </span>
+                  {check.candidates && check.candidates.length > 1 && (
+                    <small>
+                      {tr('其次', 'then')} {check.candidates[1].model}
+                      {percentText(check.candidates[1].probability)}
+                    </small>
+                  )}
+                </td>
+                <td className="expected">{check.expected?.join(' / ') || '—'}</td>
+                <td>
+                  {tr(`${check.samples} 个`, `${check.samples}`)}
+                  {check.durationMs ? ` · ${(check.durationMs / 1000).toFixed(1)}s` : ''}
+                </td>
+                <td className="error">{check.error || ''}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      <div className="history-foot">
+        <span>
+          {tr(`共 ${total} 条，已显示 ${checks.length} 条`, `${checks.length} of ${total}`)}
+        </span>
+        {more && (
+          <button className="text" disabled={loading} onClick={() => void loadMore()}>
+            {loading ? tr('读取中…', 'Loading…') : tr('加载更多', 'Load more')}
+          </button>
+        )}
+        {problem && <span className="error">{problem}</span>}
+      </div>
+    </div>
   );
 }
 
@@ -1202,8 +1471,8 @@ function SettingsDialog({ state, onClose }: { state: PageState; onClose: () => v
       <div className="settings">
         <p className="hint">
           {tr(
-            '这里的输入框写回 Magpie 插件选项（和插件页的 JSON 是同一份）。保存后 Magpie 会重启插件服务，页面随后自动重新连接。',
-            'These fields write the plugin options Magpie keeps (the same as the JSON on the Plugins page). Saving restarts the plugin service, and this page reconnects.',
+            '这些设置保存在 Magpie 为本插件保存的选项里。保存后 Magpie 会重启插件服务，页面随后自动重新连接。',
+            'These settings are kept in the options Magpie stores for this plugin. Saving restarts the plugin service, and this page reconnects.',
           )}
         </p>
         <label>
@@ -1275,8 +1544,8 @@ function SettingsDialog({ state, onClose }: { state: PageState; onClose: () => v
             <WarningCircle size={16} />
             <span>
               {tr(
-                '只有在 Magpie 窗口里打开本页时才能修改设置；也可以在 Magpie 插件页编辑 JSON：{"apiKey":"…","adminKey":"…","port":47388}。',
-                'Settings can be changed only with this page open in Magpie, or in the JSON on the Plugins page: {"apiKey":"…","adminKey":"…","port":47388}.',
+                '只有在 Magpie 窗口里打开本页时才能修改设置；单独运行服务时用环境变量 MAGPIE_FINGERPRINT_API_KEY、MAGPIE_FINGERPRINT_ADMIN_KEY、MAGPIE_FINGERPRINT_PORT。',
+                'Settings can be changed only with this page open in Magpie; a standalone service reads MAGPIE_FINGERPRINT_API_KEY, MAGPIE_FINGERPRINT_ADMIN_KEY and MAGPIE_FINGERPRINT_PORT.',
               )}
             </span>
           </div>
@@ -1345,8 +1614,8 @@ function AboutDialog({ version, onClose }: { version?: string; onClose: () => vo
         </p>
         <p className="hint">
           {tr(
-            '监控实际在用的 provider/模型；指标异动只触发复测，指纹是唯一判定标准，不符即通过管理 API 隔离该模型，冷却后自动复测。',
-            'Watches the provider/models in use; a metric anomaly only triggers a recheck, the fingerprint is the only verdict, and a mismatch quarantines the model through the management API until a retest passes.',
+            '监控实际在用的 provider/模型；用量日志里的指标异动只触发检测，指纹是唯一判定标准，不符即通过管理 API 隔离该模型，之后每个两小时时段复测一次。',
+            'Watches the provider/models in use; an anomaly in the usage log only triggers a check, the fingerprint is the only verdict, and a mismatch quarantines the model through the management API, retested once every two-hour slot.',
           )}
         </p>
         <p>

@@ -63,11 +63,6 @@
         }
       }
     ],
-    "options": {
-      "port": 47388,
-      "apiKey": "",
-      "adminKey": ""
-    },
     "permissions": []
   },
   "devDependencies": {

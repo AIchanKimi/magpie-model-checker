@@ -147,7 +147,7 @@ describe('fingerprint verdict', () => {
     expect(result.samples).toBe(3);
     expect(seen.every((item) => item.session.startsWith('mc-'))).toBe(true);
     expect(seen[0].anthropicVersion).toBe('2023-06-01');
-    expect(result.expected).toBe('m1');
+    expect(result.expected).toEqual(['m1']);
     expect(result.probability).toBe(0.62);
     expect(result.candidates?.map((item) => item.model)).toEqual(['m1', 'm1-1017', 'm2']);
   });
@@ -157,7 +157,7 @@ describe('fingerprint verdict', () => {
     const result = await fingerprint(
       detector(),
       transport,
-      { provider: 'acme', model: 'm1-max', api: 'chat_completions', claims: 'm1' },
+      { provider: 'acme', model: 'm1-max', api: 'chat_completions', expected: ['m1'] },
       AbortSignal.timeout(5000),
     );
     expect(result.ok).toBe(true);
@@ -168,6 +168,13 @@ describe('fingerprint verdict', () => {
       AbortSignal.timeout(5000),
     );
     expect(unclaimed.ok).toBe(false);
+    const either = await fingerprint(
+      detector(),
+      transport,
+      { provider: 'acme', model: 'm1-max', api: 'chat_completions', expected: ['m9', 'm1'] },
+      AbortSignal.timeout(5000),
+    );
+    expect(either.ok).toBe(true);
   });
 
   test('another provider answering is a route mismatch', async () => {

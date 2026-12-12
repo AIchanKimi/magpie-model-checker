@@ -9,6 +9,8 @@ export interface UsageRow {
   host?: string;
   providerKeyId?: string;
   providerAccount?: string;
+  /** The gateway key the caller used, when it used one. */
+  callerKeyId?: string;
   model?: string;
   req?: string;
   served?: string;
@@ -24,6 +26,13 @@ export interface UsageRow {
   first_reasoning_ms?: number;
   flow_ms?: number;
   status?: number;
+  err?: string;
+  err_type?: string;
+  rejected?: boolean;
+  handed_on?: boolean;
+  reasoning_hidden?: boolean;
+  cache_unknown?: boolean;
+  tries?: number;
   /** Set for a call Magpie did not make itself: "reported", "search", "probe"… */
   source?: string;
   kind?: string;

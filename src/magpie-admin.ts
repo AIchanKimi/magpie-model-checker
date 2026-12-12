@@ -90,11 +90,11 @@ export class MagpieAdmin {
     return (this.key ? text.replaceAll(this.key, '[redacted]') : text).slice(0, 500);
   }
 
-  private async call<T>(path: string, init: RequestInit = {}): Promise<T> {
+  private async call<T>(path: string, init: RequestInit = {}, base = 'admin/'): Promise<T> {
     if (!this.key) throw new Error('The management API needs a gateway key with Admin.');
     let response: Response;
     try {
-      response = await fetch(`${this.url}/v1/magpie/admin/${path}`, {
+      response = await fetch(`${this.url}/v1/magpie/${base}${path}`, {
         ...init,
         headers: {
           authorization: `Bearer ${this.key}`,
@@ -168,5 +168,21 @@ export class MagpieAdmin {
       method: 'POST',
       body: JSON.stringify({ id, account, allow, offered }),
     });
+  }
+
+  /**
+   * How many of a line's replies on one day Magpie's usage ledger counts as
+   * naming another model than the one asked for (served.go Swapped, which
+   * forgives aliases, relay renames and group routing). `day` is YYYY-MM-DD
+   * in this computer's zone, as the ledger reads it.
+   */
+  async swapped(provider: string, model: string, day: string): Promise<number> {
+    const query = new URLSearchParams({ period: '7d', day, provider, model });
+    const data = await this.call<{
+      provider_speeds?: { provider?: string; model?: string; swapped?: number }[];
+    }>(`requests?${query}`, {}, 'usage/');
+    return (data.provider_speeds || [])
+      .filter((item) => item.provider === provider)
+      .reduce((sum, item) => sum + (Number(item.swapped) || 0), 0);
   }
 }

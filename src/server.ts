@@ -61,8 +61,6 @@ export async function startServer(input: Options = {}) {
       adminKey: opt.adminKey,
       dataDir: opt.dataDir,
       usagePath: opt.usagePath,
-      periodicMs: opt.periodicMinutes * 60_000,
-      quarantineMs: opt.quarantineMinutes * 60_000,
       notify: opt.notify ? undefined : async () => false,
     },
     {
@@ -270,17 +268,47 @@ export async function startServer(input: Options = {}) {
               expected?: unknown;
               always?: unknown;
               enforce?: unknown;
+              hidden?: unknown;
             }>(req);
             const line = lineOf(body);
             if (!line) return json({ error: 'line is required' }, 400, cors);
             if (!monitor.enabled)
               return json({ error: monitor.reason || 'Monitoring is off.' }, 409, cors);
-            const patch: { expected?: string | null; always?: boolean; enforce?: boolean } = {};
+            const patch: {
+              expected?: string[] | string | null;
+              always?: boolean;
+              enforce?: boolean;
+              hidden?: boolean;
+            } = {};
             if (body.expected === null || typeof body.expected === 'string')
               patch.expected = body.expected;
+            else if (
+              Array.isArray(body.expected) &&
+              body.expected.every((item) => typeof item === 'string')
+            )
+              patch.expected = body.expected.slice(0, 20) as string[];
             if (typeof body.always === 'boolean') patch.always = body.always;
             if (typeof body.enforce === 'boolean') patch.enforce = body.enforce;
+            if (typeof body.hidden === 'boolean') patch.hidden = body.hidden;
             response = json(await monitor.configure(line, patch));
+          } else if (path === '/api/providers/config' && req.method === 'POST') {
+            const body = await bodyOf<{ id?: unknown; hidden?: unknown }>(req);
+            if (typeof body.id !== 'string' || !body.id)
+              return json({ error: 'id is required' }, 400, cors);
+            if (!monitor.enabled)
+              return json({ error: monitor.reason || 'Monitoring is off.' }, 409, cors);
+            response = json(
+              await monitor.configureProvider(body.id, { hidden: body.hidden === true }),
+            );
+          } else if (path === '/api/lines/checks' && req.method === 'GET') {
+            const limit = Number(url.searchParams.get('limit') || 20);
+            response = json(
+              monitor.checks({
+                line: url.searchParams.get('line') || undefined,
+                before: url.searchParams.get('before') || undefined,
+                limit: Number.isFinite(limit) ? limit : 20,
+              }),
+            );
           } else if (path === '/api/lines/unquarantine' && req.method === 'POST') {
             const line = lineOf(await bodyOf<{ line?: unknown }>(req));
             if (!line) return json({ error: 'line is required' }, 400, cors);

@@ -1,0 +1,252 @@
+import { lineKey } from './lines';
+import type { UsageRow } from './usage-tail';
+import { isMagpieProbe, median, swapCandidate, trySample, type TrySample } from './usage-metrics';
+
+export const SLOT_MS = 2 * 3_600_000;
+/** Slots start on Shanghai's 00:00, 02:00, 04:00 … whatever the host's zone. */
+const SLOT_OFFSET_MS = 8 * 3_600_000;
+export const slotStart = (at: number) =>
+  Math.floor((at + SLOT_OFFSET_MS) / SLOT_MS) * SLOT_MS - SLOT_OFFSET_MS;
+
+const SAMPLE_KEEP_MS = 8 * 24 * 3_600_000;
+const SLOT_VALUES_MAX = 2000;
+/** A prompt this big is one a cache should hold when the vendor keeps one. */
+export const BIG_PROMPT = 4096;
+
+export interface Sample {
+  at: number;
+  /** A try of this plugin's own fingerprint probe. */
+  own: boolean;
+  status: number | null;
+  try: TrySample;
+  swap: boolean;
+  served?: string;
+}
+
+/** One line's tries inside one slot, as the strip and the charts read them. */
+export interface SlotAgg {
+  tries: number;
+  failed: number;
+  canceled: number;
+  ownTries: number;
+  ownFailed: number;
+  ttft: number[];
+  speed: number[];
+  prompt: number;
+  cacheRead: number;
+  swaps: number;
+}
+
+export interface WindowStats {
+  tries: number;
+  failed: number;
+  canceled: number;
+  ttft: number | null;
+  ttftN: number;
+  speed: number | null;
+  speedN: number;
+  hitRate: number | null;
+  /** Tries with a prompt of BIG_PROMPT tokens or more, and their hit rate. */
+  bigN: number;
+  bigHitRate: number | null;
+  swaps: Sample[];
+}
+
+interface LineEntry {
+  provider: string;
+  model: string;
+  samples: Sample[];
+  slots: Map<number, SlotAgg>;
+  lastSeen: number;
+  lastStatus: number | null;
+}
+
+const emptySlot = (): SlotAgg => ({
+  tries: 0,
+  failed: 0,
+  canceled: 0,
+  ownTries: 0,
+  ownFailed: 0,
+  ttft: [],
+  speed: [],
+  prompt: 0,
+  cacheRead: 0,
+  swaps: 0,
+});
+
+/**
+ * Every line's tries from the usage log: per-request samples for the last
+ * eight days (the baseline and the current window), and per-slot totals for
+ * all of the log. Each try is read the way Magpie reads it (usage-metrics).
+ */
+export class LineStats {
+  private lines = new Map<string, LineEntry>();
+  /** Slots changed since the last drain, as `line\nstart`. */
+  private touched = new Set<string>();
+
+  ingest(row: UsageRow, own: boolean, now = Date.now()) {
+    if (typeof row.provider !== 'string' || typeof row.model !== 'string') return;
+    if (isMagpieProbe(row)) return;
+    const provider = row.provider.trim();
+    const model = row.model.trim();
+    if (!provider || !model) return;
+    const parsed = row.t ? Date.parse(row.t) : now;
+    const at = Number.isFinite(parsed) ? parsed : now;
+    const key = lineKey(provider, model);
+    let line = this.lines.get(key);
+    if (!line) {
+      line = { provider, model, samples: [], slots: new Map(), lastSeen: 0, lastStatus: null };
+      this.lines.set(key, line);
+    }
+    const sample: Sample = {
+      at,
+      own,
+      status: Number.isFinite(Number(row.status)) ? Number(row.status) : null,
+      try: trySample(row),
+      swap: !own && swapCandidate(row),
+      ...(row.served ? { served: row.served } : {}),
+    };
+    if (!own && at >= line.lastSeen) {
+      line.lastSeen = at;
+      line.lastStatus = sample.status;
+    }
+    if (at >= now - SAMPLE_KEEP_MS) {
+      const samples = line.samples;
+      if (!samples.length || samples[samples.length - 1].at <= at) samples.push(sample);
+      else
+        samples.splice(
+          samples.findIndex((item) => item.at > at),
+          0,
+          sample,
+        );
+    }
+    const start = slotStart(at);
+    let slot = line.slots.get(start);
+    if (!slot) line.slots.set(start, (slot = emptySlot()));
+    const sampled = sample.try;
+    if (sampled.canceled) slot.canceled++;
+    else if (sampled.counted) {
+      if (own) {
+        slot.ownTries++;
+        if (sampled.failed) slot.ownFailed++;
+      } else {
+        slot.tries++;
+        if (sampled.failed) slot.failed++;
+      }
+    }
+    if (!own) {
+      if (sampled.ttft !== null && slot.ttft.length < SLOT_VALUES_MAX) slot.ttft.push(sampled.ttft);
+      if (sampled.speed !== null && slot.speed.length < SLOT_VALUES_MAX)
+        slot.speed.push(sampled.speed);
+      slot.prompt += sampled.prompt;
+      slot.cacheRead += sampled.cacheRead;
+      if (sample.swap) slot.swaps++;
+    }
+    this.touched.add(`${key}\n${start}`);
+  }
+
+  /** Drops per-request samples past the baseline's reach; slot totals stay. */
+  prune(now = Date.now()) {
+    const oldest = now - SAMPLE_KEEP_MS;
+    for (const line of this.lines.values()) {
+      const index = line.samples.findIndex((sample) => sample.at >= oldest);
+      if (index > 0) line.samples.splice(0, index);
+      else if (index < 0) line.samples = [];
+    }
+  }
+
+  /** The slots changed since the last call. */
+  drainTouched(): { line: string; start: number }[] {
+    const out = [...this.touched].map((item) => {
+      const at = item.lastIndexOf('\n');
+      return { line: item.slice(0, at), start: Number(item.slice(at + 1)) };
+    });
+    this.touched.clear();
+    return out;
+  }
+
+  has(line: string) {
+    return this.lines.has(line);
+  }
+
+  keys() {
+    return [...this.lines.keys()];
+  }
+
+  lastSeen(line: string) {
+    return this.lines.get(line)?.lastSeen || 0;
+  }
+
+  lastStatus(line: string) {
+    return this.lines.get(line)?.lastStatus ?? null;
+  }
+
+  activeLines(now: number, windowMs: number) {
+    return [...this.lines.entries()]
+      .filter(([, entry]) => entry.lastSeen >= now - windowMs)
+      .map(([line]) => line);
+  }
+
+  slot(line: string, start: number): SlotAgg | undefined {
+    return this.lines.get(line)?.slots.get(start);
+  }
+
+  /**
+   * The tries of a span. Own probes are left out unless asked for: the
+   * anomaly baseline wants the agents' traffic alone, since a probe is a
+   * short fixed prompt that never reads a cache. Asked for, they count in
+   * every figure, as Magpie's usage page counts them.
+   */
+  window(
+    line: string,
+    from: number,
+    to: number,
+    options: { own?: boolean; skip?: (at: number) => boolean } = {},
+  ): WindowStats {
+    const ttft: number[] = [];
+    const speed: number[] = [];
+    const swaps: Sample[] = [];
+    let tries = 0;
+    let failedCount = 0;
+    let canceledCount = 0;
+    let prompt = 0;
+    let cacheRead = 0;
+    let bigN = 0;
+    let bigPrompt = 0;
+    let bigRead = 0;
+    for (const sample of this.lines.get(line)?.samples || []) {
+      if (sample.at < from || sample.at >= to) continue;
+      if (sample.own && !options.own) continue;
+      if (options.skip?.(sample.at)) continue;
+      const item = sample.try;
+      if (item.canceled) canceledCount++;
+      else if (item.counted) {
+        tries++;
+        if (item.failed) failedCount++;
+      }
+      if (item.ttft !== null) ttft.push(item.ttft);
+      if (item.speed !== null) speed.push(item.speed);
+      prompt += item.prompt;
+      cacheRead += item.cacheRead;
+      if (item.prompt >= BIG_PROMPT) {
+        bigN++;
+        bigPrompt += item.prompt;
+        bigRead += item.cacheRead;
+      }
+      if (sample.swap) swaps.push(sample);
+    }
+    return {
+      tries,
+      failed: failedCount,
+      canceled: canceledCount,
+      ttft: median(ttft),
+      ttftN: ttft.length,
+      speed: median(speed),
+      speedN: speed.length,
+      hitRate: prompt > 0 ? cacheRead / prompt : null,
+      bigN,
+      bigHitRate: bigPrompt > 0 ? bigRead / bigPrompt : null,
+      swaps,
+    };
+  }
+}

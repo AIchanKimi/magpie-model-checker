@@ -18,8 +18,8 @@ export interface ProbeTarget {
   provider: string;
   model: string;
   api: Api;
-  /** The reference model the line claims; the model's own id when unset. */
-  claims?: string;
+  /** The reference models a reply may match; the model's own id when unset or empty. */
+  expected?: string[];
 }
 
 export interface ProbeResult {
@@ -31,8 +31,8 @@ export interface ProbeResult {
   routeMismatch: boolean;
   samples: number;
   durationMs: number;
-  /** The reference model the verdict was judged against. */
-  expected?: string;
+  /** The reference models the verdict was judged against. */
+  expected?: string[];
   /** Closed-set probability of the prediction, when the bank is calibrated. */
   probability?: number | null;
   /** The best-ranked reference models, so a near tie can be seen. */
@@ -228,8 +228,9 @@ export async function fingerprint(
         Boolean(item.model && !sameModel(item.model, line) && !sameModel(item.model, target.model)),
     );
     const prediction = analysis.prediction || '';
-    const expected = target.claims || target.model;
-    const exact = analysis.decision === 'scored' && sameModel(prediction, expected);
+    const expected = target.expected?.length ? target.expected : [target.model];
+    const exact =
+      analysis.decision === 'scored' && expected.some((model) => sameModel(prediction, model));
     const candidates = (analysis.results || []).slice(0, 3).map((item) => ({
       model: item.model,
       score: item.score,

@@ -60,7 +60,7 @@ export class IncidentStore {
       for (const incident of data.active || [])
         if (incident && incident.line && incident.active !== false)
           this.active.set(incident.line, incident);
-      this.recent = (data.recent || []).slice(0, 100);
+      this.recent = data.recent || [];
     } catch {
       /* A missing or damaged file starts empty; it never invents incidents. */
     }
@@ -74,8 +74,9 @@ export class IncidentStore {
     return [...this.active.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
+  /** Every released incident, newest first: kept for good, as the strip's black slots read them. */
   listRecent() {
-    return this.recent.slice(0, 100);
+    return this.recent;
   }
 
   isQuarantined(line: string) {
@@ -95,10 +96,7 @@ export class IncidentStore {
     incident.restoredAt = new Date().toISOString();
     incident.updatedAt = incident.restoredAt;
     this.active.delete(line);
-    this.recent = [incident, ...this.recent.filter((item) => item.id !== incident.id)].slice(
-      0,
-      100,
-    );
+    this.recent = [incident, ...this.recent.filter((item) => item.id !== incident.id)];
     await this.save();
     return incident;
   }

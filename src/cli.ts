@@ -10,8 +10,7 @@ if (argv.includes('--help')) {
       '  MAGPIE_FINGERPRINT_GATEWAY, MAGPIE_FINGERPRINT_API_KEY, MAGPIE_FINGERPRINT_DATA_DIR, MAGPIE_FINGERPRINT_BANK_SOURCE',
       '  MAGPIE_FINGERPRINT_ADMIN_KEY (gateway key with Admin; enables line monitoring)',
       '  MAGPIE_FINGERPRINT_USAGE (default ~/.config/magpie/usage.jsonl)',
-      '  MAGPIE_FINGERPRINT_NOTIFY=off, MAGPIE_FINGERPRINT_CHECK_MINUTES=15',
-      '  MAGPIE_FINGERPRINT_QUARANTINE_MINUTES=30',
+      '  MAGPIE_FINGERPRINT_NOTIFY=off',
     ].join('\n'),
   );
   process.exit(0);

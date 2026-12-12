@@ -1,21 +1,40 @@
-/** Shapes the page reads from /api/lines. Kept free of Node imports. */
+/** Shapes the page reads from the service, and the strip's rules. Kept free of Node imports. */
 
 import type { Incident } from './incidents';
+
+/** Why a check ran: by hand, for a slot's anomaly, a quarantined line's slot retest, or a line's slot. */
+export type CheckTrigger = 'manual' | 'anomaly' | 'retest' | 'periodic' | 'config';
 
 export interface LineCheck {
   at: string;
   line: string;
   ok: boolean;
+  /**
+   * The SDK's decision (scored, partial, unscorable, not_model) or this
+   * plugin's: route_mismatch, uncertain (a top probability under the floor),
+   * error (the probe did not run through), unknown_model, busy.
+   */
   decision: string;
   prediction: string;
   family: string;
   samples: number;
   durationMs: number;
-  /** The reference model this check was judged against; missing in checks before it was kept. */
-  expected?: string;
+  /** The reference models this check was judged against. */
+  expected?: string[];
   probability?: number | null;
   candidates?: { model: string; score: number; probability: number | null }[];
+  trigger?: CheckTrigger;
   error?: string;
+}
+
+const NO_VERDICT = new Set(['error', 'route_mismatch', 'uncertain', 'unknown_model', 'busy']);
+
+/** pass and mismatch are verdicts; a probe that failed, was misrouted or unsure is retried. */
+export function checkOutcome(
+  check: Pick<LineCheck, 'ok' | 'decision'>,
+): 'pass' | 'mismatch' | 'inconclusive' {
+  if (check.ok) return 'pass';
+  return NO_VERDICT.has(check.decision) ? 'inconclusive' : 'mismatch';
 }
 
 export interface LineIncidentView {
@@ -30,22 +49,36 @@ export interface LineIncidentView {
   owned: boolean;
 }
 
+/** A span's tries the way Magpie's usage page counts them. */
+export interface LineMetrics {
+  /** Answered or failed tries; canceled and rejected ones are apart. */
+  tries: number;
+  failed: number;
+  canceled: number;
+  /** Median ms to the first token, over the tries of 100+ output tokens. */
+  ttft: number | null;
+  ttftN: number;
+  /** Median output tokens a second over the decode window. */
+  speed: number | null;
+  speedN: number;
+  /** Prompt tokens read from cache over those the vendor counted. */
+  hitRate: number | null;
+}
+
 export interface LineView {
   line: string;
   provider: string;
   model: string;
+  /** Used by an agent in the last ten minutes. */
   active: boolean;
-  judgeable: boolean;
-  /** The reference model the fingerprint is compared with. */
-  claims: string | null;
   lastSeen: string | null;
   lastStatus: number | null;
-  ttftMs: number | null;
-  speed: number | null;
-  cacheHitRate: number | null;
-  failureRate: number;
-  samples: number;
-  anomaly: string | null;
+  /** The last 30 minutes, the window anomalies are judged on. */
+  recent: LineMetrics;
+  /** The last seven days. */
+  week: LineMetrics;
+  /** The current slot's anomalies. */
+  anomalies: string[];
   incident: LineIncidentView | null;
   check: LineCheck | null;
 }
@@ -71,66 +104,138 @@ export interface ReferenceModel {
 }
 
 /**
- * One segment of the uptime strip: `up` passed, `degraded` had a failed probe,
- * a kept-on mismatch or a short quarantine, `down` was mostly quarantined, and
- * `none` predates the line's first verdict.
+ * One two-hour segment of the strip, worst first: `mismatch` (black) a
+ * fingerprint that did not match or a quarantine, `down` (red) most tries
+ * failed, `degraded` (yellow) an anomaly or a share of failures, `up`
+ * (green) tries that went through or a passing check, `none` (gray) no data.
  */
-export type SlotState = 'up' | 'degraded' | 'down' | 'none';
+export type SlotState = 'mismatch' | 'down' | 'degraded' | 'up' | 'none';
+
+export const SLOT_SEVERITY: Record<SlotState, number> = {
+  mismatch: 4,
+  down: 3,
+  degraded: 2,
+  up: 1,
+  none: 0,
+};
 
 export interface UptimeSlot {
   from: string;
   to: string;
   state: SlotState;
-  /** Probes that finished inside the slot. */
+  /** Agents' tries, and this plugin's probe tries apart. */
+  tries: number;
+  failed: number;
+  canceled: number;
+  ownTries: number;
+  ownFailed: number;
+  ttft: number | null;
+  speed: number | null;
+  hitRate: number | null;
   checks: number;
+  passed: number;
+  mismatched: number;
+  quarantined: boolean;
+  anomalies: string[];
 }
 
-/**
- * Folds several lines' strips into one: a slot is down only when every line
- * with data was down, degraded when any of them had trouble.
- */
+/** RED: at least three failed tries and half of them or more (probes included). */
+export const DOWN_FAILED = 3;
+export const DOWN_SHARE = 0.5;
+/** YELLOW by failures alone: at least two, and a tenth of the tries or more. */
+export const DEGRADED_FAILED = 2;
+export const DEGRADED_SHARE = 0.1;
+
+export function slotState(slot: Omit<UptimeSlot, 'state' | 'from' | 'to'>): SlotState {
+  if (slot.mismatched > 0 || slot.quarantined) return 'mismatch';
+  const tries = slot.tries + slot.ownTries;
+  const failed = slot.failed + slot.ownFailed;
+  if (tries > 0 && failed >= DOWN_FAILED && failed / tries >= DOWN_SHARE) return 'down';
+  if (slot.anomalies.length) return 'degraded';
+  if (tries > 0 && failed >= DEGRADED_FAILED && failed / tries >= DEGRADED_SHARE) return 'degraded';
+  if (tries > 0 || slot.passed > 0) return 'up';
+  return 'none';
+}
+
+/** Share of the slots with data that were green or yellow; null with none. */
+export function slotPercent(slots: UptimeSlot[]): number | null {
+  const known = slots.filter((slot) => slot.state !== 'none');
+  if (!known.length) return null;
+  return (
+    known.filter((slot) => slot.state === 'up' || slot.state === 'degraded').length / known.length
+  );
+}
+
+/** Folds several lines' strips into one: each slot takes the worst line's state, and the sums. */
 export function mergeSlots(strips: UptimeSlot[][]): UptimeSlot[] {
   const known = strips.filter((strip) => strip.length);
   if (!known.length) return [];
   return known[0].map((first, index) => {
     const slots = known.map((strip) => strip[index]).filter(Boolean);
-    const states = slots.map((slot) => slot.state).filter((state) => state !== 'none');
-    const state: SlotState = !states.length
-      ? 'none'
-      : states.every((value) => value === 'down')
-        ? 'down'
-        : states.some((value) => value !== 'up')
-          ? 'degraded'
-          : 'up';
+    const worst = slots.reduce((a, b) => (SLOT_SEVERITY[b.state] > SLOT_SEVERITY[a.state] ? b : a));
+    const sum = (
+      key:
+        | 'tries'
+        | 'failed'
+        | 'canceled'
+        | 'ownTries'
+        | 'ownFailed'
+        | 'checks'
+        | 'passed'
+        | 'mismatched',
+    ) => slots.reduce((total, slot) => total + slot[key], 0);
     return {
       from: first.from,
       to: first.to,
-      state,
-      checks: slots.reduce((sum, slot) => sum + slot.checks, 0),
+      state: worst.state,
+      tries: sum('tries'),
+      failed: sum('failed'),
+      canceled: sum('canceled'),
+      ownTries: sum('ownTries'),
+      ownFailed: sum('ownFailed'),
+      ttft: null,
+      speed: null,
+      hitRate: null,
+      checks: sum('checks'),
+      passed: sum('passed'),
+      mismatched: sum('mismatched'),
+      quarantined: slots.some((slot) => slot.quarantined),
+      anomalies: slots.flatMap((slot) => slot.anomalies),
     };
   });
 }
 
 export interface LineSettingView {
-  /** The reference model chosen by hand; null follows the model's name. */
-  expected: string | null;
   always: boolean;
   enforce: boolean;
+  hidden: boolean;
 }
+
+/**
+ * Why a line is out of the main list: hidden by hand (the line or its
+ * provider), its provider cannot be checked (Magpie's decision judge), is
+ * gone from Magpie or switched off, or the line saw no use for seven days.
+ */
+export type HiddenReason = 'manual' | 'provider' | 'undetectable' | 'missing' | 'off' | 'inactive';
 
 export interface ModelView extends LineView {
   /** Ticked in the provider's model list in Magpie. */
   picked: boolean;
-  /** What the model's name matches in the reference bank, whatever the user picked. */
+  /** The reference models its fingerprint may match; empty cannot be checked. */
+  expected: string[];
+  /** What the model's name matches in the reference bank. */
   autoClaims: string | null;
-  expectedSource: 'manual' | 'auto' | null;
+  judgeable: boolean;
+  /**
+   * A version of an expected model the last mismatch pointed to, that the
+   * bank has (deepseek-v4.1-flash and its -1017 release): offered, never adopted by itself.
+   */
+  suggestion: string | null;
   settings: LineSettingView;
-  /** Share of the last seven days the line was not quarantined; null before its first check. */
+  hidden: HiddenReason | null;
   uptime: number | null;
   /** The last seven days in two-hour slots, oldest first. */
   slots: UptimeSlot[];
-  since: string | null;
-  checks: LineCheck[];
   queued: boolean;
   checking: boolean;
 }
@@ -141,6 +246,8 @@ export interface ProviderView {
   off: boolean;
   /** Lines in the log of a provider Magpie no longer has. */
   missing: boolean;
+  /** Hidden by hand. */
+  hidden: boolean;
   uptime: number | null;
   slots: UptimeSlot[];
   models: ModelView[];
@@ -156,8 +263,12 @@ export interface Overview {
   providersError?: string;
   references: ReferenceModel[];
   providers: ProviderView[];
-  /** The latest checks of every line, newest first: this plugin's own history. */
-  recent: LineCheck[];
+}
+
+export interface CheckPage {
+  checks: LineCheck[];
+  more: boolean;
+  total: number;
 }
 
 export type BankUpdate =
