@@ -20,6 +20,11 @@ export interface LineSetting {
    * (its provider off or gone, not used for a week, or not a chat model).
    */
   shown?: boolean;
+  /**
+   * Names a reply called itself by (squashed, served.ts) that a fingerprint
+   * check passed after: the line's own way of naming its model, not a swap.
+   */
+  served?: string[];
 }
 
 export interface ProviderSetting {
@@ -139,5 +144,13 @@ function clean(setting: LineSetting & { expected?: unknown }): LineSetting {
   if (setting.enforce === false) out.enforce = false;
   if (setting.hidden === true) out.hidden = true;
   else if (setting.shown === true) out.shown = true;
+  if (Array.isArray(setting.served)) {
+    const served = [
+      ...new Set(
+        setting.served.filter((item): item is string => typeof item === 'string' && item !== ''),
+      ),
+    ];
+    if (served.length) out.served = served;
+  }
   return out;
 }

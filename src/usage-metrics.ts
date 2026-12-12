@@ -1,11 +1,14 @@
+import { swapped } from './served';
 import type { UsageRow } from './usage-tail';
+
+export { bareModel, squash } from './served';
 
 /**
  * Magpie's own reading of one usage record, ported from internal/usage so the
  * page's numbers are Magpie's: ledger.go (Failed, Canceled, Answered),
  * usage.go (IsRejected, DecodeOf, Decode, HitRate), probes.go (IsProbe),
- * speed_rank.go (which tries count for TTFT and speed) and served.go
- * (bareModel, squash). Keep the two in step; the tests pin the cases.
+ * speed_rank.go (which tries count for TTFT and speed); served.go lives in
+ * served.ts. Keep the two in step; the tests pin the cases.
  */
 
 const STATUS_CANCELED = 499;
@@ -129,38 +132,19 @@ export function trySample(row: UsageRow): TrySample {
   return out;
 }
 
-const VERSION_TAIL =
-  /(?:[-_@:](?:\d{4}-\d{2}-\d{2}|\d{2}-\d{2}|\d{6,8}|\d{3,4}|v\d+:\d+|latest|preview|exp))+$/;
-const VENDOR_DOT =
-  /^(?:(?:global|us-gov|[a-z]{2,4})\.)?(?:anthropic|amazon|meta|mistral|cohere|ai21|deepseek|qwen|openai|google|moonshotai|moonshot|minimax|nvidia|writer|xai|zai)\./;
-const CONTEXT_TAIL = /\[[^\]]*\]$/;
-const WINDOW_TAIL = /@\d+[km]?$/;
-
-/** served.go bareModel: the name without maker, path, version, context or case. */
-export function bareModel(model: string) {
-  let id = model.trim().toLowerCase().replace(CONTEXT_TAIL, '').replace(WINDOW_TAIL, '');
-  const slash = id.lastIndexOf('/');
-  if (slash >= 0) id = id.slice(slash + 1);
-  id = id.replace(VENDOR_DOT, '');
-  const tail = VERSION_TAIL.exec(id);
-  if (tail && tail.index > 0) id = id.slice(0, tail.index);
-  return id;
-}
-
-/** served.go squash. */
-export const squash = (id: string) => id.replace(/[.\-_ ]/g, '');
-
 /**
- * Whether a reply named another model than the one asked for, by the first
- * of served.go Swapped's tests. Magpie forgives more (aliases, relay renames,
- * group routing), so a candidate is confirmed against Magpie's own ledger.
+ * Whether a reply named another model than the one asked for, by Magpie's
+ * own rules (served.go Swapped). The provider's model list is asked apart
+ * (listedAs), once a reply already reads as swapped.
  */
 export function swapCandidate(row: UsageRow) {
   if (!row.served || !row.model) return false;
-  const asked = bareModel(row.model);
-  const served = bareModel(row.served);
-  return Boolean(asked && served && squash(asked) !== squash(served) && asked !== 'auto');
+  return swapped(row.model, row.served);
 }
+
+/** The service tier the reply ran at, else the one sent or asked for; "" when none says. */
+export const tierOf = (row: UsageRow) =>
+  (row.tier_served || row.tier_sent || row.tier_asked || '').trim().toLowerCase();
 
 export const median = (values: number[]) => {
   if (!values.length) return null;

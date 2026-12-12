@@ -20,6 +20,10 @@ export interface UsageRow {
   cache_write?: number;
   reasoning?: number;
   effort?: string;
+  /** The service tier asked for, sent, and the one the reply said it ran at. */
+  tier_asked?: string;
+  tier_sent?: string;
+  tier_served?: string;
   ms?: number;
   ttft_ms?: number;
   first_text_ms?: number;
