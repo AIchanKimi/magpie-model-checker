@@ -16,25 +16,30 @@ unchanged; this plugin adds the monitoring, quarantine and recovery around it.
 
 **Line monitoring**
 
-- Tails `usage.jsonl` and watches only lines used in the last ten minutes; there is no
-  global sweep.
-- Latency, speed or failure-rate shifts trigger a fingerprint check; quiet lines are
-  rechecked every 15 minutes. Metrics never decide anything on their own.
-- Strict verdict: only a scored prediction of the claimed model passes.
+- Tails Magpie's `usage.jsonl`, counts every request, and keeps per-line (provider/model)
+  totals for each two-hour slot on disk.
+- Time to first token, output speed, failures and cache hits follow the rules of
+  Magpie's own usage page.
+- A reply naming another model, a long-prompt cache that collapses, or TTFT or speed far
+  off the seven-day baseline is an anomaly and triggers a fingerprint check; lines in use
+  without anomalies are rechecked once a slot. Metrics only decide when to check; the
+  fingerprint is the only verdict.
 - A failing model is removed from the provider's account and key model lists, so no
   routing group or client reaches it; the provider is switched off only when nothing
   else would be left. Original lists are saved and restored exactly.
+- A quarantined line is retested once a slot and restored when it passes; it can also be
+  released by hand.
 - macOS desktop notification on quarantine, on recovery, and when every member of a
   routing group is out.
-- Exponential-backoff retests from 30 minutes up to 6 hours; manual release on the page.
 
 **Lines page**
 
 - The home page lists models by provider, or grouped by claimed model or by fingerprint.
-- Every group and model has a seven-day status strip and an uptime percentage.
-- Per model: pick the fingerprint it must match, watch it always, choose quarantine or
-  notify-only, and check it on the spot.
-- The plugin keeps its own check history, shown per model and at the bottom of the page.
+- Every group and model has a seven-day status strip: normal, metric shift, API errors,
+  fingerprint mismatch, no requests. Hovering a slot shows its figures.
+- Per model: pick one or more acceptable fingerprints, watch it always, choose quarantine
+  or notify-only, and check it on the spot.
+- The plugin keeps its own check records, paged per model and at the bottom of the page.
 
 ## Install
 
@@ -50,128 +55,178 @@ menu. A check sends three requests to the line and uses that provider's quota.
 
 ## Settings
 
-The monitor is opt-in. It needs a gateway key with Magpie's `Admin` scope, because
-quarantine writes go through `/v1/magpie/admin/`:
+Monitoring stays off until configured. Quarantine writes go through
+`/v1/magpie/admin/`, so it needs a gateway key with Magpie's `Admin` permission:
 
 ```sh
 magpie gateway-key add model-checker
 magpie gateway-key admin <id> local
 ```
 
-Fill in three fields in Magpie's plugin options, or in **Settings** at the top
-right of the lines page:
+Fill these in under the settings button at the top right of the page:
 
-| Option     | Meaning                                                                                        |
-| ---------- | ---------------------------------------------------------------------------------------------- |
-| `apiKey`   | Gateway key the probes use; it must be allowed to request the checked provider/model           |
-| `adminKey` | Gateway key with `Admin`, used to read providers and write quarantines; it can be the same key |
-| `port`     | Port of the plugin's page service, `47388` by default                                          |
+| Field     | Meaning                                                                                               |
+| --------- | ----------------------------------------------------------------------------------------------------- |
+| API key   | The key probes use on the gateway; it must be allowed to call the checked provider/model              |
+| Admin key | A gateway key with `Admin` permission, to read providers and write quarantines; one key may fill both |
+| Port      | The page service port, `47388` by default                                                             |
 
-Magpie's Bun host starts the plugin without your shell's environment, so the keys
-go in the plugin options. Saving from the page makes Magpie restart the service
-with the new options. A standalone `bun start` also reads
-`MAGPIE_FINGERPRINT_ADMIN_KEY`, `MAGPIE_FINGERPRINT_API_KEY` and
-`MAGPIE_FINGERPRINT_PORT`. Keep the admin scope `local` while the plugin runs on
-the same computer. The default shared key cannot be granted the management API;
-create a new one.
+Magpie's Bun host starts the plugin without your shell environment. The page saves
+through Magpie's page API into the plugin's options (`plugins.json`) and Magpie restarts
+the service with them, so the plugin declares no options for the JSON editor. When
+running `bun start` on its own, `MAGPIE_FINGERPRINT_ADMIN_KEY`,
+`MAGPIE_FINGERPRINT_API_KEY` and `MAGPIE_FINGERPRINT_PORT` work too. Keep the key
+`local` when the plugin runs on the same machine. The shared default key cannot be
+given management access; create a new one.
 
 ## Lines page
 
-The home page is every line. Each provider is a collapsible group of its models.
-Switch to **By claimed model** (one model name across providers) or **By
-fingerprint** (lines judged against the same reference model). Providers that are
-off are hidden unless asked for; quarantined lines are always shown.
+The home page is every line. Each provider is a collapsible group of its models;
+switch to **By claimed model** (the same model name across providers) or **By
+fingerprint** (lines judged to be the same reference model).
 
-Each model row shows:
+Each model row has its name, state and actions on top, and below them:
 
-- its state: matches, quarantined, mismatch (kept on), check failed, not checked,
-  no reference, queued or checking;
-- time to first token, output speed, failure rate and cache hit rate, last use and
-  the last check. Speed is counted as on Magpie's usage page: output tokens over the
-  decode window, from the first output or reasoning to the end, without the wait
-  before the first token; a reply held back and let go in one burst tells none;
-- the seven-day status strip and uptime;
-- settings on the right:
-  - **Fingerprint**: _Auto_ strips tier or date suffixes from the model name and looks
-    it up in the reference bank; type to filter and pick any reference model by hand
-    instead. A change rechecks the line against the new fingerprint at once;
-  - **Always watch**: recheck on schedule even when no agent uses it;
-  - **Quarantine on mismatch**: off means a mismatch only notifies and Magpie is not
-    changed;
-- **Check**, **Release** and the line's check history. Each check records the
-  fingerprint it was judged against, the prediction's probability and the
-  runner-up, so jitter between close versions shows (such as
-  `deepseek-v4.1-flash` and `deepseek-v4.1-flash-1017`).
+- requests, failures, TTFT, output speed and cache hits over seven days and the last
+  30 minutes, last use and last check;
+- the full-width seven-day status strip and uptime;
+- the current slot's anomalies, quarantine and version suggestion.
 
-Decision-only providers, the ones Magpie uses internally to judge routing and that
-have no conversation endpoint, are not agent lines and are left off the page.
+Actions:
 
-**Check all** on a group header queues every line in it that has a reference.
+- **Fingerprint**: searchable, multi-select. The first time a line appears, the plugin
+  looks its name up in the bank with tier and date suffixes removed and writes the result
+  into its settings, exactly as a manual pick; from then on it is yours, and a newer bank
+  does not move it. Clearing it matches again. A change rechecks at once;
+- **Always watch**: recheck every slot even when no agent used it for seven days, and
+  never hide it as inactive;
+- **Quarantine on mismatch**: off means a mismatch only notifies;
+- **Check**, **Release**, check records and **Hide**.
+
+Check records are a table: time, line, trigger (anomaly / periodic / retest / manual /
+settings), result, detected model with probability and runner-up, target fingerprint,
+samples and duration, note; **Load more** pages back.
+
+**Check all** on a group header queues every line in it that can be judged.
+
+### Hidden lines
+
+These lines sit in **Hidden** at the bottom, still viewable and usable, with the reason:
+
+| Reason            | Meaning                                                                              |
+| ----------------- | ------------------------------------------------------------------------------------ |
+| Hidden by hand    | Hidden from the model row or the provider header                                     |
+| Provider off      | The provider is off in Magpie (not one the plugin switched off)                      |
+| Undetectable      | A provider with only a decide endpoint and no chat/responses/anthropic one           |
+| Gone from Magpie  | Seen in usage but no longer listed by the management API, such as routing-group rows |
+| Unused for 7 days | No request or check for seven days, and not always watched                           |
+
+Quarantined lines are never hidden.
 
 ### Status strip
 
-The strip covers the last seven days in two-hour slots aligned to Shanghai
-time; the rightmost slot is the current one:
+The strip covers seven days in two-hour slots aligned to even Shanghai hours; the
+rightmost is the current slot. A slot shows its worst case:
 
-| Colour | Meaning                                                                                 |
-| ------ | --------------------------------------------------------------------------------------- |
-| Green  | Data, no quarantine, no failed check                                                    |
-| Amber  | A check failed, a mismatch was kept on, or a quarantine covered less than half the slot |
-| Red    | Quarantined for at least half the slot                                                  |
-| Grey   | Before the line's first verdict; no data                                                |
+| Color  | Meaning                                                                            |
+| ------ | ---------------------------------------------------------------------------------- |
+| Black  | Fingerprint mismatch, or quarantined during the slot                               |
+| Red    | API errors: at least 3 failures and half of the requests or more (probes included) |
+| Yellow | Metric shift: an anomaly recorded in the slot, or at least 2 failures and 10%      |
+| Green  | Requests or a passing check, none of the above                                     |
+| Gray   | No requests                                                                        |
 
-The percentage is the share of the last seven days, since the first verdict, the
-line was not quarantined. A group's strip merges its lines: red only when every
-line with data was red, amber when any of them had trouble. Probe errors and
-models missing from the reference bank are not verdicts and do not start uptime.
+The percentage is the share of green and yellow among slots with data. A group's
+strip takes the worst line per slot and sums the counts. Hovering a slot shows its
+span, requests and failures, probe requests, TTFT/speed/cache, checks and results,
+anomalies and quarantine.
 
-## Verdict and quarantine
+## Metrics
 
-The monitor tails `~/.config/magpie/usage.jsonl` (`MAGPIE_FINGERPRINT_USAGE` to
-override), keeps five-minute buckets per provider/model line, and watches only
-lines seen in the last ten minutes. A shift in time to first token, output speed
-or failure rate triggers one fingerprint check, at least five minutes after the
-previous one. One episode triggers one check: if the shift persists after it, the
-line returns to the periodic schedule; only a shift that returns after more than
-ten minutes away counts as new. Active lines, and lines set to always watch, are
-rechecked every `MAGPIE_FINGERPRINT_CHECK_MINUTES` (15 by default). Metrics only schedule checks;
-the fingerprint is the sole verdict. Only `scored` with a prediction of the claimed
-model passes. `partial`, `unscorable`, `not_model`, a different prediction, or a
-route mismatch fail.
+Metrics follow Magpie's usage page exactly (ported from `internal/usage` and
+`speed_rank.go`):
 
-Predictions are compared to the claimed model after punctuation normalisation,
-otherwise exactly: `claude-opus-5.5` equals `claude-opus-5-5`, but
-`deepseek-v4.1-flash` is not `deepseek-v4.1-flash-1017`. In _Auto_, a relay name
-missing from the bank is retried without its trailing tier or date suffix
-(`-max`, `-xhigh`, `-high`, `-medium`, `-low`, `-minimal`, `-thinking`, or an
-eight-digit date), so `claude-opus-5-5-max` is judged as `claude-opus-5-5`. Pick a
-reference by hand when the name does not match. Magpie logs probes as agent
-`magpie`; the monitor excludes those rows of the probed line while the probe ran.
+- **TTFT** (time to first token): from sending the request to the first token, over
+  answered requests of at least 100 output tokens;
+- **Output speed**: output tokens over the decode window (first output or reasoning
+  token to the end); reasoning models and replies held back then dumped at once are
+  handled or left out by Magpie's rules; at least 100 tokens in the window;
+- both are medians, so one stall or burst does not move them;
+- **Failures**: an error status or message, not an agent cancel; a request refused
+  before reaching a provider is not a try;
+- **Cache hits**: cache reads over input + cache reads + cache writes, skipping requests
+  whose vendor reports no cache data.
 
-A failure is enforced at the finest grain the management API offers. For a
-provider with several accounts or keys, every enabled key and every subscription
-account Magpie reports has its allow list narrowed to exclude the model, so the
-request cannot fall through to another seat. Only if nothing would be left is the
-whole provider switched off, for the current cooldown plus 15 minutes, so Magpie
-does not re-enable it before the retest. The original allow lists are stored in
-`monitor/incidents.json` and written back verbatim on a passing retest or a manual
-**Release**. Quarantines this plugin wrote are lifted for the retest; a provider
-that was already off is never taken over or restored.
+The seven-day figures include the plugin's own probes, as Magpie's usage page counts
+them; the 30-minute figures are the anomaly window and count agent traffic only (a
+probe is a short prompt that never reads a cache, and would pull an idle line's cache
+hits to nearly zero).
 
-Magpie's provider settings show the models you ticked, not per-account allow
-lists, so a quarantined model still looks ticked there; the lines page is the
-source of truth. Accounts or keys the management API cannot name are out of scope
-for automatic quarantine; the plugin only writes refs returned by `providers`.
+## Anomalies, checks and quarantine
 
-The first quarantine raises an `osascript` desktop notification. If every member of
-a routing group that contains the line is quarantined, a second notification
-says the group has no usable line. `MAGPIE_FINGERPRINT_NOTIFY=off` disables
-notifications. Cooldown starts at `MAGPIE_FINGERPRINT_QUARANTINE_MINUTES` (30 by
-default) and backs off to six hours on repeated failures. A probe that fails to
-run is not a verdict: the line keeps its state and only the retry moves.
+**Anomalies**: every 15 seconds the new usage is read and the lines in use evaluated.
+The last 30 minutes are compared with the seven days before (minus slots that were
+quarantined or mismatched); any of these is an anomaly event of the current slot:
 
-The plugin changes no provider setting outside these management calls, and does
-not check lines without a matching reference; those are listed as **No reference**.
+- replies name another model than requested, and Magpie's usage ledger counts it as a
+  swap too (aliases and relay renames are not);
+- long-prompt (≥4096 tokens) cache hits: a baseline of 30% or more drops under a quarter
+  of it (and under 5%); needs 3 current and 10 baseline long prompts;
+- median TTFT above twice the baseline;
+- median output speed under 0.6× or above 1.6× the baseline;
+- the last two need 10 current and 30 baseline samples.
+
+The 15 seconds only paces reading the log and comparing; no request is sent. The
+30-minute window and medians keep single outliers from counting.
+
+**When to check**: each line gets at most one round per need per two-hour slot:
+
+- an anomaly in the slot: one check after it;
+- in use (a request in the last 10 minutes) or always watched: one recheck per slot;
+- quarantined: one retest per slot, restored when it passes.
+
+A round is three sampled requests. A probe error, a routing mismatch or a top
+probability under 60% is no verdict and is retried at once, up to three rounds a slot;
+after that it is recorded and waits for the next slot. Probe requests count in the
+strip, so repeated failures turn the slot red.
+
+**Verdict**: only a `scored` prediction that is one of the line's fingerprints passes;
+`partial`, `unscorable`, `not_model` and a different prediction fail. Names compare
+exactly after punctuation is normalized (`claude-opus-5.5` equals `claude-opus-5-5`, but
+`deepseek-v4.1-flash` does not equal `deepseek-v4.1-flash-1017`). When the prediction is
+another version of the same model, the page suggests adding it to the fingerprints but
+never does so by itself.
+
+**Quarantine** uses the finest grain the management API allows. For a provider with
+several accounts or keys, every enabled key and every subscription account Magpie
+reports gets its allow list narrowed to exclude the model; when nothing would be left,
+the provider is switched off until 15 minutes past the next slot, so Magpie does not
+turn it back on before the retest. Original allow lists are kept in
+`monitor/incidents.json` and written back on a passing retest or **Release**. The
+plugin lifts its own quarantine for the retest; a provider you had switched off is
+never taken over or turned on.
+
+Magpie's provider settings show the models you ticked, not per-account allow lists,
+so a quarantined model still looks ticked there; the lines page is the authority.
+Accounts or keys the management API cannot name are outside automatic quarantine.
+
+**Notifications**: an `osascript` desktop notification on first quarantine, recovery,
+manual release and an unquarantined mismatch; another when every member of a routing
+group containing the line is out. `MAGPIE_FINGERPRINT_NOTIFY=off` turns them off.
+
+## Data
+
+Everything lives in `~/.config/magpie/fingerprint/monitor/` and is never pruned:
+
+| File                   | Contents                                                                              |
+| ---------------------- | ------------------------------------------------------------------------------------- |
+| `slots/YYYY-MM.json`   | Per line and two-hour slot: requests, failures, probes, TTFT, speed, cache, anomalies |
+| `checks/YYYY-MM.jsonl` | Every check in full                                                                   |
+| `settings.json`        | Fingerprints, always watch, quarantine on mismatch, hidden                            |
+| `incidents.json`       | Current and past quarantines with the allow lists before them                         |
+
+Per-request samples stay in memory for eight days as the baseline; slot totals are
+kept for good, for future charts.
 
 ## Reference bank
 

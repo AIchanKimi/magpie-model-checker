@@ -86,10 +86,20 @@ API refuses any request that carries `Origin`, `Sec-Fetch-Site` or
 
 The monitor reads the gateway's own `usage.jsonl` rather than polling every
 provider. `MAGPIE_FINGERPRINT_USAGE` overrides the default
-`~/.config/magpie/usage.jsonl`. Rows whose `session` starts with `mc-` are the
-plugin's probes and are excluded from the baseline. Only lines seen in the recent
-window, plus lines set to always watch, are candidates; there is no global sweep
-of every configured model.
+`~/.config/magpie/usage.jsonl`. It reads new lines every 2 seconds and evaluates
+the lines in use every 15 seconds; neither sends a request. Every row counts,
+with the metrics of Magpie's usage page (`internal/usage`, `speed_rank.go`)
+ported to `src/usage-metrics.ts` and checked against Magpie's own test tables.
+Rows Magpie marks as its own probes, MCP calls or searches count nowhere, as in
+Magpie.
+
+The plugin's probe rows are told apart by key: a row with `session` `mc-…`, or
+one logged as agent `magpie` on the probed line during a probe, teaches the
+monitor the probe key's `callerKeyId`, and every later row under that key is the
+plugin's. Probe rows count in the seven-day figures and in the status strip's
+failures, as Magpie's usage page counts them, but not in the anomaly windows
+(the 30 minutes and the baseline) nor in the 30-minute figures: a probe is a
+short fixed prompt that never reads a cache.
 
 Four management calls are used:
 
@@ -105,6 +115,12 @@ Four management calls are used:
 - `GET /v1/magpie/admin/routing-groups` names the groups a line can reach. It is
   read only, to notify when every member of a group is quarantined.
 
+One usage call is read: `GET /v1/magpie/usage/requests?period=7d&day=…&provider=…&model=…`
+with the same key. Its `provider_speeds[].swapped` is Magpie's own count of replies
+naming another model (`served.go`, which forgives aliases, relay renames and group
+routing); a self-named swap is an anomaly only when this count agrees. If the call
+fails, the reply's name alone triggers a check.
+
 The plugin never writes an allow list it did not first save in
 `monitor/incidents.json`. The management API does not expose the current
 `accountModels` for every provider, so the snapshot must be taken before the
@@ -114,16 +130,16 @@ leaves it alone on retry and on release.
 The probe sends the same three numeric challenges through the local gateway and
 marks its request with `X-Magpie-Session: mc-…`, which Magpie does not log for
 this caller: usage rows show agent `magpie` and the probe key's `callerKeyName`.
-The monitor excludes rows of the probed line logged as agent `magpie` while the
-probe ran. One round is three requests, so
+One round is three requests, so
 the local probe ticket accepts exactly three. Magpie strips
 `X-Magpie-Provider` and `X-Magpie-Model` from a caller that presents a gateway
 key (`internal/gateway/routing_untold.go`); another Magpie is still told them,
 and the probe declares itself with `User-Agent: magpie/…` so the route headers
 survive. Both headers are compared with the claimed line. If they are absent the
 route check is skipped, and the fingerprint verdict alone decides. The
-fingerprint verdict is the only enforcement trigger; latency, throughput and
-failure rate only schedule a check.
+fingerprint verdict is the only enforcement trigger; anomalies only schedule a
+check. A probe error, a routing mismatch or a top probability under 60% is no
+verdict and is retried at once, up to three rounds per two-hour slot.
 
 Magpie's provider page shows the models the user ticked. Per-account allow
 lists written through `provider/accountmodels` are not shown there, so a model
@@ -145,36 +161,44 @@ evidence, not identity authentication.
 
 ## Options and persistence
 
-Plugin options accept `apiKey`, `adminKey` and `port`, plus `gateway`,
-`dataDir` and `bankSource`. An empty `port` falls back to `47388`.
+The plugin declares no `magpie.options`; the page's settings dialog saves
+`apiKey`, `adminKey` and `port` through Magpie's page options API
+(`POST /api/plugin-pages/options`) into `plugins.json`, and Magpie restarts the
+host with them. `magpie.page.service.option` stays `port`, so a host that runs
+no page services can still move the service. `gateway`, `dataDir` and
+`bankSource` are read too. An empty `port` falls back to `47388`.
 `MAGPIE_FINGERPRINT_DATA_DIR` overrides persistence;
 `MAGPIE_FINGERPRINT_BANK_SOURCE` can point to a local bank directory for fully
 offline scoring.
 
 Under the data directory, `monitor/` holds the plugin's own state, written
-atomically with owner-only permissions:
+atomically with owner-only permissions and never pruned:
 
-| File             | Contents                                                                                                                                                                    |
-| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `incidents.json` | Active quarantines with the allow lists to restore, and the last 100 released ones                                                                                          |
-| `settings.json`  | Per line: hand-picked fingerprint, always watch, quarantine on mismatch, and the first verdict time                                                                         |
-| `checks.jsonl`   | Every check, newest last, with the fingerprint it was judged against and the top three candidates; rotated at 5 MiB. The last 2000 are loaded for history and status strips |
+| File                   | Contents                                                                                                                                                 |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `incidents.json`       | Active quarantines with the allow lists to restore, and every released one                                                                               |
+| `settings.json`        | Per line: fingerprints, always watch, quarantine on mismatch, hidden; per provider: hidden                                                               |
+| `checks/YYYY-MM.jsonl` | Every check with its trigger, the fingerprints it was judged against and the top candidates. A legacy `checks.jsonl` is migrated and renamed `.migrated` |
+| `slots/YYYY-MM.json`   | Per line and two-hour slot (even Shanghai hours): tries, failures, probe tries, median TTFT and speed, cache tokens, self-named swaps, anomalies         |
 
-These are independent of upstream Fingerprint's job files; this plugin has no
-batch jobs. The status strip is derived from `incidents.json` and
-`checks.jsonl`, so a quarantine older than the last 100 releases no longer shows.
+Per-request samples are kept in memory for eight days and rebuilt from
+`usage.jsonl` at start; slot totals stay on disk. These files are independent
+of upstream Fingerprint's job files; this plugin has no batch jobs. The status
+strip is derived from slots, checks and incidents.
 
 The page talks to the service with a bearer token injected into its boot
 document:
 
-| Endpoint                       | Purpose                                                                       |
-| ------------------------------ | ----------------------------------------------------------------------------- |
-| `GET /api/overview`            | Providers, models, states, settings, status strips, recent checks, bank state |
-| `POST /api/lines/check`        | Queue `{ line }` or `{ lines: [] }`; answers `{ queued }` at once             |
-| `POST /api/lines/config`       | `{ line, expected?, always?, enforce? }`; `expected` must be in the bank      |
-| `POST /api/lines/unquarantine` | `{ line }`: restore the saved allow lists                                     |
-| `POST /api/bank/check`         | Check the reference bank for an update now                                    |
-| `GET /api/lines`               | The monitor's raw snapshot                                                    |
+| Endpoint                                     | Purpose                                                                                                  |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `GET /api/overview`                          | Providers, models, states, settings, status strips, hidden reasons, bank state                           |
+| `GET /api/lines/checks?line=&before=&limit=` | A page of check records, newest first, with the total                                                    |
+| `POST /api/lines/check`                      | Queue `{ line }` or `{ lines: [] }`; answers `{ queued }` at once                                        |
+| `POST /api/lines/config`                     | `{ line, expected?, always?, enforce?, hidden? }`; `expected` is up to 20 bank models, `null` re-matches |
+| `POST /api/providers/config`                 | `{ id, hidden }`                                                                                         |
+| `POST /api/lines/unquarantine`               | `{ line }`: restore the saved allow lists                                                                |
+| `POST /api/bank/check`                       | Check the reference bank for an update now                                                               |
+| `GET /api/lines`                             | The monitor's raw snapshot                                                                               |
 
 The service checks the reference bank at start and every 24 hours. It compares
 the cached detector SHA-256 with `bundle.json` and downloads the new snapshot
