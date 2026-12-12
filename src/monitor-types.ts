@@ -283,7 +283,19 @@ export interface ProviderView {
   models: ModelView[];
 }
 
+/** Which lines an overview carries: the main list, the archive, all, or none (the header alone). */
+export type OverviewScope = 'all' | 'main' | 'archive' | 'none';
+
 export interface Overview {
+  scope: OverviewScope;
+  /** Counts over every line, whatever the scope. */
+  summary: {
+    providers: number;
+    lines: number;
+    active: number;
+    quarantined: number;
+    archived: number;
+  };
   enabled: boolean;
   reason?: string;
   adminReady: boolean;

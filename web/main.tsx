@@ -2,14 +2,13 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import {
+  Archive,
   ArrowClockwise,
   CaretLeft,
   CaretRight,
   Check,
   CircleNotch,
   ClockCounterClockwise,
-  Eye,
-  EyeSlash,
   Gear,
   Info,
   Moon,
@@ -17,6 +16,7 @@ import {
   Play,
   Plus,
   Sun,
+  TrayArrowUp,
   WarningCircle,
   X,
 } from '@phosphor-icons/react';
@@ -34,6 +34,7 @@ import {
   type PageState,
   type SlotState,
   type UptimeSlot,
+  type OverviewScope,
   type WirePageState,
 } from '../src/monitor-types';
 import { embedded, pluginOptions, subscribeTheme } from './magpie';
@@ -157,9 +158,9 @@ const triggerLabel = (trigger: CheckTrigger | undefined) =>
 
 const hiddenLabel = (reason: HiddenReason) =>
   reason === 'manual'
-    ? tr('手动隐藏', 'Hidden by hand')
+    ? tr('手动归档', 'Archived by hand')
     : reason === 'provider'
-      ? tr('provider 已隐藏', 'Provider hidden')
+      ? tr('provider 已归档', 'Provider archived')
       : reason === 'undetectable'
         ? tr('无法检测（Magpie 内部决策模型）', 'Cannot be checked (Magpie’s decision model)')
         : reason === 'missing'
@@ -303,7 +304,7 @@ function Uptime({ value, slots }: { value: number | null; slots: UptimeSlot[] })
   );
 }
 
-/** Hides on a second click: the first asks, and the question lapses after a few seconds. */
+/** Archives on a second click: the first asks, and the question lapses after a few seconds. */
 function HideButton({
   label,
   confirm,
@@ -338,7 +339,7 @@ function HideButton({
             onHide();
           }}
         >
-          <EyeSlash size={13} />
+          <Archive size={13} />
           {tr(`确认${confirm}`, confirm)}
         </button>
         <button
@@ -361,7 +362,7 @@ function HideButton({
       disabled={disabled}
       onClick={() => setArmed(true)}
     >
-      <EyeSlash size={14} />
+      <Archive size={14} />
     </button>
   );
 }
@@ -384,7 +385,7 @@ function ShowButton({
       disabled={disabled}
       onClick={onShow}
     >
-      <Eye size={14} />
+      <TrayArrowUp size={14} />
     </button>
   );
 }
@@ -536,8 +537,8 @@ function groupsOf(state: PageState, view: View, query: string, hidden: boolean) 
                   off: Boolean(provider?.off),
                   missing: Boolean(provider?.missing),
                   hidden: Boolean(provider?.hidden),
-                  uptime: hidden ? null : (provider?.uptime ?? null),
-                  slots: hidden ? [] : (provider?.slots ?? []),
+                  uptime: provider?.uptime ?? null,
+                  slots: provider?.slots ?? [],
                 };
               },
             ],
@@ -662,9 +663,14 @@ function App() {
     return () => window.removeEventListener('message', onMessage);
   }, []);
 
+  const scope: OverviewScope = tab === 'hidden' ? 'archive' : tab === 'history' ? 'none' : 'main';
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
   const load = useCallback(async () => {
+    const asked = scopeRef.current;
     try {
-      const next = unpackPageState(await api<WirePageState>('api/overview'));
+      const next = unpackPageState(await api<WirePageState>(`api/overview?scope=${asked}`));
+      if (asked !== scopeRef.current) return null;
       setState(next);
       setError('');
       return next;
@@ -689,7 +695,7 @@ function App() {
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [load]);
+  }, [load, scope]);
   useEffect(() => {
     if (!state || !focus.current) return;
     const target = document.getElementById(`group-provider:${focus.current}`);
@@ -724,26 +730,23 @@ function App() {
   };
   const checkBank = () => act('bank', 'api/bank/check', {});
 
+  const loaded = state?.scope === scope;
   const groups = useMemo(
-    () => (state ? groupsOf(state, view, query, false) : []),
+    () => (state?.scope === 'main' ? groupsOf(state, view, query, false) : []),
     [state, view, query, lang],
   );
   const hiddenGroups = useMemo(
-    () => (state ? groupsOf(state, 'provider', query, true) : []),
+    () => (state?.scope === 'archive' ? groupsOf(state, 'provider', query, true) : []),
     [state, query, lang],
   );
-  const hiddenCount = hiddenGroups.reduce((sum, group) => sum + group.rows.length, 0);
-  const totals = useMemo(() => {
-    const rows = (state?.providers.flatMap((provider) => provider.models) || []).filter(
-      (row) => !row.hidden,
-    );
-    return {
-      providers: new Set(rows.map((row) => row.provider)).size,
-      lines: rows.length,
-      active: rows.filter((row) => row.active).length,
-      quarantined: rows.filter((row) => row.incident).length,
-    };
-  }, [state]);
+  const hiddenCount = state?.summary.archived ?? 0;
+  const totals = state?.summary ?? {
+    providers: 0,
+    lines: 0,
+    active: 0,
+    quarantined: 0,
+    archived: 0,
+  };
   const referenceOptions = useMemo(
     () =>
       (state?.references || []).map((reference) => ({ value: reference.id, label: reference.id })),
@@ -783,8 +786,8 @@ function App() {
               [
                 'hidden',
                 state
-                  ? tr(`已隐藏（${hiddenCount}）`, `Hidden (${hiddenCount})`)
-                  : tr('已隐藏', 'Hidden'),
+                  ? tr(`归档（${hiddenCount}）`, `Archive (${hiddenCount})`)
+                  : tr('归档', 'Archive'),
               ],
               ['history', tr('检测记录', 'Checks')],
             ] as const
@@ -957,7 +960,8 @@ function App() {
             </span>
           </div>
         )}
-        {state && (tab === 'provider' || tab === 'fingerprint') && (
+        {state && !loaded && <div className="empty">{tr('加载中…', 'Loading…')}</div>}
+        {state && loaded && (tab === 'provider' || tab === 'fingerprint') && (
           <>
             {!groups.length && (
               <div className="empty">
@@ -972,19 +976,19 @@ function App() {
             <div className="groups">{groups.map((group) => card(group, false))}</div>
           </>
         )}
-        {state && tab === 'hidden' && (
+        {state && loaded && tab === 'hidden' && (
           <>
             <p className="hint tab-hint">
               {tr(
-                '手动隐藏的、provider 已关闭或已不存在的、无法检测的，以及 7 天没用过的线路。隐藏只影响显示，监控和检测照常；已隔离的线路不会被隐藏。点睁开的眼睛即可显示。',
-                'Lines hidden by hand, of a provider that is off or gone, that cannot be checked, or unused for 7 days. Hiding only affects the list; monitoring and checks go on, and a quarantined line is never hidden. Click the open eye to show one.',
+                '手动归档的、provider 已关闭或已不存在的、无法检测的，以及 7 天没用过的线路。归档的线路不做任何自动检测，自称其他模型也不隔离、不通知，只记录用量；手动检测照常可用。自动归档的线路重新被使用或 provider 重新开启后，会回到主列表。',
+                'Lines archived by hand, of a provider that is off or gone, that cannot be checked, or unused for 7 days. An archived line gets no check of its own accord, and a reply naming another model neither quarantines it nor notifies; its usage is still read, and a check by hand still runs. A line archived by itself comes back once it is used again or its provider is on again.',
               )}
             </p>
             {!hiddenGroups.length ? (
               <div className="empty">
                 {query
                   ? tr('没有匹配的线路。', 'No lines match.')
-                  : tr('没有隐藏的线路。', 'No hidden lines.')}
+                  : tr('没有归档的线路。', 'No archived lines.')}
               </div>
             ) : (
               <div className="groups">{hiddenGroups.map((group) => card(group, true))}</div>
@@ -1061,7 +1065,7 @@ function GroupCard({
   return (
     <section
       id={`group-${group.key}`}
-      className={`group ${open ? 'open' : ''} ${group.off || group.missing || hiddenList ? 'off' : ''}`}
+      className={`group ${open ? 'open' : ''} ${group.off || group.missing ? 'off' : ''}`}
     >
       <div className="group-head">
         <button className="group-toggle" aria-expanded={open} onClick={onToggle}>
@@ -1075,7 +1079,7 @@ function GroupCard({
             {group.missing && (
               <Badge tone="muted">{tr('Magpie 中已不存在', 'Gone from Magpie')}</Badge>
             )}
-            {group.hidden && <Badge tone="muted">{tr('已隐藏', 'Hidden')}</Badge>}
+            {group.hidden && <Badge tone="muted">{tr('已归档', 'Archived')}</Badge>}
             {quarantined > 0 && (
               <Badge tone="black">
                 {tr(`${quarantined} 已隔离`, `${quarantined} quarantined`)}
@@ -1114,7 +1118,10 @@ function GroupCard({
         {group.provider &&
           (hiddenList ? (
             <ShowButton
-              label={tr('显示这个 provider 的全部线路', 'Show this provider and all its lines')}
+              label={tr(
+                '取消归档这个 provider 及其全部线路',
+                'Unarchive this provider and all its lines',
+              )}
               disabled={!enabled || pending.has(`provider:${group.provider}`)}
               onShow={() => actions.hideProvider(group.provider!, false, true)}
             />
@@ -1122,8 +1129,8 @@ function GroupCard({
             <>
               <span className="ctl-gap" aria-hidden="true" />
               <HideButton
-                label={tr('隐藏这个 provider', 'Hide this provider')}
-                confirm={tr('隐藏 provider', 'Hide provider')}
+                label={tr('归档这个 provider', 'Archive this provider')}
+                confirm={tr('归档 provider', 'Archive provider')}
                 disabled={!enabled || pending.has(`provider:${group.provider}`)}
                 onHide={() => actions.hideProvider(group.provider!, true)}
               />
@@ -1287,13 +1294,13 @@ function ModelRow({
           {hiddenList ? (
             row.hidden === 'provider' ? (
               <ShowButton
-                label={tr('取消隐藏所属的 provider', 'Show its provider')}
+                label={tr('取消归档所属的 provider', 'Unarchive its provider')}
                 disabled={!enabled || pending.has(`provider:${row.provider}`)}
                 onShow={() => actions.hideProvider(row.provider, false)}
               />
             ) : (
               <ShowButton
-                label={tr('显示这条线路', 'Show this line')}
+                label={tr('取消归档这条线路', 'Unarchive this line')}
                 disabled={!enabled || configuring}
                 onShow={() => actions.configure(row.line, { hidden: false })}
               />
@@ -1304,10 +1311,10 @@ function ModelRow({
               <HideButton
                 label={
                   row.incident
-                    ? tr('已隔离的线路不能隐藏', 'A quarantined line cannot be hidden')
-                    : tr('隐藏这条线路', 'Hide this line')
+                    ? tr('已隔离的线路不能归档', 'A quarantined line cannot be archived')
+                    : tr('归档这条线路', 'Archive this line')
                 }
-                confirm={tr('隐藏线路', 'Hide line')}
+                confirm={tr('归档线路', 'Archive line')}
                 disabled={!enabled || configuring || Boolean(row.incident)}
                 onHide={() => actions.configure(row.line, { hidden: true })}
               />

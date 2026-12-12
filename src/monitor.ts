@@ -34,6 +34,7 @@ import {
   type ModelView,
   type MonitorSnapshot,
   type Overview,
+  type OverviewScope,
   type ProviderView,
   type ReferenceModel,
   type ReferenceView,
@@ -365,6 +366,7 @@ export class LineMonitor {
     const name = squash(bareModel(served));
     if (this.settings.get(line).served?.includes(name)) return;
     const providers = await this.cachedProviders().catch(() => null);
+    if (this.archived(line, providers, now)) return;
     const info = providers?.find((provider) => provider.id === parts.provider);
     const names = Object.fromEntries(
       (info?.models || []).filter((model) => model.name).map((model) => [model.id, model.name!]),
@@ -372,7 +374,7 @@ export class LineMonitor {
     if (listedAs(names, parts.model, served)) return;
     const message = `回复自称 ${served}，请求的是 ${parts.model}`;
     this.noteAnomaly(line, 'swap', message, now);
-    const judgeable = this.judgeable(line) && !this.quiet(line, providers);
+    const judgeable = this.judgeable(line);
     if (this.settings.get(line).enforce === false) {
       void this.notify('回复自称其他模型（未隔离）', `${line}：${message}`);
     } else {
@@ -735,27 +737,24 @@ export class LineMonitor {
     for (const line of lines) {
       if (this.checking.has(line) || this.triggers.has(line)) continue;
       if (!this.judgeable(line)) continue;
-      if (this.quiet(line, providers)) continue;
+      if (this.archived(line, providers, now)) continue;
       const trigger = this.needs(line, now);
       if (trigger) this.enqueue(line, trigger);
     }
   }
 
   /**
-   * Lines no probe goes to of its own accord: hidden by hand or under a
-   * hidden provider, a provider that is gone, a decision API, or a provider
-   * off by someone else (one this plugin turned off is still retested).
-   * A check by hand still runs.
+   * An archived line (by hand, with its provider, a provider off or gone, a
+   * decision API, or unused for a week) gets nothing of its own accord: no
+   * check, no anomaly check, no quarantine for a swap. Its usage is still
+   * read, and a check by hand still runs. A quarantined line is archived only
+   * by hand, so this plugin's own quarantines go on being retested.
    */
-  private quiet(line: string, providers: AdminProvider[] | null) {
+  private archived(line: string, providers: AdminProvider[] | null, now: number) {
     const parts = splitLine(line);
     if (!parts) return true;
-    if (this.settings.get(line).hidden || this.settings.provider(parts.provider).hidden)
-      return true;
-    if (!providers) return false;
-    const info = this.findProvider(providers, parts.provider);
-    if (!info || decideOnly(info)) return true;
-    return Boolean(info.off) && !this.incidents.isQuarantined(line);
+    const info = providers ? this.findProvider(providers, parts.provider) : undefined;
+    return this.hiddenReason(line, info, Boolean(providers) && !info, now) !== null;
   }
 
   private enqueue(line: string, trigger: CheckTrigger) {
@@ -1345,7 +1344,7 @@ export class LineMonitor {
   }
 
   /** Every provider with its models, each model's state, settings and strip; hidden ones say why. */
-  async overview(): Promise<Overview> {
+  async overview(scope: OverviewScope = 'all'): Promise<Overview> {
     const now = this.now();
     let admin: AdminProvider[] = [];
     let providersError: string | undefined;
@@ -1389,14 +1388,18 @@ export class LineMonitor {
         if (!reason) visible.push(line);
       }
     await this.adopt(visible);
+    const inScope = (line: string) =>
+      scope === 'all' ||
+      (scope === 'main' ? !reasons.get(line) : scope === 'archive' && Boolean(reasons.get(line)));
     const rank = (model: ModelView) =>
       model.incident ? 0 : model.active ? 1 : model.picked ? 2 : 3;
     const providers: ProviderView[] = [...found.entries()]
       .map(([id, item]) => {
         const models = [...item.lines.entries()]
+          .filter(([line]) => inScope(line))
           .map(([line, picked]) => this.modelView(line, picked, reasons.get(line) ?? null, now))
           .sort((a, b) => rank(a) - rank(b) || a.model.localeCompare(b.model));
-        const shown = models.filter((model) => !model.hidden);
+        const shown = scope === 'archive' ? models : models.filter((model) => !model.hidden);
         const percents = shown
           .map((model) => model.uptime)
           .filter((value): value is number => value !== null);
@@ -1414,7 +1417,16 @@ export class LineMonitor {
         };
       })
       .filter((provider) => provider.models.length);
+    const active = now - this.activeWindowMs;
     return {
+      scope,
+      summary: {
+        providers: new Set(visible.map((line) => splitLine(line)!.provider)).size,
+        lines: visible.length,
+        active: visible.filter((line) => this.stats.lastSeen(line) >= active).length,
+        quarantined: visible.filter((line) => this.incidents.isQuarantined(line)).length,
+        archived: reasons.size - visible.length,
+      },
       enabled: this.enabled,
       ...(this.reason ? { reason: this.reason } : {}),
       adminReady: this.admin.enabled,

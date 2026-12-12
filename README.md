@@ -88,7 +88,7 @@ Four tabs sit at the top:
   each group opening to that line at every provider. Tier and date suffixes (`-max`,
   `-1017`, …) differ between vendors, so grouping by name would split one model; a line
   with several target fingerprints shows in each group;
-- **Hidden**: see below;
+- **Archive**: see below;
 - **Checks**: every line's check records, page by page.
 
 Each model row has its name, state and actions on top, and below them:
@@ -106,11 +106,11 @@ Actions:
   into its settings, exactly as a manual pick; from then on it is yours, and a newer bank
   does not move it. Clearing it matches again. A change rechecks at once;
 - **Always watch**: check once every two-hour slot even while no agent uses it (a line
-  in use is checked every 20 minutes anyway), and never hide it as inactive;
+  in use is checked every 20 minutes anyway), and never archive it as inactive;
 - **Quarantine on mismatch**: off means a mismatch only notifies;
 - **Check**, **Release**, check records;
-- **Hide**, set apart at the far right: one click turns it into **Hide line**, a second
-  one hides; five seconds without it, or Esc, puts it back.
+- **Archive**, set apart at the far right: one click turns it into **Archive line**, a
+  second one archives; five seconds without it, or Esc, puts it back.
 
 Check records are a table: time, line, trigger (anomaly / periodic / retest / manual /
 settings), result, detected model with probability and runner-up, target fingerprint,
@@ -120,31 +120,34 @@ are newer, with a link back to page 1.
 
 **Check all** on a group header queues every line in it that can be judged.
 
-### Hidden lines
+### Archive
 
-These lines sit in the **Hidden** tab, still viewable and usable, with the reason. In the
-main list the hide button is a struck-out eye and asks first; in **Hidden** it is always
-an open eye that shows at once:
+These lines sit in the **Archive** tab, with their status strips and actions as in the
+main list, and the reason; only a group whose provider is off or gone is dimmed. In the
+main list the archive button asks first; in **Archive** unarchiving is one click:
 
 | Reason            | Meaning                                                                              |
 | ----------------- | ------------------------------------------------------------------------------------ |
-| Hidden by hand    | Hidden from the model row or the provider header                                     |
+| Archived by hand  | Archived from the model row or the provider header                                   |
 | Provider off      | The provider is off in Magpie (not one the plugin switched off)                      |
 | Undetectable      | A provider with only a decide endpoint and no chat/responses/anthropic one           |
 | Gone from Magpie  | Seen in usage but no longer listed by the management API, such as routing-group rows |
 | Unused for 7 days | No request or check for seven days, and not always watched                           |
 
-Quarantined lines are never hidden.
+An archived line gets nothing of its own accord: no scheduled check, no anomaly check,
+and a reply naming another model neither quarantines it nor notifies. Its usage is still
+read, and a check by hand still runs. A quarantined line is archived only by hand, so the
+plugin's own quarantines go on being retested. A line archived by itself (provider off,
+unused for a week, …) comes back to the main list once it is used again or its provider
+is on again.
 
-No probe goes on its own to a line hidden by hand, under a hidden or vanished provider, a
-decision API, or a provider someone else turned off (one this plugin turned off for a
-quarantine is still retested). Their usage is still read, and a reply naming another model
-still quarantines them; a check by hand still runs.
+Unarchiving a line archived by hand just unarchives it. Unarchiving one archived by itself
+marks it kept by hand, and it stays in the main list until archived again. Unarchiving a
+provider group unarchives the provider and all its lines; unarchiving a line archived
+with its provider unarchives the provider.
 
-Showing a line hidden by hand unhides it. Showing one hidden by itself (provider off,
-unused for a week, …) marks it shown by hand, and it stays in the main list until hidden
-again. Showing a provider group unhides the provider and shows all its lines; showing a
-line hidden with its provider unhides the provider.
+Each tab asks for its own data and only the open tab refreshes: the main list fetches the
+lines not archived, **Archive** the archived ones, and **Checks** the header alone.
 
 ### Status strip
 
@@ -297,12 +300,12 @@ group containing the line is out. `MAGPIE_FINGERPRINT_NOTIFY=off` turns them off
 
 Everything lives in `~/.config/magpie/fingerprint/monitor/` and is never pruned:
 
-| File                   | Contents                                                                                                        |
-| ---------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `slots/YYYY-MM.json`   | Per line and two-hour slot: requests, failures, probes, TTFT, speed, cache, anomalies                           |
-| `checks/YYYY-MM.jsonl` | Every check in full                                                                                             |
-| `settings.json`        | Fingerprints, always watch, quarantine on mismatch, hidden or shown by hand, self-names a passing check cleared |
-| `incidents.json`       | Current and past quarantines with the allow lists before them                                                   |
+| File                   | Contents                                                                                                         |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `slots/YYYY-MM.json`   | Per line and two-hour slot: requests, failures, probes, TTFT, speed, cache, anomalies                            |
+| `checks/YYYY-MM.jsonl` | Every check in full                                                                                              |
+| `settings.json`        | Fingerprints, always watch, quarantine on mismatch, archived or kept by hand, self-names a passing check cleared |
+| `incidents.json`       | Current and past quarantines with the allow lists before them                                                    |
 
 Per-request samples stay in memory for eight days for the reference stretches and windows; slot totals are
 kept for good, for future charts.

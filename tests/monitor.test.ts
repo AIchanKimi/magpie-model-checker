@@ -371,6 +371,31 @@ describe('line monitor', () => {
       'sleepy/m1': 'off',
       'gone/m1': 'missing',
     });
+    // Each tab asks for its own lines; the counts cover them all.
+    const lines = async (scope: 'main' | 'archive' | 'none') =>
+      (await monitor.overview(scope)).providers.flatMap((provider) =>
+        provider.models.map((model) => model.line),
+      );
+    expect(await lines('main')).toEqual(['acme/m1']);
+    expect((await lines('archive')).sort()).toEqual([
+      'acme/m2',
+      'acme/m3',
+      'gone/m1',
+      'judge/decision-model-preview',
+      'sleepy/m1',
+    ]);
+    expect(await lines('none')).toEqual([]);
+    expect((await monitor.overview('none')).summary).toEqual({
+      providers: 1,
+      lines: 1,
+      active: 1,
+      quarantined: 0,
+      archived: 5,
+    });
+    const archive = (await monitor.overview('archive')).providers.find(
+      (item) => item.id === 'acme',
+    )!;
+    expect(archive.slots).toHaveLength(84);
     await monitor.configureProvider('acme', { hidden: true });
     const hidden = (await monitor.overview()).providers.find((item) => item.id === 'acme')!;
     expect(hidden.hidden).toBe(true);
@@ -617,6 +642,17 @@ describe('line monitor micro cycle', () => {
     expect(monitor.snapshot().lines[0].anomalies).toEqual([]);
   });
 
+  test('an archived line is neither quarantined nor notified for a swap', async () => {
+    const { monitor, use, notifications } = await fixture(acme());
+    await monitor.configure('acme/m1', { hidden: true });
+    await use(row(Date.now() - 1000, { served: 'm2' }));
+    await inner(monitor).tick();
+    await Bun.sleep(50);
+    expect(monitor.snapshot().incidents).toEqual([]);
+    expect(notifications).toEqual([]);
+    expect(monitor.checks({}).checks).toEqual([]);
+  });
+
   test('a line set not to quarantine only notifies of a swap, and checks it', async () => {
     const { monitor, use, notifications } = await fixture(acme());
     await monitor.configure('acme/m1', { enforce: false });
@@ -708,7 +744,7 @@ describe('line monitor schedule', () => {
     expect(count()).toBe(4);
   });
 
-  test('no probe of its own accord to a line hidden, or under a provider off; by hand it runs', async () => {
+  test('an archived line, by hand or under a provider off, gets no check of its own; by hand it runs', async () => {
     let clock = BASE + 10 * 60_000;
     const off = acme();
     off[0].off = true;

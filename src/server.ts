@@ -14,7 +14,12 @@ import {
 } from './reference-bank';
 import { serviceIdentity, VERSION } from './service-identity';
 import { LineMonitor } from './monitor';
-import { packPageState, type BankUpdate, type PageState } from './monitor-types';
+import {
+  packPageState,
+  type BankUpdate,
+  type OverviewScope,
+  type PageState,
+} from './monitor-types';
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const json = (data: unknown, status = 200, headers: HeadersInit = {}) =>
@@ -194,10 +199,10 @@ export async function startServer(input: Options = {}) {
     };
   }
 
-  async function pageState(): Promise<PageState> {
+  async function pageState(scope: OverviewScope = 'all'): Promise<PageState> {
     return {
       version: VERSION,
-      ...(await monitor.overview()),
+      ...(await monitor.overview(scope)),
       bank: await bankState(),
       config: {
         port: opt.port,
@@ -247,9 +252,12 @@ export async function startServer(input: Options = {}) {
         if (api) {
           const path = url.pathname;
           let response: Response;
-          if (path === '/api/overview' && req.method === 'GET')
-            response = json(packPageState(await pageState()));
-          else if (path === '/api/lines' && req.method === 'GET')
+          if (path === '/api/overview' && req.method === 'GET') {
+            const asked = url.searchParams.get('scope');
+            const scope: OverviewScope =
+              asked === 'main' || asked === 'archive' || asked === 'none' ? asked : 'all';
+            response = json(packPageState(await pageState(scope)));
+          } else if (path === '/api/lines' && req.method === 'GET')
             response = json(monitor.snapshot());
           else if (path === '/api/bank/check' && req.method === 'POST') {
             await checkBankUpdate(true);
