@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startServer } from '../src/server';
@@ -14,6 +15,19 @@ const api = (path: string, init: RequestInit = {}) =>
       'content-type': 'application/json',
       ...init.headers,
     },
+  });
+// Bun 1.4.x refuses to put a Host header it can't reach on the wire (it answers
+// 502 itself), so a rebinding test has to speak HTTP to the listener directly.
+const rawStatus = (host: string) =>
+  new Promise<number>((resolve, reject) => {
+    const socket = connect(service.port!, '127.0.0.1', () => {
+      socket.write(`GET / HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+    });
+    let data = '';
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk) => (data += chunk));
+    socket.on('end', () => resolve(Number(data.split(' ')[1])));
+    socket.on('error', reject);
   });
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'magpie-fingerprint-test-'));
@@ -34,13 +48,35 @@ afterAll(async () => {
 test('requires bearer token and rejects cross-site origins and rebinding hosts', async () => {
   expect((await fetch(`${base}/api/bootstrap`)).status).toBe(401);
   expect((await fetch(base, { headers: { origin: 'https://attacker.example' } })).status).toBe(403);
-  expect((await fetch(base, { headers: { host: 'attacker.example' } })).status).toBe(403);
+  expect(await rawStatus('attacker.example')).toBe(403);
   expect((await api('bootstrap', { headers: { origin: 'null' } })).status).toBe(200);
   expect(
     (
       await fetch(`${base}/api/jobs`, { method: 'OPTIONS', headers: { origin: 'null' } })
     ).headers.get('access-control-allow-headers'),
   ).toContain('Authorization');
+});
+test('serves the monitor state and refuses checks while monitoring is off', async () => {
+  const state = await api('lines');
+  expect(state.status).toBe(200);
+  const snapshot = await state.json();
+  expect(snapshot.enabled).toBe(false);
+  expect(Array.isArray(snapshot.lines)).toBe(true);
+  expect(Array.isArray(snapshot.incidents)).toBe(true);
+
+  const check = await api('lines/check', {
+    method: 'POST',
+    body: JSON.stringify({ line: 'acme/m1' }),
+  });
+  expect(check.status).toBe(200);
+  expect((await check.json()).decision).toBe('error');
+
+  const release = await api('lines/unquarantine', {
+    method: 'POST',
+    body: JSON.stringify({ line: 'acme/m1' }),
+  });
+  expect(release.status).toBe(400);
+  expect((await release.json()).ok).toBe(false);
 });
 test('allows the native WebKit sandbox to connect only to the validated listener', async () => {
   for (const host of [`127.0.0.1:${service.port}`, `localhost:${service.port}`]) {

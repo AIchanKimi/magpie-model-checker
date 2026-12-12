@@ -2,7 +2,16 @@ import { startServer } from './server';
 const argv = process.argv.slice(2);
 if (argv.includes('--help')) {
   console.log(
-    'Magpie Fingerprint\n  bun start [--demo] [--port 4388]\nEnvironment: MAGPIE_FINGERPRINT_GATEWAY, MAGPIE_FINGERPRINT_API_KEY, MAGPIE_FINGERPRINT_DATA_DIR, MAGPIE_FINGERPRINT_BANK_SOURCE',
+    [
+      'Magpie Model Checker',
+      '  bun start [--demo] [--port 4388]',
+      'Environment:',
+      '  MAGPIE_FINGERPRINT_GATEWAY, MAGPIE_FINGERPRINT_API_KEY, MAGPIE_FINGERPRINT_DATA_DIR, MAGPIE_FINGERPRINT_BANK_SOURCE',
+      '  MAGPIE_FINGERPRINT_ADMIN_KEY (gateway key with Admin; enables line monitoring)',
+      '  MAGPIE_FINGERPRINT_USAGE (default ~/.config/magpie/usage.jsonl)',
+      '  MAGPIE_FINGERPRINT_NOTIFY=off, MAGPIE_FINGERPRINT_CHECK_MINUTES=15',
+      '  MAGPIE_FINGERPRINT_QUARANTINE_MINUTES=30',
+    ].join('\n'),
   );
   process.exit(0);
 }

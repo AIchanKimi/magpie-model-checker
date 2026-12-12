@@ -4,10 +4,15 @@ export interface Options {
   port?: number;
   gateway?: string;
   apiKey?: string;
+  adminKey?: string;
   dataDir?: string;
+  usagePath?: string;
   bankSource?: string;
   demo?: boolean;
   uiDir?: string;
+  notify?: boolean;
+  periodicMinutes?: number;
+  quarantineMinutes?: number;
 }
 export function options(
   input: Options = {},
@@ -32,16 +37,32 @@ export function options(
     );
   const port = input.port ?? Number(process.env.MAGPIE_FINGERPRINT_PORT || 4388);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid service port.');
+  const positive = (value: number | undefined, fallback: number) =>
+    Number.isFinite(value) && Number(value) > 0 ? Number(value) : fallback;
   return {
     port,
     gateway,
     apiKey: input.apiKey || process.env.MAGPIE_FINGERPRINT_API_KEY || '',
+    adminKey: input.adminKey || process.env.MAGPIE_FINGERPRINT_ADMIN_KEY || '',
     dataDir:
       input.dataDir ||
       process.env.MAGPIE_FINGERPRINT_DATA_DIR ||
       join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'magpie', 'fingerprint'),
+    usagePath:
+      input.usagePath ||
+      process.env.MAGPIE_FINGERPRINT_USAGE ||
+      join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'magpie', 'usage.jsonl'),
     bankSource: input.bankSource || process.env.MAGPIE_FINGERPRINT_BANK_SOURCE,
     demo: input.demo ?? false,
     uiDir: input.uiDir,
+    notify: input.notify ?? process.env.MAGPIE_FINGERPRINT_NOTIFY !== 'off',
+    periodicMinutes: positive(
+      input.periodicMinutes ?? Number(process.env.MAGPIE_FINGERPRINT_CHECK_MINUTES),
+      15,
+    ),
+    quarantineMinutes: positive(
+      input.quarantineMinutes ?? Number(process.env.MAGPIE_FINGERPRINT_QUARANTINE_MINUTES),
+      30,
+    ),
   };
 }

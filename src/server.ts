@@ -23,6 +23,7 @@ import {
 } from './reference-bank';
 import { serviceIdentity, VERSION } from './service-identity';
 import { createJob, runJob } from './detector';
+import { LineMonitor } from './monitor';
 import { demoModels, demoHistory, demoAnalysis } from './demo';
 import type {
   Account,
@@ -56,6 +57,22 @@ type SampleTicket = {
 export async function startServer(input: Options = {}) {
   const opt = options(input);
   const gateway = new Gateway(opt.gateway, opt.apiKey);
+  const monitor = new LineMonitor(
+    {
+      gateway: opt.gateway,
+      apiKey: opt.apiKey,
+      adminKey: opt.adminKey,
+      dataDir: opt.dataDir,
+      usagePath: opt.usagePath,
+      demo: opt.demo,
+      periodicMs: opt.periodicMinutes * 60_000,
+      quarantineMs: opt.quarantineMinutes * 60_000,
+      notify: opt.notify ? undefined : async () => false,
+    },
+    {
+      detector: async () => await ensureDetector('cached'),
+    },
+  );
   const store = new Store(join(opt.dataDir, opt.demo ? 'demo-jobs' : 'jobs'));
   const token = randomBytes(32).toString('hex');
   const active = new Map<string, AbortController>();
@@ -559,6 +576,7 @@ export async function startServer(input: Options = {}) {
                 demo: opt.demo,
                 ...cat,
                 jobs: store.list(),
+                monitor: monitor.snapshot(),
                 bank: bankInfo(),
                 bankStatus: await bankStatus(),
                 bankUpdate,
@@ -649,6 +667,19 @@ export async function startServer(input: Options = {}) {
                 },
                 error ? 503 : 200,
               );
+            } else if (path === '/api/lines' && req.method === 'GET') {
+              response = json(monitor.snapshot());
+            } else if (path === '/api/lines/check' && req.method === 'POST') {
+              const body = JSON.parse(await boundedText(req, 4096)) as { line?: unknown };
+              const line = typeof body.line === 'string' ? body.line.trim() : '';
+              if (!line) return json({ error: 'line is required' }, 400, cors);
+              response = json(await monitor.check(line, true));
+            } else if (path === '/api/lines/unquarantine' && req.method === 'POST') {
+              const body = JSON.parse(await boundedText(req, 4096)) as { line?: unknown };
+              const line = typeof body.line === 'string' ? body.line.trim() : '';
+              if (!line) return json({ error: 'line is required' }, 400, cors);
+              const result = await monitor.release(line);
+              response = json(result, result.ok ? 200 : 400);
             } else {
               const m = path.match(/^\/api\/jobs\/([\w-]+)(?:\/(cancel|events|export))?$/);
               const job = m ? store.jobs.get(m[1]) : undefined;
@@ -834,6 +865,8 @@ export async function startServer(input: Options = {}) {
       const job = demoHistory();
       store.jobs.set(job.id, job);
     }
+    await monitor.init();
+    monitor.start();
   })();
   try {
     await initialized;
@@ -850,6 +883,7 @@ export async function startServer(input: Options = {}) {
       closed = true;
       for (const c of active.values()) c.abort(new Error('Plugin service stopped'));
       while (active.size) await Bun.sleep(20);
+      await monitor.stop();
       await store.flush();
       server.stop(true);
       transport.stop(true);

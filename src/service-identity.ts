@@ -88,13 +88,15 @@ export function serviceIdentity(input: Options = {}) {
   const configuration = {
     gateway: opt.gateway,
     apiKey: opt.apiKey,
+    adminKey: opt.adminKey,
+    usagePath: resolve(opt.usagePath),
     dataDir: resolve(opt.dataDir),
     bankSource: opt.bankSource || null,
     demo: opt.demo,
     uiDir: opt.uiDir ? resolve(opt.uiDir) : null,
   };
   return {
-    app: 'magpie-fingerprint',
+    app: 'magpie-model-checker',
     protocol: 1,
     version: VERSION,
     // HMAC keeps the public digest from being an offline API-key oracle while
