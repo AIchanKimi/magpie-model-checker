@@ -1,6 +1,13 @@
 import { lineKey } from './lines';
 import type { UsageRow } from './usage-tail';
-import { isMagpieProbe, median, swapCandidate, trySample, type TrySample } from './usage-metrics';
+import {
+  isMagpieProbe,
+  median,
+  swapCandidate,
+  tierOf,
+  trySample,
+  type TrySample,
+} from './usage-metrics';
 
 export const SLOT_MS = 2 * 3_600_000;
 /** Slots start on Shanghai's 00:00, 02:00, 04:00 … whatever the host's zone. */
@@ -13,6 +20,25 @@ const SLOT_VALUES_MAX = 2000;
 /** A prompt this big is one a cache should hold when the vendor keeps one. */
 export const BIG_PROMPT = 4096;
 
+/**
+ * A cold miss: a request in a conversation whose last one read most of its
+ * prompt from the cache, sent soon after it with no shorter a prompt, that
+ * read almost none. A cache the conversation kept is gone, which a new
+ * upstream does.
+ */
+export const COLD = {
+  /** The last request of the conversation ended this recently. */
+  gapMs: 5 * 60_000,
+  /** …had a prompt this big… */
+  minPrompt: 8000,
+  /** …read this share of it from the cache… */
+  warm: 0.5,
+  /** …and this one, its prompt no shorter than this share of that one… */
+  kept: 0.9,
+  /** …read under this share. */
+  cold: 0.05,
+};
+
 export interface Sample {
   /** When the request started: Magpie's `t`, which files it under a slot. */
   at: number;
@@ -24,6 +50,12 @@ export interface Sample {
   try: TrySample;
   swap: boolean;
   served?: string;
+  /** The conversation it belongs to, "" when the agent sent none. */
+  session: string;
+  /** The service tier (tierOf), "" when no field names one. */
+  tier: string;
+  /** A cold miss in its conversation (COLD). */
+  cold: boolean;
 }
 
 /** One line's tries inside one slot, as the strip and the charts read them. */
@@ -59,6 +91,8 @@ interface LineEntry {
   provider: string;
   model: string;
   samples: Sample[];
+  /** Each conversation's latest request, for cold misses. */
+  sessions: Map<string, Sample>;
   slots: Map<number, SlotAgg>;
   lastSeen: number;
   lastStatus: number | null;
@@ -103,7 +137,15 @@ export class LineStats {
     const key = lineKey(provider, model);
     let line = this.lines.get(key);
     if (!line) {
-      line = { provider, model, samples: [], slots: new Map(), lastSeen: 0, lastStatus: null };
+      line = {
+        provider,
+        model,
+        samples: [],
+        sessions: new Map(),
+        slots: new Map(),
+        lastSeen: 0,
+        lastStatus: null,
+      };
       this.lines.set(key, line);
     }
     const took = Number(row.ms);
@@ -115,7 +157,17 @@ export class LineStats {
       try: trySample(row),
       swap: !own && swapCandidate(row),
       ...(row.served ? { served: row.served } : {}),
+      session: typeof row.session === 'string' ? row.session : '',
+      tier: tierOf(row),
+      cold: false,
     };
+    if (!own && sample.session && sample.try.counted && !sample.try.failed) {
+      const before = line.sessions.get(sample.session);
+      if (!before || before.at <= at) {
+        sample.cold = Boolean(before && coldMiss(before, sample));
+        line.sessions.set(sample.session, sample);
+      }
+    }
     if (!own && at >= line.lastSeen) {
       line.lastSeen = at;
       line.lastStatus = sample.status;
@@ -160,6 +212,8 @@ export class LineStats {
   prune(now = Date.now()) {
     const oldest = now - SAMPLE_KEEP_MS;
     for (const line of this.lines.values()) {
+      for (const [session, sample] of line.sessions)
+        if (sample.end < now - COLD.gapMs) line.sessions.delete(session);
       const index = line.samples.findIndex((sample) => sample.at >= oldest);
       if (index > 0) line.samples.splice(0, index);
       else if (index < 0) line.samples = [];
@@ -198,6 +252,11 @@ export class LineStats {
       .map(([line]) => line);
   }
 
+  /** A line's kept requests, by start time: read only. */
+  samples(line: string): readonly Sample[] {
+    return this.lines.get(line)?.samples || [];
+  }
+
   slot(line: string, start: number): SlotAgg | undefined {
     return this.lines.get(line)?.slots.get(start);
   }
@@ -215,7 +274,7 @@ export class LineStats {
     line: string,
     from: number,
     to: number,
-    options: { own?: boolean; skip?: (at: number) => boolean } = {},
+    options: { own?: boolean; tier?: string; skip?: (at: number) => boolean } = {},
   ): WindowStats {
     const ttft: number[] = [];
     const speed: number[] = [];
@@ -231,6 +290,7 @@ export class LineStats {
     for (const sample of this.lines.get(line)?.samples || []) {
       if (sample.end < from || sample.end >= to) continue;
       if (sample.own && !options.own) continue;
+      if (options.tier !== undefined && sample.tier !== options.tier) continue;
       if (options.skip?.(sample.at)) continue;
       const item = sample.try;
       if (item.canceled) canceledCount++;
@@ -263,4 +323,16 @@ export class LineStats {
       swaps,
     };
   }
+}
+
+function coldMiss(before: Sample, sample: Sample) {
+  const last = before.try;
+  const now = sample.try;
+  return (
+    sample.at - before.end <= COLD.gapMs &&
+    last.prompt >= COLD.minPrompt &&
+    last.cacheRead >= last.prompt * COLD.warm &&
+    now.prompt >= last.prompt * COLD.kept &&
+    now.cacheRead < now.prompt * COLD.cold
+  );
 }

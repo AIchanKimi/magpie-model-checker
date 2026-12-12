@@ -5,7 +5,7 @@ import { CheckLog } from './check-log';
 import { Gateway } from './gateway';
 import { IncidentStore, type CheckAttempt, type Incident } from './incidents';
 import { LineSettings, type LineSetting } from './line-settings';
-import { LineStats, SLOT_MS, slotStart, type WindowStats } from './line-stats';
+import { LineStats, SLOT_MS, slotStart, type Sample, type WindowStats } from './line-stats';
 import {
   groupIndex,
   groupIsDead,
@@ -36,11 +36,13 @@ import {
   type Overview,
   type ProviderView,
   type ReferenceModel,
+  type ReferenceView,
   type UptimeSlot,
 } from './monitor-types';
 import { notify as desktopNotify } from './notify';
 import { fingerprint, ProbeTransport, type ProbeResult } from './probe';
 import { readBankManifest } from './reference-bank';
+import { listedAs } from './served';
 import { SlotStore, type AnomalyKind } from './slot-store';
 import { bareModel, median, squash } from './usage-metrics';
 import { UsageTail, type UsageRow } from './usage-tail';
@@ -51,44 +53,75 @@ const APIS: Api[] = ['responses', 'chat_completions', 'messages'];
 const HOUR = 3_600_000;
 const WEEK_MS = 7 * 24 * HOUR;
 const SLOT_COUNT = WEEK_MS / SLOT_MS;
+
 /**
- * Anomalies are judged once a quarter hour, on the quarter just past, against
- * the week before. A quarter short of samples for a figure reads the half hour
- * instead; one still short raises nothing for that figure.
+ * Four cycles watch a line. The micro cycle reads every request as it is
+ * logged: a reply that names another model quarantines the line at once
+ * and checks it; cold misses in a row check it. The short cycle judges
+ * each five minutes of the clock against the line's verified stretch, and
+ * an anomaly checks it. The mid cycle checks a line in use once its last
+ * verdict is twenty minutes old, so any check renews it. The slot (two
+ * hours) checks a line set to be watched while no agent uses it, and
+ * retests a quarantined one.
  */
-export const QUARTER_MS = 15 * 60_000;
-/** A quarter is judged this long after it ends, so the requests that ended in it are logged. */
-export const QUARTER_GRACE_MS = 30_000;
-/** Quarters start on the clock's :00, :15, :30 and :45. */
-export const quarterStart = (at: number) => Math.floor(at / QUARTER_MS) * QUARTER_MS;
-/** How far back a line's last request may be for its quarters to be judged. */
-const JUDGED_SPAN_MS = 4 * QUARTER_MS;
+export const SHORT_MS = 5 * 60_000;
+/** A window is judged this long after it ends, so the requests that ended in it are logged. */
+export const SHORT_GRACE_MS = 30_000;
+/** Windows start on the clock's :00, :05, :10 … */
+export const shortStart = (at: number) => Math.floor(at / SHORT_MS) * SHORT_MS;
+export const MID_MS = 20 * 60_000;
+/** How far back a line's last request may be for its windows to be judged. */
+const JUDGED_SPAN_MS = 3 * SHORT_MS;
+/** Cold misses (line-stats COLD) this many within this span check the line. */
+export const COLD_RUN = { count: 2, spanMs: 10 * 60_000 };
+/** A swap or a cold miss read this long after it ended (a restart reading the log) raises nothing. */
+const MICRO_FRESH_MS = 10 * 60_000;
 const PROVIDER_CACHE_MS = 15_000;
-const SWAP_CACHE_MS = 10 * 60_000;
-/** Probes a slot gets for one need: a probe that fails, is misrouted or unsure is retried at once, twice. */
+/** Probes for one need: a probe that fails, is misrouted or unsure is retried at once, twice. */
 export const ATTEMPTS_PER_SLOT = 3;
 /** Under this top probability a verdict is retried; the last attempt stands whatever it is. */
 export const MIN_PROBABILITY = 0.6;
 
 /**
- * What an anomaly takes: enough samples in the quarter and in the baseline,
- * and how far off. The first token and the speed must be off two quarters in
- * a row (the speed the same way), the cache collapse once.
+ * The verified stretch a window is judged against: the requests before the
+ * line's last passing check, back through 40 minutes that had requests,
+ * not past a mismatch, a quarantine or a day. Each service tier has its
+ * own. A stretch short of samples takes in the stretches of the lines
+ * that match the same fingerprint at the same tier, unless their week's
+ * speed is more than a quarter off this line's.
+ */
+export const REFERENCE = {
+  minutes: 40,
+  lookbackMs: 24 * HOUR,
+  minSamples: 10,
+  poolSpread: 0.25,
+};
+
+/**
+ * A window's anomaly: its median speed under the stretch's 5th percentile
+ * or over its 95th, or its median first token over the 95th. A figure
+ * needs three samples in the window and ten in the stretch.
  */
 export const ANOMALY = {
-  minCurrent: 10,
-  minBaseline: 30,
-  ttftRatio: 3,
-  speedLow: 0.6,
-  speedHigh: 1.6,
-  cacheMinCurrent: 3,
-  cacheMinBaseline: 10,
-  /** A baseline hit rate on big prompts this high is a cache the line keeps. */
-  cacheKept: 0.3,
-  /** …and one that falls under a quarter of it (or 5%) has collapsed. */
-  cacheShare: 0.25,
-  cacheFloor: 0.05,
+  minWindow: 3,
+  speedLow: 0.05,
+  speedHigh: 0.95,
+  ttftHigh: 0.95,
 };
+
+/** The value at a share of the sorted values (the nearest rank below). */
+export function quantile(values: number[], share: number) {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.floor(share * sorted.length))];
+}
+
+interface Segment {
+  ttft: number[];
+  speed: number[];
+  from: number;
+  to: number;
+}
 
 export interface MonitorOptions {
   gateway: string;
@@ -122,13 +155,6 @@ function chooseApi(endpoints: string[]): Api {
   return 'chat_completions';
 }
 
-const pad = (value: number) => String(value).padStart(2, '0');
-/** The day Magpie's ledger files a time under: this computer's zone. */
-const localDay = (at: number) => {
-  const date = new Date(at);
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-};
-
 const metrics = (window: WindowStats): LineMetrics => ({
   tries: window.tries,
   failed: window.failed,
@@ -146,11 +172,11 @@ const pct = (value: number) => `${Math.round(value * 100)}%`;
 
 /**
  * Reads the gateway's usage log into per-line, per-slot records (Magpie's own
- * reading of each try), watches the lines in use for anomalies, and
- * fingerprints a line once per two-hour slot that needs it: when an anomaly
- * shows, while it is quarantined, and on its slot while it is in use. The
- * fingerprint is the only verdict; a line whose replies match none of its
- * expected models is taken out of its provider through the management API.
+ * reading of each try) and fingerprints a line on the four cycles above.
+ * The fingerprint is the only verdict, but for a reply that names another
+ * model, which quarantines the line before its check; a line whose replies
+ * match none of its expected models is taken out of its provider through
+ * the management API.
  */
 export class LineMonitor {
   private stats = new LineStats();
@@ -182,12 +208,21 @@ export class LineMonitor {
   private probeWindows = new Map<string, { from: number; to: number }[]>();
   /** The gateway key ids the probes' usage rows carry, learned from those rows. */
   private ownKeys = new Set<string>();
-  private swapCache = new Map<string, { at: number; count: number }>();
   private notifiedGroups = new Map<string, number>();
-  /** The last quarter judged, by line. */
-  private judgedQuarter = new Map<string, number>();
-  /** Lines with a reply that named another model since the last tick. */
-  private pendingSwaps = new Set<string>();
+  /** The last short window judged, by line: its end. */
+  private judgedWindow = new Map<string, number>();
+  /** Lines with a reply that named another model since the micro cycle last ran: the latest. */
+  private pendingSwaps = new Map<string, Sample>();
+  /** Recent cold misses' ends, by line, and the lines with a run of them. */
+  private coldMisses = new Map<string, number[]>();
+  private pendingCold = new Set<string>();
+  private microRunning = false;
+  /** When an anomaly last showed, by line: it needs a check made after it. */
+  private anomalyAt = new Map<string, number>();
+  /** The names a reply called itself by that quarantined a line, until its check. */
+  private swapNames = new Map<string, Set<string>>();
+  /** Verified stretches already read, by line, tier and the check they end at. */
+  private segments = new Map<string, Segment>();
   private lastPrune = 0;
   private timers: ReturnType<typeof setInterval>[] = [];
   private stopped = false;
@@ -264,15 +299,97 @@ export class LineMonitor {
     if (!this.enabled || this.stopped) return;
     await this.tail.poll();
     this.lastTailAt = new Date().toISOString();
+    if (this.pendingSwaps.size || this.pendingCold.size) await this.micro();
   }
 
   private ingest(rows: UsageRow[]) {
     const now = this.now();
     for (const row of rows) {
       const taken = this.stats.ingest(row, this.isOwn(row, now), now);
-      if (taken?.sample.swap && taken.sample.end >= now - QUARTER_MS)
-        this.pendingSwaps.add(taken.line);
+      if (!taken || taken.sample.end < now - MICRO_FRESH_MS) continue;
+      const { line, sample } = taken;
+      if (sample.swap) this.pendingSwaps.set(line, sample);
+      if (sample.cold) {
+        const run = (this.coldMisses.get(line) || []).filter(
+          (end) => end >= sample.end - COLD_RUN.spanMs,
+        );
+        run.push(sample.end);
+        this.coldMisses.set(line, run);
+        if (run.length >= COLD_RUN.count) this.pendingCold.add(line);
+      }
     }
+  }
+
+  /**
+   * The micro cycle: a reply that named another model quarantines its line
+   * at once and checks it; a run of cold misses checks it.
+   */
+  private async micro() {
+    if (this.microRunning || this.stopped) return;
+    this.microRunning = true;
+    try {
+      const now = this.now();
+      const swaps = [...this.pendingSwaps];
+      this.pendingSwaps.clear();
+      for (const [line, sample] of swaps) await this.onSwap(line, sample, now).catch(() => {});
+      const cold = [...this.pendingCold];
+      this.pendingCold.clear();
+      for (const line of cold) {
+        const run = this.coldMisses.get(line) || [];
+        this.coldMisses.delete(line);
+        if (this.incidents.isQuarantined(line)) continue;
+        this.noteAnomaly(
+          line,
+          'cache',
+          `同一会话里缓存连续冷掉 ${run.length} 次（${COLD_RUN.spanMs / 60_000} 分钟内）：上一条大半读自缓存，这一条几乎没有`,
+          now,
+        );
+      }
+      await this.schedule(now);
+    } finally {
+      this.microRunning = false;
+    }
+    void this.drain();
+  }
+
+  private noteAnomaly(line: string, kind: AnomalyKind, message: string, now: number) {
+    this.slots.addAnomaly(line, slotStart(now), kind, message, now);
+    this.anomalyAt.set(line, now);
+  }
+
+  /** A reply named another model: Magpie's rules, then the provider's own list of names. */
+  private async onSwap(line: string, sample: Sample, now: number) {
+    const parts = splitLine(line);
+    const served = sample.served || '';
+    if (!parts || !served || this.incidents.isQuarantined(line)) return;
+    const name = squash(bareModel(served));
+    if (this.settings.get(line).served?.includes(name)) return;
+    const providers = await this.cachedProviders().catch(() => null);
+    const info = providers?.find((provider) => provider.id === parts.provider);
+    const names = Object.fromEntries(
+      (info?.models || []).filter((model) => model.name).map((model) => [model.id, model.name!]),
+    );
+    if (listedAs(names, parts.model, served)) return;
+    const message = `回复自称 ${served}，请求的是 ${parts.model}`;
+    this.noteAnomaly(line, 'swap', message, now);
+    const judgeable = this.judgeable(line);
+    if (this.settings.get(line).enforce === false) {
+      void this.notify('回复自称其他模型（未隔离）', `${line}：${message}`);
+    } else {
+      const names = this.swapNames.get(line) || new Set<string>();
+      names.add(name);
+      this.swapNames.set(line, names);
+      await this.quarantine(
+        line,
+        {
+          ...this.plain(line, 'swap', message),
+          prediction: served,
+          ...(judgeable ? {} : { error: `${message}；这条线路没有设置指纹，需手动解除隔离` }),
+        },
+        undefined,
+      );
+    }
+    if (judgeable) this.enqueue(line, 'anomaly');
   }
 
   /**
@@ -377,7 +494,7 @@ export class LineMonitor {
     if (!this.bankReady) await this.loadBank();
     const now = this.now();
     this.persistSlots();
-    await this.watch(now).catch(() => {});
+    this.watch(now);
     await this.schedule(now);
     if (now - this.lastPrune > HOUR) {
       this.lastPrune = now;
@@ -409,151 +526,174 @@ export class LineMonitor {
     }
   }
 
-  /** A slot the baseline leaves out: one with an anomaly, a mismatch or a quarantine. */
-  private troubled(line: string, start: number, spans: [number, number][]) {
-    if (Object.keys(this.slots.get(line, start)?.anomalies || {}).length) return true;
-    if (spans.some(([from, to]) => from < start + SLOT_MS && to > start)) return true;
-    return this.log
-      .between(line, start, start + SLOT_MS)
-      .some((check) => checkOutcome(check) === 'mismatch');
-  }
-
-  /** The baseline of the quarter ending at `end`: the week before it, less its troubled slots. */
-  private baselineOf(line: string, end: number, now: number) {
-    const spans = this.quarantineSpans(line, now);
-    const troubled = new Map<number, boolean>();
-    const skip = (at: number) => {
-      const start = slotStart(at);
-      let value = troubled.get(start);
-      if (value === undefined) troubled.set(start, (value = this.troubled(line, start, spans)));
-      return value;
-    };
-    // The quarter, and the quarter before it read as a half hour, stay out.
-    return this.stats.window(line, end - WEEK_MS, end - 3 * QUARTER_MS, { skip });
-  }
-
-  /** The figures of the quarter ending at `to`, each from the half hour when the quarter is short. */
-  private quarterOf(line: string, to: number) {
-    const narrow = this.stats.window(line, to - QUARTER_MS, to);
-    const wide = this.stats.window(line, to - 2 * QUARTER_MS, to);
-    const pick = (enough: (window: WindowStats) => boolean) =>
-      enough(narrow) ? narrow : enough(wide) ? wide : null;
-    return {
-      ttft: pick((window) => window.ttftN >= ANOMALY.minCurrent),
-      speed: pick((window) => window.speedN >= ANOMALY.minCurrent),
-      cache: pick((window) => window.bigN >= ANOMALY.cacheMinCurrent),
-    };
-  }
-
-  /** The cache, first-token and speed anomalies of the quarter ending at `end`. */
-  quarterAnomalies(line: string, end: number, now = end): [AnomalyKind, string][] {
-    const base = this.baselineOf(line, end, now);
-    const current = this.quarterOf(line, end);
-    const before = this.quarterOf(line, end - QUARTER_MS);
-    const found: [AnomalyKind, string][] = [];
-    const cache = current.cache;
-    if (
-      cache?.bigHitRate != null &&
-      base.bigN >= ANOMALY.cacheMinBaseline &&
-      base.bigHitRate !== null &&
-      base.bigHitRate >= ANOMALY.cacheKept &&
-      cache.bigHitRate < Math.max(ANOMALY.cacheFloor, base.bigHitRate * ANOMALY.cacheShare)
-    )
-      found.push([
-        'cache',
-        `长提示缓存命中 ${pct(cache.bigHitRate)}，基线 ${pct(base.bigHitRate)}`,
-      ]);
-    const slow = (window: WindowStats | null) =>
-      window?.ttft != null &&
-      base.ttft !== null &&
-      base.ttftN >= ANOMALY.minBaseline &&
-      window.ttft > base.ttft * ANOMALY.ttftRatio;
-    if (slow(current.ttft) && slow(before.ttft))
-      found.push([
-        'ttft',
-        `首字延迟中位数 ${ms(current.ttft!.ttft!)}，基线 ${ms(base.ttft!)}，连续两刻钟超过 ${ANOMALY.ttftRatio} 倍`,
-      ]);
-    const way = (window: WindowStats | null) => {
-      if (window?.speed == null || base.speed === null || base.speed <= 0) return 0;
-      if (base.speedN < ANOMALY.minBaseline) return 0;
-      if (window.speed < base.speed * ANOMALY.speedLow) return -1;
-      if (window.speed > base.speed * ANOMALY.speedHigh) return 1;
-      return 0;
-    };
-    const speedWay = way(current.speed);
-    if (speedWay && speedWay === way(before.speed))
-      found.push([
-        'speed',
-        `输出速度中位数 ${tps(current.speed!.speed!)}，基线 ${tps(base.speed!)}，连续两刻钟${
-          speedWay < 0 ? `低于 ${ANOMALY.speedLow}` : `高于 ${ANOMALY.speedHigh}`
-        } 倍`,
-      ]);
-    return found;
-  }
-
-  /** A confirmed swap among the replies that ended in the last quarter hour before `now`. */
-  async swapOf(line: string, now: number): Promise<[AnomalyKind, string] | null> {
-    const swaps = this.stats.window(line, now - QUARTER_MS, now + 1).swaps;
-    if (!swaps.length) return null;
-    const last = swaps[swaps.length - 1];
-    if (!(await this.swapConfirmed(line, last.at, now))) return null;
-    return [
-      'swap',
-      `回复自称 ${last.served}，请求的是 ${splitLine(line)?.model}（${swaps.length} 次）`,
-    ];
-  }
-
-  /** A swap in the last quarter hour, and the anomalies of the last quarter that ended. */
-  async anomaliesOf(line: string, now: number): Promise<[AnomalyKind, string][]> {
-    const swap = await this.swapOf(line, now);
-    return [...(swap ? [swap] : []), ...this.quarterAnomalies(line, quarterStart(now), now)];
-  }
-
-  /** Whether Magpie's ledger, which forgives aliases and relay renames, counts the swap too. */
-  private async swapConfirmed(line: string, at: number, now: number) {
-    const parts = splitLine(line);
-    if (!parts) return false;
-    const day = localDay(at);
-    const key = `${line}\n${day}`;
-    const cached = this.swapCache.get(key);
-    if (cached && now - cached.at < SWAP_CACHE_MS) return cached.count > 0;
-    let count: number;
-    try {
-      count = await this.admin.swapped(parts.provider, parts.model, day);
-    } catch {
-      // Without the ledger the name itself is the evidence; a check settles it.
-      count = 1;
-    }
-    this.swapCache.set(key, { at: now, count });
-    return count > 0;
+  /** The latest check of a line, whatever it came to: a check renews the windows after it. */
+  private lastCheckAt(line: string) {
+    const latest = this.log.latest(line);
+    return latest ? Date.parse(latest.at) : 0;
   }
 
   /**
-   * Notes anomalies into the current slot: a swap as soon as its reply is
-   * logged, the other figures once a quarter, on the quarter just past.
+   * The verified stretch of a line at one tier: the requests that ended
+   * before its last passing check, newest first, through REFERENCE.minutes
+   * minutes that had requests, stopping at a mismatch, a quarantine or a
+   * day before that check.
    */
-  private async watch(now: number) {
-    const start = slotStart(now);
-    const quarter = quarterStart(now - QUARTER_GRACE_MS);
-    const swaps = [...this.pendingSwaps];
-    this.pendingSwaps.clear();
-    for (const line of swaps) {
-      if (this.incidents.isQuarantined(line)) continue;
-      const swap = await this.swapOf(line, now);
-      if (swap) this.slots.addAnomaly(line, start, swap[0], swap[1], now);
+  private segment(line: string, tier: string, now: number): Segment {
+    const checks = this.log.between(line, 0, now + 1);
+    let pass = -1;
+    for (let index = checks.length - 1; index >= 0; index--)
+      if (checkOutcome(checks[index]) === 'pass') {
+        pass = index;
+        break;
+      }
+    const empty = { ttft: [], speed: [], from: 0, to: 0 };
+    if (pass < 0) return empty;
+    const to = Date.parse(checks[pass].at);
+    let stop = to - REFERENCE.lookbackMs;
+    for (let index = pass - 1; index >= 0; index--)
+      if (checkOutcome(checks[index]) === 'mismatch') {
+        stop = Math.max(stop, Date.parse(checks[index].at));
+        break;
+      }
+    for (const [from, until] of this.quarantineSpans(line, now))
+      if (from < to) stop = Math.max(stop, Math.min(until, to));
+    const key = `${line}\n${tier}\n${to}\n${stop}`;
+    const cached = this.segments.get(key);
+    if (cached) return cached;
+    const picked = this.stats
+      .samples(line)
+      .filter(
+        (sample) =>
+          !sample.own &&
+          sample.tier === tier &&
+          sample.end > stop &&
+          sample.end <= to &&
+          sample.try.counted &&
+          !sample.try.failed,
+      )
+      .sort((a, b) => b.end - a.end);
+    const minutes = new Set<number>();
+    const out: Segment = { ttft: [], speed: [], from: to, to };
+    for (const sample of picked) {
+      const minute = Math.floor(sample.end / 60_000);
+      if (!minutes.has(minute) && minutes.size >= REFERENCE.minutes) break;
+      minutes.add(minute);
+      if (sample.try.ttft !== null) out.ttft.push(sample.try.ttft);
+      if (sample.try.speed !== null) out.speed.push(sample.try.speed);
+      out.from = sample.end;
     }
+    if (this.segments.size > 2000) this.segments.clear();
+    // The newest request in it may still be read in; keep only what cannot change.
+    if (to < now - SHORT_GRACE_MS) this.segments.set(key, out);
+    return out;
+  }
+
+  /** The week's median speed of a line at a tier, with enough samples to tell. */
+  private weekSpeed(line: string, tier: string, now: number) {
+    const week = this.stats.window(line, now - WEEK_MS, now, { tier });
+    return week.speedN >= REFERENCE.minSamples ? week.speed : null;
+  }
+
+  /** The stretch a line's window at a tier is judged against, with the lines that filled it in. */
+  reference(line: string, tier: string, now = this.now()) {
+    const own = this.segment(line, tier, now);
+    const out = { ...own, ttft: [...own.ttft], speed: [...own.speed], pooled: [] as string[] };
+    if (own.ttft.length >= REFERENCE.minSamples && own.speed.length >= REFERENCE.minSamples)
+      return out;
+    const expected = new Set(this.expected(line).map(normalizeModel));
+    if (!expected.size) return out;
+    const mine = this.weekSpeed(line, tier, now);
+    for (const other of this.stats.keys()) {
+      if (other === line || this.incidents.isQuarantined(other)) continue;
+      if (!this.expected(other).some((model) => expected.has(normalizeModel(model)))) continue;
+      const theirs = this.weekSpeed(other, tier, now);
+      if (mine !== null && theirs !== null && Math.abs(theirs / mine - 1) > REFERENCE.poolSpread)
+        continue;
+      const segment = this.segment(other, tier, now);
+      if (!segment.ttft.length && !segment.speed.length) continue;
+      out.ttft.push(...segment.ttft);
+      out.speed.push(...segment.speed);
+      if (!out.to || segment.to > out.to) out.to = segment.to;
+      if (!out.from || segment.from < out.from) out.from = segment.from;
+      out.pooled.push(other);
+    }
+    return out;
+  }
+
+  /** The speed and first-token anomalies of the window that ended at `to`, tier by tier. */
+  windowAnomalies(line: string, to: number, now = to): [AnomalyKind, string][] {
+    const from = to - SHORT_MS;
+    const samples = this.stats
+      .samples(line)
+      .filter(
+        (sample) =>
+          !sample.own &&
+          sample.end >= from &&
+          sample.end < to &&
+          sample.try.counted &&
+          !sample.try.failed,
+      );
+    const found = new Map<AnomalyKind, string>();
+    for (const tier of new Set(samples.map((sample) => sample.tier))) {
+      const inTier = samples.filter((sample) => sample.tier === tier);
+      const speed = inTier.flatMap((sample) =>
+        sample.try.speed === null ? [] : [sample.try.speed],
+      );
+      const ttft = inTier.flatMap((sample) => (sample.try.ttft === null ? [] : [sample.try.ttft]));
+      if (speed.length < ANOMALY.minWindow && ttft.length < ANOMALY.minWindow) continue;
+      const reference = this.reference(line, tier, now);
+      const where = `${tier ? `（${tier} 档）` : ''}`;
+      const pooled = reference.pooled.length ? `，参考段并入 ${reference.pooled.join('、')}` : '';
+      if (
+        !found.has('speed') &&
+        speed.length >= ANOMALY.minWindow &&
+        reference.speed.length >= REFERENCE.minSamples
+      ) {
+        const value = median(speed)!;
+        const low = quantile(reference.speed, ANOMALY.speedLow)!;
+        const high = quantile(reference.speed, ANOMALY.speedHigh)!;
+        if (value < low || value > high)
+          found.set(
+            'speed',
+            `输出速度中位数 ${tps(value)}${where}，${value < low ? '低于' : '高于'}参考段 p5–p95（${tps(low)}–${tps(high)}，${reference.speed.length} 个样本${pooled}）`,
+          );
+      }
+      if (
+        !found.has('ttft') &&
+        ttft.length >= ANOMALY.minWindow &&
+        reference.ttft.length >= REFERENCE.minSamples
+      ) {
+        const value = median(ttft)!;
+        const high = quantile(reference.ttft, ANOMALY.ttftHigh)!;
+        if (value > high)
+          found.set(
+            'ttft',
+            `首字延迟中位数 ${ms(value)}${where}，高于参考段 p95（${ms(high)}，${reference.ttft.length} 个样本${pooled}）`,
+          );
+      }
+    }
+    return [...found];
+  }
+
+  /**
+   * The short cycle: each five-minute window of a line in use, judged once
+   * after it ends, unless a check ran since it began.
+   */
+  private watch(now: number) {
+    const end = shortStart(now - SHORT_GRACE_MS);
     for (const line of this.stats.activeLines(now, JUDGED_SPAN_MS)) {
-      if (this.judgedQuarter.get(line) === quarter) continue;
-      this.judgedQuarter.set(line, quarter);
-      if (this.incidents.isQuarantined(line)) continue;
-      for (const [kind, message] of this.quarterAnomalies(line, quarter, now))
-        this.slots.addAnomaly(line, start, kind, message, now);
+      if (this.judgedWindow.get(line) === end) continue;
+      this.judgedWindow.set(line, end);
+      if (this.incidents.isQuarantined(line) || this.checking.has(line)) continue;
+      if (this.lastCheckAt(line) > end - SHORT_MS) continue;
+      for (const [kind, message] of this.windowAnomalies(line, end, now))
+        this.noteAnomaly(line, kind, message, now);
     }
   }
 
   /**
-   * Whether a line still needs a probe in this slot for a need that arose at
-   * `after`: none has reached a verdict since, and fewer than three ran.
+   * Whether a line still needs a probe for a need that arose at `after`:
+   * none has reached a verdict since, and fewer than three ran.
    */
   private due(line: string, after: number) {
     const checks = this.log.between(line, after);
@@ -561,15 +701,22 @@ export class LineMonitor {
     return checks.length < ATTEMPTS_PER_SLOT;
   }
 
-  /** What a line needs in the current slot, if anything. */
+  /** When the line's last anomaly showed, from memory or from the current slot's record. */
+  private anomalySince(line: string, now: number) {
+    const record = this.slots.get(line, slotStart(now));
+    const kept = record?.anomalyAt ? Date.parse(record.anomalyAt) : 0;
+    return Math.max(this.anomalyAt.get(line) || 0, Number.isFinite(kept) ? kept : 0);
+  }
+
+  /** What a line needs now, if anything. */
   needs(line: string, now = this.now()): CheckTrigger | null {
     const start = slotStart(now);
     if (this.incidents.isQuarantined(line)) return this.due(line, start) ? 'retest' : null;
-    const record = this.slots.get(line, start);
-    const anomalyAt = record?.anomalyAt ? Date.parse(record.anomalyAt) : NaN;
-    if (Number.isFinite(anomalyAt) && this.due(line, Math.max(start, anomalyAt))) return 'anomaly';
-    const active = this.stats.lastSeen(line) >= now - this.activeWindowMs;
-    if ((active || this.settings.get(line).always) && this.due(line, start)) return 'periodic';
+    const anomaly = this.anomalySince(line, now);
+    if (anomaly > 0 && this.due(line, anomaly)) return 'anomaly';
+    if (this.stats.lastSeen(line) >= now - this.activeWindowMs)
+      return this.due(line, now - MID_MS + 1) ? 'periodic' : null;
+    if (this.settings.get(line).always && this.due(line, start)) return 'periodic';
     return null;
   }
 
@@ -581,7 +728,7 @@ export class LineMonitor {
         .filter(([, setting]) => setting.always)
         .map(([line]) => line),
       ...this.incidents.listActive().map((incident) => incident.line),
-      ...this.stats.activeLines(now, JUDGED_SPAN_MS),
+      ...this.anomalyAt.keys(),
     ]);
     await this.adopt([...lines]);
     for (const line of lines) {
@@ -627,10 +774,10 @@ export class LineMonitor {
     };
   }
 
-  /** How many probes in a row have failed to reach a verdict in this slot. */
+  /** How many probes in a row have failed to reach a verdict lately: this need's attempts so far. */
   private misses(line: string, now: number) {
     let count = 0;
-    for (const check of this.log.between(line, slotStart(now)).reverse()) {
+    for (const check of this.log.between(line, now - MID_MS).reverse()) {
       if (checkOutcome(check) !== 'inconclusive') break;
       count++;
     }
@@ -715,6 +862,13 @@ export class LineMonitor {
     const outcome = checkOutcome(check);
     try {
       if (outcome === 'pass') {
+        const names = this.swapNames.get(line);
+        this.swapNames.delete(line);
+        if (names?.size)
+          // The fingerprint is the verdict: the name it answered under is this line's own.
+          await this.settings.set(line, {
+            served: [...new Set([...(this.settings.get(line).served || []), ...names])],
+          });
         if (incident) {
           await this.incidents.release(line);
           void this.notify('线路已恢复', `${line} 复测通过，已恢复原来的模型范围。`);
@@ -840,11 +994,16 @@ export class LineMonitor {
       attempts,
     };
     await this.incidents.upsert(incident);
-    if (!existing) void this.notify('模型指纹警告', `${line}：${reason}`);
+    if (!existing)
+      void this.notify(
+        check.decision === 'swap' ? '回复自称其他模型，已隔离' : '模型指纹警告',
+        `${line}：${reason}`,
+      );
     await this.warnDeadGroups(providers, groups, line);
   }
 
   private reasonText(check: LineCheck) {
+    if (check.decision === 'swap') return check.error || '回复自称其他模型';
     const against = (check.expected || []).join(' / ');
     if (check.decision === 'scored')
       return `指纹指向 ${check.prediction || '未知模型'}，不是 ${against || '期望的模型'}`;
@@ -1048,7 +1207,7 @@ export class LineMonitor {
     const parts = splitLine(line)!;
     const lastSeen = this.stats.lastSeen(line);
     const current = this.slots.get(line, slotStart(now));
-    const judged = quarterStart(now - QUARTER_GRACE_MS);
+    const judged = shortStart(now - SHORT_GRACE_MS);
     return {
       line,
       provider: parts.provider,
@@ -1056,15 +1215,41 @@ export class LineMonitor {
       active: lastSeen >= now - this.activeWindowMs,
       lastSeen: lastSeen ? new Date(lastSeen).toISOString() : null,
       lastStatus: this.stats.lastStatus(line),
-      recent: metrics(this.stats.window(line, judged - 2 * QUARTER_MS, judged)),
-      recentFrom: new Date(judged - 2 * QUARTER_MS).toISOString(),
+      recent: metrics(this.stats.window(line, judged - SHORT_MS, judged)),
+      recentFrom: new Date(judged - SHORT_MS).toISOString(),
       recentTo: new Date(judged).toISOString(),
+      reference: this.referenceView(line, now),
       week: metrics(this.stats.window(line, now - WEEK_MS, now, { own: true })),
       anomalies: Object.values(current?.anomalies || {}).filter(
         (item): item is string => typeof item === 'string',
       ),
       incident: this.incidentView(line),
       check: this.log.latest(line) || null,
+    };
+  }
+
+  /** The stretch the line's latest tier is judged against, for the page. */
+  private referenceView(line: string, now: number): ReferenceView | null {
+    const samples = this.stats.samples(line);
+    let tier = '';
+    for (let index = samples.length - 1; index >= 0; index--)
+      if (!samples[index].own) {
+        tier = samples[index].tier;
+        break;
+      }
+    const reference = this.reference(line, tier, now);
+    if (!reference.ttft.length && !reference.speed.length) return null;
+    return {
+      tier,
+      from: new Date(reference.from).toISOString(),
+      to: new Date(reference.to).toISOString(),
+      ttftN: reference.ttft.length,
+      speedN: reference.speed.length,
+      ttftHigh: quantile(reference.ttft, ANOMALY.ttftHigh),
+      speedLow: quantile(reference.speed, ANOMALY.speedLow),
+      speed: quantile(reference.speed, 0.5),
+      speedHigh: quantile(reference.speed, ANOMALY.speedHigh),
+      pooled: reference.pooled,
     };
   }
 

@@ -2,7 +2,11 @@
 
 import type { Incident } from './incidents';
 
-/** Why a check ran: by hand, for a slot's anomaly, a quarantined line's slot retest, or a line's slot. */
+/**
+ * Why a check ran: by hand, for an anomaly (a swap, a cold run or a window
+ * off its stretch), a quarantined line's slot retest, the mid cycle or the
+ * slot (periodic), or a changed fingerprint (config).
+ */
 export type CheckTrigger = 'manual' | 'anomaly' | 'retest' | 'periodic' | 'config';
 
 export interface LineCheck {
@@ -11,7 +15,8 @@ export interface LineCheck {
   ok: boolean;
   /**
    * The SDK's decision (scored, partial, unscorable, not_model) or this
-   * plugin's: route_mismatch, uncertain (a top probability under the floor),
+   * plugin's: swap (a reply named another model: the line was quarantined
+   * before any probe), route_mismatch, uncertain (a top probability under the floor),
    * error (the probe did not run through), unknown_model, busy.
    */
   decision: string;
@@ -65,6 +70,27 @@ export interface LineMetrics {
   hitRate: number | null;
 }
 
+/**
+ * The requests before a line's last passing check that its windows are
+ * judged against, and the bounds a window's medians must stay inside.
+ */
+export interface ReferenceView {
+  /** The service tier, "" when no field names one. */
+  tier: string;
+  from: string;
+  to: string;
+  ttftN: number;
+  speedN: number;
+  /** The 95th percentile of the first token: a window's median above it is an anomaly. */
+  ttftHigh: number | null;
+  /** The 5th and 95th percentiles of the speed, and its median. */
+  speedLow: number | null;
+  speed: number | null;
+  speedHigh: number | null;
+  /** Lines matching the same fingerprint whose stretches filled this one in. */
+  pooled: string[];
+}
+
 export interface LineView {
   line: string;
   provider: string;
@@ -73,10 +99,12 @@ export interface LineView {
   active: boolean;
   lastSeen: string | null;
   lastStatus: number | null;
-  /** The last two quarters judged for anomalies, without the plugin's probes. */
+  /** The last five-minute window judged for anomalies, without the plugin's probes. */
   recent: LineMetrics;
   recentFrom: string;
   recentTo: string;
+  /** The verified stretch its windows are judged against, at its latest tier. */
+  reference: ReferenceView | null;
   /** The last seven days. */
   week: LineMetrics;
   /** The current slot's anomalies. */

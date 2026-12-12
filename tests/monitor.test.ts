@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Detector } from '../vendor/lmfpd-sdk/index.js';
-import { LineMonitor, QUARTER_GRACE_MS, QUARTER_MS, type MonitorOptions } from '../src/monitor';
+import { LineMonitor, SHORT_GRACE_MS, SHORT_MS, type MonitorOptions } from '../src/monitor';
 import { LineSettings } from '../src/line-settings';
 import { slotStart, type LineStats } from '../src/line-stats';
 import type { AdminProvider } from '../src/magpie-admin';
@@ -156,9 +156,9 @@ const row = (at: number, extra: Record<string, unknown> = {}) => ({
   ...extra,
 });
 
-const acme = (models = [{ id: 'm1', on: true }, { id: 'm2' }]): AdminProvider[] => [
-  { id: 'acme', models, keyList: [{ id: 'K1', on: true }] },
-];
+const acme = (
+  models: AdminProvider['models'] = [{ id: 'm1', on: true }, { id: 'm2' }],
+): AdminProvider[] => [{ id: 'acme', models, keyList: [{ id: 'K1', on: true }] }];
 
 describe('line monitor', () => {
   test('narrows the key and restores it after a manual release', async () => {
@@ -430,122 +430,264 @@ describe('line monitor', () => {
 });
 
 describe('line monitor anomalies', () => {
-  const baseline = (now: number, extra: Record<string, unknown> = {}) =>
-    Array.from({ length: 40 }, (_, index) => row(now - (2 + index) * HOUR, extra));
-  /** `count` rows spread over the quarter ending at `end`. */
-  const quarter = (end: number, count: number, extra: Record<string, unknown> = {}) =>
-    Array.from({ length: count }, (_, index) =>
-      row(end - (index + 1) * Math.floor(QUARTER_MS / (count + 1)) - 10_000, extra),
-    );
+  const MIN = 60_000;
+  /** End of the window judged: a five-minute boundary. */
+  const END = BASE + HOUR;
+  /** `count` rows ending inside the window that ends at `to`, sent `ms` before. */
+  const windowRows = (to: number, count: number, extra: Record<string, unknown> = {}) =>
+    Array.from({ length: count }, (_, index) => {
+      const ms = Number(extra.ms ?? 6000);
+      return row(to - (index + 1) * 50_000 - ms, extra);
+    });
+  /** 40 rows, one a minute, ending before `to`: speeds 90–110 tok/s, first tokens 900–1100 ms. */
+  const stretch = (to: number, extra: Record<string, unknown> = {}, provider = 'acme') =>
+    Array.from({ length: 40 }, (_, index) => {
+      const ttft = 900 + (index % 5) * 50;
+      const out = 450 + (index % 5) * 25;
+      return row(to - (index + 1) * MIN - 6000, {
+        provider,
+        ttft_ms: ttft,
+        ms: ttft + 5000,
+        out,
+        ...extra,
+      });
+    });
+  const kinds = (found: [string, string][]) => found.map(([kind]) => kind);
 
-  test('a slow first token two quarters running, a collapsed cache and a confirmed swap', async () => {
-    const now = BASE + HOUR;
-    const { monitor, use, swap, calls } = await fixture(acme(), { now: () => now });
-    const big = { in: 1000, cache_read: 9000 };
-    const slow = { ttft_ms: 4000, ms: 9000, in: 10000, cache_read: 0 };
+  async function passed(
+    extra: Partial<MonitorOptions> = {},
+    providers = acme(),
+  ): Promise<Awaited<ReturnType<typeof fixture>> & { setClock: (at: number) => void }> {
+    let clock = END - 10 * MIN;
+    const made = await fixture(providers, { now: () => clock, ...extra });
+    return { ...made, setClock: (at: number) => (clock = at) };
+  }
+
+  test('a window whose median speed or first token leaves its stretch’s percentiles', async () => {
+    const { monitor, use, setClock } = await passed();
+    await use(...stretch(END - 10 * MIN));
+    expect((await monitor.check('acme/m1')).ok).toBe(true);
+    setClock(END + 30_000);
+    await use(...windowRows(END, 4, { out: 200, ttft_ms: 5000, ms: 10000 }));
+    const found = monitor.windowAnomalies('acme/m1', END, END + 30_000);
+    expect(kinds(found)).toEqual(['speed', 'ttft']);
+    expect(found[0][1]).toContain('低于参考段 p5–p95');
+    const view = monitor.snapshot().lines.find((line) => line.line === 'acme/m1')!;
+    expect(view.reference?.speedN).toBe(40);
+    expect(view.reference?.to).toBe(new Date(END - 10 * MIN).toISOString());
+  });
+
+  test('a window inside its stretch’s spread, or short of samples, raises nothing', async () => {
+    const { monitor, use, setClock } = await passed();
+    await use(...stretch(END - 10 * MIN));
+    await monitor.check('acme/m1');
+    setClock(END + 30_000);
+    await use(...windowRows(END, 4, { out: 480, ttft_ms: 1000, ms: 6000 }));
+    expect(monitor.windowAnomalies('acme/m1', END, END + 30_000)).toEqual([]);
+    await use(...windowRows(END + 5 * MIN, 2, { out: 100, ttft_ms: 9000, ms: 12000 }));
+    expect(monitor.windowAnomalies('acme/m1', END + 5 * MIN, END + 5 * MIN)).toEqual([]);
+  });
+
+  test('the stretch is the requests before the last pass, not past a mismatch', async () => {
+    const { monitor, use, setClock, predict } = await passed();
+    await monitor.configure('acme/m1', { enforce: false });
+    // 300 tok/s before a mismatch, 100 after it, then a pass.
+    await use(...stretch(END - 60 * MIN, { out: 1500 }));
+    setClock(END - 55 * MIN);
+    predict('m2');
+    await monitor.check('acme/m1');
+    predict('m1');
+    await use(...stretch(END - 10 * MIN).filter((item) => Date.parse(item.t) > END - 54 * MIN));
+    setClock(END - 10 * MIN);
+    await monitor.check('acme/m1');
+    setClock(END + 30_000);
+    await use(...windowRows(END, 4, { out: 1500 }));
+    expect(kinds(monitor.windowAnomalies('acme/m1', END, END + 30_000))).toEqual(['speed']);
+  });
+
+  test('tiers are judged apart', async () => {
+    const { monitor, use, setClock } = await passed();
+    await use(...stretch(END - 10 * MIN, { tier_served: 'priority', out: 1500 }));
+    await monitor.check('acme/m1');
+    setClock(END + 30_000);
+    // No stretch at the default tier, so a slow default window says nothing.
+    await use(...windowRows(END, 4, { out: 500 }));
+    expect(monitor.windowAnomalies('acme/m1', END, END + 30_000)).toEqual([]);
+    await use(...windowRows(END, 4, { out: 500, tier_served: 'priority' }));
+    const found = monitor.windowAnomalies('acme/m1', END, END + 30_000);
+    expect(kinds(found)).toEqual(['speed']);
+    expect(found[0][1]).toContain('priority 档');
+  });
+
+  test('a short stretch takes in lines of the same fingerprint, unless their speed is far off', async () => {
+    const providers: AdminProvider[] = [
+      ...acme(),
+      { id: 'beta', models: [{ id: 'm1', on: true }], keyList: [{ id: 'K2', on: true }] },
+    ];
+    const { monitor, use, setClock } = await passed({}, providers);
+    await use(...stretch(END - 10 * MIN, {}, 'beta'));
+    await monitor.check('beta/m1');
+    setClock(END + 30_000);
+    await use(...windowRows(END, 4, { out: 200 }));
+    const found = monitor.windowAnomalies('acme/m1', END, END + 30_000);
+    expect(kinds(found)).toEqual(['speed']);
+    expect(found[0][1]).toContain('并入 beta/m1');
+
+    // A week of acme at three times beta's speed: beta no longer stands in.
     await use(
-      ...baseline(now, big),
-      ...quarter(now, 12, slow),
-      ...quarter(now - QUARTER_MS, 12, slow),
+      ...Array.from({ length: 12 }, (_, index) =>
+        row(END - 2 * 24 * HOUR - index * MIN, { out: 1500 }),
+      ),
     );
-    const kinds = async () => (await monitor.anomaliesOf('acme/m1', now)).map(([kind]) => kind);
-    expect(await kinds()).toEqual(['cache', 'ttft']);
-
-    await use(row(now - 30_000, { served: 'm2-turbo' }));
-    expect(await kinds()).toEqual(['cache', 'ttft']);
-    expect(calls.some((call) => call.path === '/v1/magpie/usage/requests')).toBe(true);
-    swap(1);
-    // The ledger's answer is kept a few minutes.
-    expect(
-      (await monitor.anomaliesOf('acme/m1', now + 11 * 60_000)).map(([kind]) => kind),
-    ).toContain('swap');
+    expect(monitor.windowAnomalies('acme/m1', END, END + 30_000)).toEqual([]);
   });
 
-  test('one slow quarter is not enough, nor a speed off both ways', async () => {
-    const now = BASE + HOUR;
-    const { monitor, use } = await fixture(acme(), { now: () => now });
-    await use(
-      ...baseline(now),
-      ...quarter(now, 12, { ttft_ms: 4000, ms: 9000, out: 100 }),
-      ...quarter(now - QUARTER_MS, 12, { out: 2000 }),
-    );
-    expect(monitor.quarterAnomalies('acme/m1', now)).toEqual([]);
-  });
-
-  test('a speed off the same way two quarters running', async () => {
-    const now = BASE + HOUR;
-    const { monitor, use } = await fixture(acme(), { now: () => now });
-    await use(
-      ...baseline(now),
-      ...quarter(now, 12, { out: 200 }),
-      ...quarter(now - QUARTER_MS, 12, { out: 200 }),
-    );
-    const found = monitor.quarterAnomalies('acme/m1', now);
-    expect(found.map(([kind]) => kind)).toEqual(['speed']);
-    expect(found[0][1]).toContain('连续两刻钟低于');
-  });
-
-  test('a quarter short of samples is read as the half hour', async () => {
-    const now = BASE + HOUR;
-    const { monitor, use } = await fixture(acme(), { now: () => now });
-    const slow = { ttft_ms: 4000, ms: 9000 };
-    // 6 a quarter: the last quarter reads as its half hour, the one before has none to add.
-    await use(...baseline(now), ...quarter(now, 6, slow), ...quarter(now - QUARTER_MS, 6, slow));
-    expect(monitor.quarterAnomalies('acme/m1', now)).toEqual([]);
-    await use(...quarter(now - 2 * QUARTER_MS, 6, slow));
-    expect(monitor.quarterAnomalies('acme/m1', now).map(([kind]) => kind)).toEqual(['ttft']);
-  });
-
-  test('a steady line raises nothing', async () => {
-    const now = BASE + HOUR;
-    const { monitor, use } = await fixture(acme(), { now: () => now });
-    await use(...baseline(now), ...quarter(now, 12), ...quarter(now - QUARTER_MS, 12));
-    expect(await monitor.anomaliesOf('acme/m1', now)).toEqual([]);
-  });
-
-  test('each quarter is judged once, after it ends', async () => {
-    let clock = BASE + HOUR + QUARTER_GRACE_MS + 1000;
+  test('each window is judged once after it ends, and not if a check ran since it began', async () => {
+    let clock = END + SHORT_GRACE_MS + 1000;
     const { monitor, use } = await fixture(acme(), { now: () => clock });
-    const end = BASE + HOUR;
-    const spy = spyOn(monitor, 'quarterAnomalies');
-    await use(...baseline(end), ...quarter(end, 12));
+    const spy = spyOn(monitor, 'windowAnomalies');
+    await use(row(END - 2 * MIN));
     await inner(monitor).tick();
     await inner(monitor).tick();
-    expect(spy.mock.calls.map((call) => call[1])).toEqual([end]);
-    clock = end + QUARTER_MS + QUARTER_GRACE_MS;
+    // The first tick checked the line (mid cycle) inside the next window.
+    expect(spy.mock.calls.map((call) => call[1])).toEqual([END]);
+    await until(() => monitor.checks({}).checks.length > 0);
+    clock = END + SHORT_MS + SHORT_GRACE_MS;
+    await use(row(END + 3 * MIN));
     await inner(monitor).tick();
-    expect(spy.mock.calls.map((call) => call[1])).toEqual([end, end + QUARTER_MS]);
+    expect(spy.mock.calls.map((call) => call[1])).toEqual([END]);
+    clock = END + 2 * SHORT_MS + SHORT_GRACE_MS;
+    await use(row(END + 8 * MIN));
+    await inner(monitor).tick();
+    expect(spy.mock.calls.map((call) => call[1])).toEqual([END, END + 2 * SHORT_MS]);
+  });
+});
+
+describe('line monitor micro cycle', () => {
+  test('a reply naming another model quarantines the line at once; a pass keeps the name', async () => {
+    const { dir, monitor, use, notifications, calls } = await fixture(acme());
+    await use(row(Date.now() - 1000, { served: 'm2' }));
+    expect(monitor.snapshot().incidents[0]?.reason).toBe('回复自称 m2，请求的是 m1');
+    expect(notifications[0]).toContain('回复自称其他模型，已隔离');
+    expect(calls.some((call) => call.path.endsWith('/accountmodels'))).toBe(true);
+    await until(() => monitor.checks({}).checks.length > 0 && !monitor.snapshot().incidents.length);
+    expect(monitor.checks({}).checks[0].trigger).toBe('anomaly');
+    expect(monitor.snapshot().incidents).toEqual([]);
+    const saved = JSON.parse(await readFile(join(dir, 'monitor', 'settings.json'), 'utf8'));
+    expect(saved.lines['acme/m1'].served).toEqual(['m2']);
+    await use(row(Date.now() - 500, { served: 'm2' }));
+    await Bun.sleep(30);
+    expect(monitor.snapshot().incidents).toEqual([]);
+    expect(monitor.checks({}).checks.length).toBe(1);
+  });
+
+  test('a mismatch after the swap keeps the line quarantined on the fingerprint', async () => {
+    const { monitor, use, predict, notifications } = await fixture(acme());
+    predict('m2');
+    await use(row(Date.now() - 1000, { served: 'm2' }));
+    await until(() => monitor.checks({}).checks.length > 0);
+    await Bun.sleep(20);
+    const incident = monitor.snapshot().incidents[0];
+    expect(incident?.decision).toBe('scored');
+    expect(incident?.reason).toContain('指纹指向 m2');
+    expect(notifications.filter((item) => item.includes('已隔离'))).toHaveLength(1);
+  });
+
+  test('Magpie’s rules and the provider’s own names are no swap; old rows raise nothing', async () => {
+    const { monitor, use, probes } = await fixture(
+      acme([{ id: 'm1', name: 'Model One', on: true }]),
+    );
+    const now = Date.now();
+    await use(
+      row(now - 1000, { served: 'm1-2026-01-01' }),
+      row(now - 1000, { served: 'model-one' }),
+      row(now - 30 * 60_000, { served: 'm2' }),
+    );
+    await Bun.sleep(30);
+    expect(monitor.snapshot().incidents).toEqual([]);
+    // The line in use gets its mid-cycle check, and nothing for a swap.
+    expect(monitor.checks({}).checks.map((check) => check.trigger)).toEqual(['periodic']);
+    expect(probes()).toBe(1);
+    expect(monitor.snapshot().lines[0].anomalies).toEqual([]);
+  });
+
+  test('a line set not to quarantine only notifies of a swap, and checks it', async () => {
+    const { monitor, use, notifications } = await fixture(acme());
+    await monitor.configure('acme/m1', { enforce: false });
+    await use(row(Date.now() - 1000, { served: 'm2' }));
+    await until(() => monitor.checks({}).checks.length > 0);
+    expect(notifications[0]).toContain('未隔离');
+    expect(monitor.snapshot().incidents).toEqual([]);
+  });
+
+  test('two cold misses in a conversation check the line', async () => {
+    const { monitor, use } = await fixture(acme());
+    expect((await monitor.check('acme/m1')).ok).toBe(true);
+    const now = Date.now();
+    const warm = { session: 's1', in: 1000, cache_read: 20000, ms: 3000 };
+    const cold = { session: 's1', in: 22000, cache_read: 0, ms: 3000 };
+    await use(row(now - 20_000, warm), row(now - 15_000, cold));
+    await Bun.sleep(20);
+    expect(monitor.checks({}).checks.length).toBe(1);
+    // Another conversation's first request is cold by nature.
+    await use(row(now - 12_000, { ...cold, session: 's2' }));
+    await Bun.sleep(20);
+    expect(monitor.checks({}).checks.length).toBe(1);
+    await use(row(now - 10_000, { ...warm, in: 2000, cache_read: 22000 }), row(now - 5000, cold));
+    await until(() => monitor.checks({}).checks.length > 1);
+    expect(monitor.checks({}).checks[0].trigger).toBe('anomaly');
+    const anomalies = monitor.snapshot().lines.find((line) => line.line === 'acme/m1')!.anomalies;
+    expect(anomalies[0]).toContain('缓存连续冷掉 2 次');
   });
 });
 
 describe('line monitor schedule', () => {
-  test('one check a slot: on use, after an anomaly, and a quarantined line’s retest', async () => {
+  test('a line in use every twenty minutes, renewed by any check; an anomaly checks at once', async () => {
     let clock = BASE + 10 * 60_000;
-    const { monitor, use, predict } = await fixture(acme(), { now: () => clock });
+    const { monitor, use } = await fixture(acme(), { now: () => clock });
+    const tick = async (minutes = 0) => {
+      clock += minutes * 60_000;
+      await use(row(clock - 30_000));
+      await inner(monitor).tick();
+      await Bun.sleep(30);
+    };
+    const triggers = () => monitor.checks({ limit: 200 }).checks.map((check) => check.trigger);
+
+    await tick();
+    expect(triggers()).toEqual(['periodic']);
+    await tick(10);
+    await tick(9);
+    expect(triggers()).toEqual(['periodic']);
+    await tick(1);
+    expect(triggers()).toEqual(['periodic', 'periodic']);
+
+    await tick(5);
+    inner(monitor).slots.addAnomaly('acme/m1', slotStart(clock), 'ttft', 'slow', clock);
+    await tick(1);
+    expect(triggers()).toEqual(['anomaly', 'periodic', 'periodic']);
+    // Twenty minutes from the anomaly's check, not from the last periodic one.
+    await tick(15);
+    expect(triggers()).toHaveLength(3);
+    await tick(5);
+    expect(triggers()).toEqual(['periodic', 'anomaly', 'periodic', 'periodic']);
+  });
+
+  test('a watched line out of use once a slot; a quarantined one retested once a slot', async () => {
+    let clock = BASE + 10 * 60_000;
+    const { monitor, predict } = await fixture(acme(), { now: () => clock });
     const tick = async (minutes = 0) => {
       clock += minutes * 60_000;
       await inner(monitor).tick();
       await Bun.sleep(30);
     };
     const count = () => monitor.checks({ limit: 200 }).checks.length;
-
-    await use(row(clock - 60_000));
+    await monitor.configure('acme/m1', { always: true });
     await tick();
     expect(count()).toBe(1);
-    expect(monitor.checks({}).checks[0].trigger).toBe('periodic');
-    await tick(1);
-    await tick(1);
+    await tick(30);
+    await tick(30);
     expect(count()).toBe(1);
-
-    inner(monitor).slots.addAnomaly('acme/m1', slotStart(clock), 'ttft', 'slow', clock);
-    await tick(1);
-    expect(count()).toBe(2);
-    expect(monitor.checks({}).checks[0].trigger).toBe('anomaly');
-    await tick(1);
-    expect(count()).toBe(2);
-
-    // The next slot, unused: nothing.
-    await tick(120);
+    await tick(60);
     expect(count()).toBe(2);
 
     predict('m2');

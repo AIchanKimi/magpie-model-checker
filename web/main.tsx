@@ -28,6 +28,7 @@ import {
   type HiddenReason,
   type LineCheck,
   type LineMetrics,
+  type ReferenceView,
   type ModelView,
   type PageState,
   type SlotState,
@@ -124,6 +125,8 @@ function decisionLabel(check: Pick<LineCheck, 'decision' | 'ok'>) {
       return tr('无法评分', 'Unscorable');
     case 'not_model':
       return tr('不像任何参考模型', 'Not a known model');
+    case 'swap':
+      return tr('回复自称其他模型', 'Reply named another model');
     case 'uncertain':
       return tr('置信度低，重试', 'Unsure, retried');
     case 'route_mismatch':
@@ -145,7 +148,7 @@ const triggerLabel = (trigger: CheckTrigger | undefined) =>
       : trigger === 'retest'
         ? tr('隔离复测', 'Retest')
         : trigger === 'periodic'
-          ? tr('定时', 'Scheduled')
+          ? tr('定时（在用 20 分钟 / 常态 2 小时）', 'Scheduled (20 min in use / 2 h watched)')
           : trigger === 'config'
             ? tr('改了指纹', 'Fingerprint changed')
             : '—';
@@ -414,6 +417,34 @@ function Toggle({
 
 const percentText = (value: number | null | undefined) =>
   typeof value === 'number' ? ` ${Math.round(value * 100)}%` : '';
+
+/** The verified stretch a line's windows are judged against, and the bounds a median must keep. */
+function referenceText(reference: ReferenceView | null) {
+  if (!reference) return '';
+  const tps = (value: number | null) => (value === null ? '–' : value.toFixed(0));
+  const span = `${hourMinute(reference.from)}–${hourMinute(reference.to)}`;
+  return [
+    tr(`参考段 ${span}（上次通过检测之前）`, `Reference ${span} (before the last pass)`),
+    reference.tier ? tr(`${reference.tier} 档`, `${reference.tier} tier`) : '',
+    reference.speedN >= 10
+      ? tr(
+          `速度 p5–p95 ${tps(reference.speedLow)}–${tps(reference.speedHigh)} tok/s`,
+          `speed p5–p95 ${tps(reference.speedLow)}–${tps(reference.speedHigh)} tok/s`,
+        )
+      : tr(`速度样本 ${reference.speedN}`, `${reference.speedN} speed samples`),
+    reference.ttftN >= 10 && reference.ttftHigh !== null
+      ? tr(
+          `首字 p95 ${seconds(reference.ttftHigh)}`,
+          `first token p95 ${seconds(reference.ttftHigh)}`,
+        )
+      : tr(`首字样本 ${reference.ttftN}`, `${reference.ttftN} first-token samples`),
+    reference.pooled.length
+      ? tr(`并入 ${reference.pooled.join('、')}`, `with ${reference.pooled.join(', ')}`)
+      : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
 
 function metricsText(label: string, metrics: LineMetrics) {
   if (!metrics.tries && !metrics.canceled) return '';
@@ -1157,9 +1188,10 @@ function ModelRow({
   const week = metricsText(tr('近 7 天', '7 days'), row.week);
   const span = `${hourMinute(row.recentFrom)}–${hourMinute(row.recentTo)}`;
   const recent = metricsText(
-    tr(`上次评估 ${span}（不含探针）`, `Last judged ${span} (no probes)`),
+    tr(`上个 5 分钟 ${span}（不含探针）`, `Last 5 minutes ${span} (no probes)`),
     row.recent,
   );
+  const reference = referenceText(row.reference);
   return (
     <div className={`model-row ${row.incident ? 'quarantined' : ''}`}>
       <div className="model-top">
@@ -1284,6 +1316,7 @@ function ModelRow({
       <div className="model-meta">
         {week && <span>{week}</span>}
         {recent && <span>{recent}</span>}
+        {reference && <span>{reference}</span>}
         {row.lastSeen && (
           <span>{tr(`最近使用 ${ago(row.lastSeen)}`, `used ${ago(row.lastSeen)}`)}</span>
         )}
@@ -1802,8 +1835,8 @@ function AboutDialog({ version, onClose }: { version?: string; onClose: () => vo
         </p>
         <p className="hint">
           {tr(
-            '监控实际在用的 provider/模型；用量日志里的指标异动只触发检测，指纹是唯一判定标准，不符即通过管理 API 隔离该模型，之后每个两小时时段复测一次。',
-            'Watches the provider/models in use; an anomaly in the usage log only triggers a check, the fingerprint is the only verdict, and a mismatch quarantines the model through the management API, retested once every two-hour slot.',
+            '监控实际在用的 provider/模型：在用线路每 20 分钟测一次指纹；每 5 分钟把指标和上次通过检测前的参考段比，异动就提前检测；回复自称其他模型时立即隔离再检测，会话内缓存连续冷掉也立即检测。指纹是唯一判定标准，不符即通过管理 API 隔离该模型，之后每个两小时时段复测一次。',
+            'Watches the provider/models in use: a line in use is fingerprinted every 20 minutes; every 5 minutes its figures are held against the stretch before its last pass, and an anomaly checks it early; a reply that names another model quarantines it at once and checks it, as cold misses in a conversation check it. The fingerprint is the only verdict, and a mismatch quarantines the model through the management API, retested once every two-hour slot.',
           )}
         </p>
         <p>

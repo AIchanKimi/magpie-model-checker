@@ -86,11 +86,16 @@ API refuses any request that carries `Origin`, `Sec-Fetch-Site` or
 
 The monitor reads the gateway's own `usage.jsonl` rather than polling every
 provider. `MAGPIE_FINGERPRINT_USAGE` overrides the default
-`~/.config/magpie/usage.jsonl`. It reads new lines every 2 seconds and, every
-15 seconds, looks for new swapped replies and for a quarter hour that has ended
-and not been judged; neither sends a request. Each line's quarter is judged once,
-30 seconds after it ends, on the requests that ended in it (`t` is when Magpie
-started a request; the row is written when it ends, at `t + ms`). Every row counts,
+`~/.config/magpie/usage.jsonl`. It reads new lines every 2 seconds and judges each
+row as it comes: a reply whose `served` names another model by Magpie's own
+rules (`internal/usage/served.go` `Swapped`, ported to `src/served.ts`, plus the
+`name` the provider's model list gives the model) quarantines the line at once
+and probes it; two cold misses in one conversation (`session`) within 10 minutes
+probe it. Every 15 seconds it looks for a 5-minute window that has ended and not
+been judged, 30 seconds after it ends, on the requests that ended in it (`t` is
+when Magpie started a request; the row is written when it ends, at `t + ms`),
+against the requests before the line's last passing check, tier by tier
+(`tier_served`, else `tier_sent`, else `tier_asked`). Every row counts,
 with the metrics of Magpie's usage page (`internal/usage`, `speed_rank.go`)
 ported to `src/usage-metrics.ts` and checked against Magpie's own test tables.
 Rows Magpie marks as its own probes, MCP calls or searches count nowhere, as in
@@ -101,8 +106,8 @@ one logged as agent `magpie` on the probed line during a probe, teaches the
 monitor the probe key's `callerKeyId`, and every later row under that key is the
 plugin's. Probe rows count in the seven-day figures and in the status strip's
 failures, as Magpie's usage page counts them, but not in the anomaly windows
-(the quarters and the baseline) nor in the "last judged" figures: a probe is a
-short fixed prompt that never reads a cache.
+(the 5-minute windows and the reference stretch) nor in the "last five minutes"
+figures: a probe is a short fixed prompt that never reads a cache.
 
 Four management calls are used:
 
@@ -118,11 +123,8 @@ Four management calls are used:
 - `GET /v1/magpie/admin/routing-groups` names the groups a line can reach. It is
   read only, to notify when every member of a group is quarantined.
 
-One usage call is read: `GET /v1/magpie/usage/requests?period=7d&day=…&provider=…&model=…`
-with the same key. Its `provider_speeds[].swapped` is Magpie's own count of replies
-naming another model (`served.go`, which forgives aliases, relay renames and group
-routing); a self-named swap is an anomaly only when this count agrees. If the call
-fails, the reply's name alone triggers a check.
+No usage call is made: the swap rules run on each row in the plugin, so a swap
+is caught as soon as its row is logged.
 
 The plugin never writes an allow list it did not first save in
 `monitor/incidents.json`. The management API does not expose the current

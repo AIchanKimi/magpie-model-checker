@@ -93,8 +93,9 @@ Four tabs sit at the top:
 
 Each model row has its name, state and actions on top, and below them:
 
-- requests, failures, TTFT, output speed and cache hits over seven days and the two
-  quarter hours last judged, last use and last check;
+- requests, failures, TTFT, output speed and cache hits over seven days and the last
+  five minutes judged, the reference stretch's speed p5–p95 and TTFT p95, last use and
+  last check;
 - the full-width seven-day status strip and uptime;
 - the current slot's anomalies, quarantine and version suggestion.
 
@@ -104,8 +105,8 @@ Actions:
   looks its name up in the bank with tier and date suffixes removed and writes the result
   into its settings, exactly as a manual pick; from then on it is yours, and a newer bank
   does not move it. Clearing it matches again. A change rechecks at once;
-- **Always watch**: recheck every slot even when no agent used it for seven days, and
-  never hide it as inactive;
+- **Always watch**: check once every two-hour slot even while no agent uses it (a line
+  in use is checked every 20 minutes anyway), and never hide it as inactive;
 - **Quarantine on mismatch**: off means a mismatch only notifies;
 - **Check**, **Release**, check records;
 - **Hide**, set apart at the far right: one click turns it into **Hide line**, a second
@@ -175,61 +176,93 @@ Metrics follow Magpie's usage page exactly (ported from `internal/usage` and
   whose vendor reports no cache data.
 
 The seven-day figures include the plugin's own probes, as Magpie's usage page counts
-them; the "last judged" figures are the two quarter hours the last anomaly check read, and
-count agent traffic only (a
-probe is a short prompt that never reads a cache, and would pull an idle line's cache
+them; the "last five minutes" are the window last judged, and count agent traffic only
+(a probe is a short prompt that never reads a cache, and would pull an idle line's cache
 hits to nearly zero).
+
+Each request also carries its conversation (`session`, on 98% of them) and its service
+tier: the reply's `tier_served`, else `tier_sent`, else the client's `tier_asked`. Most
+relays return no tier; those requests are of an unknown tier.
 
 ## Anomalies, checks and quarantine
 
-**Anomalies**: the log is read every 2 seconds. A reply naming another model is judged
-as soon as it is logged; the other figures once a quarter hour (:00, :15, :30, :45, 30
-seconds after it so the requests that just ended are logged), on the quarter just past,
-never twice. A request counts in the quarter it ended in, so one across the edge falls
-in the next. The baseline is the seven days before, less the last three quarters and the
-slots that had an anomaly, a quarantine or a mismatch. Any of these is an anomaly event
-of the current two-hour slot:
+Four cycles, fastest first:
 
-- replies name another model than requested, and Magpie's usage ledger counts it as a
-  swap too (aliases and relay renames are not);
-- long-prompt (≥4096 tokens) cache hits: a baseline of 30% or more drops in the quarter
-  under a quarter of it (and under 5%); needs 3 in the quarter and 10 baseline long prompts;
-- median TTFT above 3× the baseline **two quarters running**;
-- median output speed off the same way **two quarters running**: both under 0.6× or both
-  above 1.6× the baseline;
-- the last two need 10 samples a quarter and 30 in the baseline. A quarter short of 10
-  reads the half hour ending with it; still short, that figure is not judged that quarter.
+| Cycle | Lines                                  | When                                  | What                                                         |
+| ----- | -------------------------------------- | ------------------------------------- | ------------------------------------------------------------ |
+| Micro | all                                    | the log is read every 2 s, row by row | another model named: quarantine, then check; cold run: check |
+| Short | in use (a request in 15 minutes)       | every 5 minutes (:00, :05, …)         | figures against the reference stretch; an anomaly checks     |
+| Mid   | in use (a request in 10 minutes)       | 20 minutes after the last verdict     | scheduled check                                              |
+| Slot  | always watched but unused; quarantined | once a two-hour slot                  | scheduled check / retest                                     |
 
-These numbers come from replaying all of this machine's usage (2026-11-05 to 12-12,
-63,000 requests):
+Any check renews the later ones: only a 5-minute window that began after it is judged,
+the mid cycle counts 20 minutes from the last verdict, and a slot that had a check gets
+no other.
 
-| Way                                                      | Evaluations | Anomaly slots (TTFT / speed / cache) |
-| -------------------------------------------------------- | ----------- | ------------------------------------ |
-| Old: last 30 minutes every 15 s, TTFT 2× once            | about 40k   | 62 / 30 / 72                         |
-| New: once a quarter, TTFT 3× and speed both two in a row | 2951        | 15 / 19 / 32                         |
+**Micro cycle**:
 
-- No shorter window: on the busiest line (opendesign/deepseek-v4.1-flash) only half of
-  5-minute windows have 10 TTFT samples, and on vxvxvx/gpt-6.2-sol-max only 5% have 10
-  speed samples; at 15 minutes 62% and 27%, and a short quarter widens to the half hour;
-- TTFT is noisy: at 2× with 10 samples a steady line crosses in about 10% of quarters,
-  hence 3× two quarters running;
-- a single quarter's speed crosses for 1–2% of quarters, two the same way about 0.3%;
-  the real change on vxvxvx/gpt-6.2-sol-max around 12-08 (about 50–100 tok/s to
-  240–580 tok/s) is still caught;
-- a cache collapse misfires in about 0.3% of quarters and is the most direct sign of a
-  new upstream, so one quarter is enough;
-- failures only color the strip and never trigger a check.
+- **A reply naming another model**: the reply's `served` is held against the model asked
+  for by Magpie's own rules (`Swapped`, ported from `internal/usage/served.go`): dates,
+  versions, vendor prefixes, context and window tails off, punctuation normalized, and
+  vendor aliases (`deepseek-flash` = `deepseek-v4.1-flash`), a relay's word in front
+  (`claude-deepseek-v4.1-flash`), region tails (`-sg`), Gemini/Grok/ClinePass deployment
+  names, a remote Magpie's routing groups and the names in the provider's own model list
+  forgiven. What is left is another model: the line is **quarantined at once** (with
+  "Quarantine on mismatch" on), you are notified, and it is fingerprinted right away. A
+  pass restores it and remembers the name, which no longer counts as a swap on that line;
+  a mismatch keeps it quarantined on the fingerprint. A line with no fingerprint has to
+  be released by hand. The signal costs nothing; this machine's log has it once
+  (koozhan/gpt-6.1-sol answering as `gpt-5.6-luna` 4 times on 11-16);
+- **Cache collapse**: two requests in a row in one conversation, under 5 minutes apart,
+  the prompt no shorter (≥ 90% of the last), the last one at least 8000 tokens with over
+  half read from the cache, this one reading almost none (< 5%): a cold miss. Two within
+  10 minutes check the line. A conversation's first request is cold by nature and does
+  not count. Replayed: Claude, deepseek and official codex go cold on 0–0.45% of such
+  pairs and almost never trigger; koozhan/gpt-6.1-sol and vxvxvx/gpt-6.2-sol-max do on
+  about 4%, with 37 and 26 runs of two or more in 37 days, about one check an hour in use.
 
-**When to check**: each line gets at most one round per need per two-hour slot:
+**Short cycle**: each 5-minute window (requests by the time they ended, judged 30
+seconds after) is held, tier by tier, against the **reference stretch**:
 
-- an anomaly in the slot: one check after it;
-- in use (a request in the last 10 minutes) or always watched: one recheck per slot;
-- quarantined: one retest per slot, restored when it passes.
+- the requests before the line's last passing check, back through 40 minutes that had
+  requests, not past an earlier mismatch or quarantine, at most a day back. Between two
+  passes the data is verified at both ends;
+- a stretch short of 10 samples for a figure takes in the stretches of the lines with
+  the **same target fingerprint and tier**, unless their 7-day median speed is more than
+  25% off this line's. Replayed, Claude Opus 5.5 runs at 156–168 tok/s at three relays and
+  pools; GPT relays run more than twice as fast as official (codex/gpt-6.2-sol about
+  38 tok/s, relays 73–120, likely a fast tier the log does not name), so they do not;
+- **speed**: the window's median under the stretch's p5 or over its p95;
+- **TTFT**: the window's median over the stretch's p95;
+- 3 samples in the window and 10 in the stretch at least.
+
+Percentiles rather than ratios, because each line's own spread differs a lot. Replaying
+37 days, each 5-minute window in use against the 40 minutes in use before it:
+
+| Rule                                 | Windows | Per hour in use |
+| ------------------------------------ | ------- | --------------- |
+| Speed median under 0.6× or over 1.6× | 3.6%    | 0.43            |
+| Speed median outside p5–p95          | 1.4%    | 0.17            |
+| TTFT median over 3×                  | 2.7%    | 0.32            |
+| TTFT median over p95                 | 3.0%    | 0.36            |
+
+On the noisiest line, vxvxvx/gpt-6.2-sol-max, ratios misfire on 12.6% of windows and
+percentiles on 2.7%. TTFT grows with the context (opendesign: about 1.7 s under 8k,
+7.4 s past 256k), but the stretch comes from the same conversations, and bucketing by
+length misfired more, so it is not bucketed. Failures only color the strip and never
+trigger a check.
+
+**Mid cycle**: 20 minutes. Replayed, about 3.7 rounds an hour on a line in use (a line
+used again after a pause is checked at once); a round is three requests, about 6–8k
+output tokens and 20–37 seconds.
+
+Every anomaly (swap, cache, speed, TTFT) is noted in the current two-hour slot and
+shows yellow on the strip.
 
 A round is three sampled requests. A probe error, a routing mismatch or a top
-probability under 60% is no verdict and is retried at once, up to three rounds a slot;
-after that it is recorded and waits for the next slot. Probe requests count in the
-strip, so repeated failures turn the slot red.
+probability under 60% is no verdict and is retried at once, up to three rounds; after
+that it is recorded and waits for the next cycle. Probe requests count in the strip, so
+repeated failures turn the slot red.
 
 **Verdict**: only a `scored` prediction that is one of the line's fingerprints passes;
 `partial`, `unscorable`, `not_model` and a different prediction fail. Names compare
@@ -259,14 +292,14 @@ group containing the line is out. `MAGPIE_FINGERPRINT_NOTIFY=off` turns them off
 
 Everything lives in `~/.config/magpie/fingerprint/monitor/` and is never pruned:
 
-| File                   | Contents                                                                              |
-| ---------------------- | ------------------------------------------------------------------------------------- |
-| `slots/YYYY-MM.json`   | Per line and two-hour slot: requests, failures, probes, TTFT, speed, cache, anomalies |
-| `checks/YYYY-MM.jsonl` | Every check in full                                                                   |
-| `settings.json`        | Fingerprints, always watch, quarantine on mismatch, hidden or shown by hand           |
-| `incidents.json`       | Current and past quarantines with the allow lists before them                         |
+| File                   | Contents                                                                                                        |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `slots/YYYY-MM.json`   | Per line and two-hour slot: requests, failures, probes, TTFT, speed, cache, anomalies                           |
+| `checks/YYYY-MM.jsonl` | Every check in full                                                                                             |
+| `settings.json`        | Fingerprints, always watch, quarantine on mismatch, hidden or shown by hand, self-names a passing check cleared |
+| `incidents.json`       | Current and past quarantines with the allow lists before them                                                   |
 
-Per-request samples stay in memory for eight days as the baseline; slot totals are
+Per-request samples stay in memory for eight days for the reference stretches and windows; slot totals are
 kept for good, for future charts.
 
 ## Reference bank
