@@ -136,6 +136,11 @@ an open eye that shows at once:
 
 Quarantined lines are never hidden.
 
+No probe goes on its own to a line hidden by hand, under a hidden or vanished provider, a
+decision API, or a provider someone else turned off (one this plugin turned off for a
+quarantine is still retested). Their usage is still read, and a reply naming another model
+still quarantines them; a check by hand still runs.
+
 Showing a line hidden by hand unhides it. Showing one hidden by itself (provider off,
 unused for a week, …) marks it shown by hand, and it stays in the main list until hidden
 again. Showing a provider group unhides the provider and shows all its lines; showing a

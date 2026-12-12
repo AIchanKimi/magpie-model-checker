@@ -14,7 +14,7 @@ import {
 } from './reference-bank';
 import { serviceIdentity, VERSION } from './service-identity';
 import { LineMonitor } from './monitor';
-import type { BankUpdate, PageState } from './monitor-types';
+import { packPageState, type BankUpdate, type PageState } from './monitor-types';
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const json = (data: unknown, status = 200, headers: HeadersInit = {}) =>
@@ -247,7 +247,8 @@ export async function startServer(input: Options = {}) {
         if (api) {
           const path = url.pathname;
           let response: Response;
-          if (path === '/api/overview' && req.method === 'GET') response = json(await pageState());
+          if (path === '/api/overview' && req.method === 'GET')
+            response = json(packPageState(await pageState()));
           else if (path === '/api/lines' && req.method === 'GET')
             response = json(monitor.snapshot());
           else if (path === '/api/bank/check' && req.method === 'POST') {

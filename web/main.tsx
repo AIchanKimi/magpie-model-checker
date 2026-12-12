@@ -23,6 +23,7 @@ import {
 import {
   checkOutcome,
   mergeSlots,
+  unpackPageState,
   type CheckPage,
   type CheckTrigger,
   type HiddenReason,
@@ -33,6 +34,7 @@ import {
   type PageState,
   type SlotState,
   type UptimeSlot,
+  type WirePageState,
 } from '../src/monitor-types';
 import { embedded, pluginOptions, subscribeTheme } from './magpie';
 import { SearchMenu } from './SearchMenu';
@@ -662,7 +664,7 @@ function App() {
 
   const load = useCallback(async () => {
     try {
-      const next = await api<PageState>('api/overview');
+      const next = unpackPageState(await api<WirePageState>('api/overview'));
       setState(next);
       setError('');
       return next;

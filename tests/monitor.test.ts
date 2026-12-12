@@ -7,7 +7,13 @@ import { LineMonitor, SHORT_GRACE_MS, SHORT_MS, type MonitorOptions } from '../s
 import { LineSettings } from '../src/line-settings';
 import { slotStart, type LineStats } from '../src/line-stats';
 import type { AdminProvider } from '../src/magpie-admin';
-import { mergeSlots, slotPercent, type UptimeSlot } from '../src/monitor-types';
+import {
+  mergeSlots,
+  packSlots,
+  slotPercent,
+  unpackSlots,
+  type UptimeSlot,
+} from '../src/monitor-types';
 
 type Call = { path: string; body: any; query?: string };
 let cleanups: (() => Promise<void> | void)[] = [];
@@ -701,6 +707,30 @@ describe('line monitor schedule', () => {
     await tick(5);
     expect(count()).toBe(4);
   });
+
+  test('no probe of its own accord to a line hidden, or under a provider off; by hand it runs', async () => {
+    let clock = BASE + 10 * 60_000;
+    const off = acme();
+    off[0].off = true;
+    for (const [providers, hide] of [
+      [acme(), true],
+      [off, false],
+    ] as const) {
+      const { monitor, use } = await fixture(providers, { now: () => clock });
+      if (hide) await monitor.configure('acme/m1', { hidden: true });
+      const count = () => monitor.checks({ limit: 200 }).checks.length;
+      for (let minute = 0; minute < 45; minute += 5) {
+        clock += 5 * 60_000;
+        await use(row(clock - 30_000));
+        await inner(monitor).tick();
+        await Bun.sleep(30);
+      }
+      expect(count()).toBe(0);
+      monitor.request(['acme/m1']);
+      await Bun.sleep(50);
+      expect(count()).toBe(1);
+    }
+  });
 });
 
 describe('line monitor persistence', () => {
@@ -854,6 +884,13 @@ describe('uptime strip', () => {
     expect([red.tries, red.failed]).toEqual([4, 3]);
     expect(slots.find((slot) => slot.from === iso(10))?.anomalies).toEqual(['slow']);
     expect(slotPercent(slots)).toBeCloseTo(3 / 6);
+    // On the wire an empty slot is its span alone, and comes back whole.
+    const packed = packSlots(slots);
+    expect(packed.filter((slot) => typeof slot === 'string').length).toBe(
+      slots.filter((slot) => slot.state === 'none' && !slot.anomalies.length && !slot.tries).length,
+    );
+    expect(packed.at(-1)).toBe(`${iso(12)}/${slots.at(-1)!.to}`);
+    expect(unpackSlots(packed)).toEqual(slots);
   });
 
   test('a group takes each slot’s worst line', () => {

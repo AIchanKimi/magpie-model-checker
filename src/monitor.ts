@@ -372,7 +372,7 @@ export class LineMonitor {
     if (listedAs(names, parts.model, served)) return;
     const message = `回复自称 ${served}，请求的是 ${parts.model}`;
     this.noteAnomaly(line, 'swap', message, now);
-    const judgeable = this.judgeable(line);
+    const judgeable = this.judgeable(line) && !this.quiet(line, providers);
     if (this.settings.get(line).enforce === false) {
       void this.notify('回复自称其他模型（未隔离）', `${line}：${message}`);
     } else {
@@ -731,12 +731,31 @@ export class LineMonitor {
       ...this.anomalyAt.keys(),
     ]);
     await this.adopt([...lines]);
+    const providers = await this.cachedProviders().catch(() => null);
     for (const line of lines) {
       if (this.checking.has(line) || this.triggers.has(line)) continue;
       if (!this.judgeable(line)) continue;
+      if (this.quiet(line, providers)) continue;
       const trigger = this.needs(line, now);
       if (trigger) this.enqueue(line, trigger);
     }
+  }
+
+  /**
+   * Lines no probe goes to of its own accord: hidden by hand or under a
+   * hidden provider, a provider that is gone, a decision API, or a provider
+   * off by someone else (one this plugin turned off is still retested).
+   * A check by hand still runs.
+   */
+  private quiet(line: string, providers: AdminProvider[] | null) {
+    const parts = splitLine(line);
+    if (!parts) return true;
+    if (this.settings.get(line).hidden || this.settings.provider(parts.provider).hidden)
+      return true;
+    if (!providers) return false;
+    const info = this.findProvider(providers, parts.provider);
+    if (!info || decideOnly(info)) return true;
+    return Boolean(info.off) && !this.incidents.isQuarantined(line);
   }
 
   private enqueue(line: string, trigger: CheckTrigger) {

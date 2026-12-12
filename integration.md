@@ -196,7 +196,7 @@ document:
 
 | Endpoint                                          | Purpose                                                                                                                                                              |
 | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/overview`                               | Providers, models, states, settings, status strips, hidden reasons, bank state                                                                                       |
+| `GET /api/overview`                               | Providers, models, states, settings, status strips, hidden reasons, bank state; a slot with nothing in it is sent as its span alone, `from/to` (`unpackPageState` rebuilds it) |
 | `GET /api/lines/checks?line=&page=&limit=&until=` | A numbered page of check records, newest first; `until` pins the list, `newer` counts the checks after it                                                            |
 | `POST /api/lines/check`                           | Queue `{ line }` or `{ lines: [] }`; answers `{ queued }` at once                                                                                                    |
 | `POST /api/lines/config`                          | `{ line, expected?, always?, enforce?, hidden? }`; `expected` is up to 20 bank models, `null` re-matches; `hidden: false` also pins a line hidden by itself as shown |

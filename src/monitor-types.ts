@@ -329,3 +329,83 @@ export interface PageState extends Overview {
     adminKey: boolean;
   };
 }
+
+/**
+ * A slot on the wire: one with nothing in it goes as its span alone,
+ * `from/to` (an ISO interval), and the page rebuilds the rest.
+ */
+export type WireSlot = UptimeSlot | string;
+
+type Wired<T> = Omit<T, 'slots'> & { slots: WireSlot[] };
+
+export type WirePageState = Omit<PageState, 'providers'> & {
+  providers: (Omit<Wired<ProviderView>, 'models'> & { models: Wired<ModelView>[] })[];
+};
+
+function emptySlot(slot: UptimeSlot) {
+  return (
+    slot.state === 'none' &&
+    !slot.tries &&
+    !slot.failed &&
+    !slot.canceled &&
+    !slot.ownTries &&
+    !slot.ownFailed &&
+    slot.ttft === null &&
+    slot.speed === null &&
+    slot.hitRate === null &&
+    !slot.checks &&
+    !slot.quarantined &&
+    !slot.anomalies.length
+  );
+}
+
+export function packSlots(slots: UptimeSlot[]): WireSlot[] {
+  return slots.map((slot) => (emptySlot(slot) ? `${slot.from}/${slot.to}` : slot));
+}
+
+export function unpackSlots(slots: WireSlot[]): UptimeSlot[] {
+  return slots.map((slot) => {
+    if (typeof slot !== 'string') return slot;
+    const [from, to] = slot.split('/');
+    return {
+      from,
+      to,
+      state: 'none',
+      tries: 0,
+      failed: 0,
+      canceled: 0,
+      ownTries: 0,
+      ownFailed: 0,
+      ttft: null,
+      speed: null,
+      hitRate: null,
+      checks: 0,
+      passed: 0,
+      mismatched: 0,
+      quarantined: false,
+      anomalies: [],
+    };
+  });
+}
+
+export function packPageState(state: PageState): WirePageState {
+  return {
+    ...state,
+    providers: state.providers.map((provider) => ({
+      ...provider,
+      slots: packSlots(provider.slots),
+      models: provider.models.map((model) => ({ ...model, slots: packSlots(model.slots) })),
+    })),
+  };
+}
+
+export function unpackPageState(state: WirePageState): PageState {
+  return {
+    ...state,
+    providers: state.providers.map((provider) => ({
+      ...provider,
+      slots: unpackSlots(provider.slots),
+      models: provider.models.map((model) => ({ ...model, slots: unpackSlots(model.slots) })),
+    })),
+  };
+}
