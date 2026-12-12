@@ -51,8 +51,18 @@ const APIS: Api[] = ['responses', 'chat_completions', 'messages'];
 const HOUR = 3_600_000;
 const WEEK_MS = 7 * 24 * HOUR;
 const SLOT_COUNT = WEEK_MS / SLOT_MS;
-/** The current window anomalies are judged on, against the week before it. */
-export const RECENT_MS = 30 * 60_000;
+/**
+ * Anomalies are judged once a quarter hour, on the quarter just past, against
+ * the week before. A quarter short of samples for a figure reads the half hour
+ * instead; one still short raises nothing for that figure.
+ */
+export const QUARTER_MS = 15 * 60_000;
+/** A quarter is judged this long after it ends, so the requests that ended in it are logged. */
+export const QUARTER_GRACE_MS = 30_000;
+/** Quarters start on the clock's :00, :15, :30 and :45. */
+export const quarterStart = (at: number) => Math.floor(at / QUARTER_MS) * QUARTER_MS;
+/** How far back a line's last request may be for its quarters to be judged. */
+const JUDGED_SPAN_MS = 4 * QUARTER_MS;
 const PROVIDER_CACHE_MS = 15_000;
 const SWAP_CACHE_MS = 10 * 60_000;
 /** Probes a slot gets for one need: a probe that fails, is misrouted or unsure is retried at once, twice. */
@@ -60,11 +70,15 @@ export const ATTEMPTS_PER_SLOT = 3;
 /** Under this top probability a verdict is retried; the last attempt stands whatever it is. */
 export const MIN_PROBABILITY = 0.6;
 
-/** What an anomaly takes: enough tries in the window and in the baseline, and how far off. */
+/**
+ * What an anomaly takes: enough samples in the quarter and in the baseline,
+ * and how far off. The first token and the speed must be off two quarters in
+ * a row (the speed the same way), the cache collapse once.
+ */
 export const ANOMALY = {
   minCurrent: 10,
   minBaseline: 30,
-  ttftRatio: 2,
+  ttftRatio: 3,
   speedLow: 0.6,
   speedHigh: 1.6,
   cacheMinCurrent: 3,
@@ -170,6 +184,10 @@ export class LineMonitor {
   private ownKeys = new Set<string>();
   private swapCache = new Map<string, { at: number; count: number }>();
   private notifiedGroups = new Map<string, number>();
+  /** The last quarter judged, by line. */
+  private judgedQuarter = new Map<string, number>();
+  /** Lines with a reply that named another model since the last tick. */
+  private pendingSwaps = new Set<string>();
   private lastPrune = 0;
   private timers: ReturnType<typeof setInterval>[] = [];
   private stopped = false;
@@ -250,7 +268,11 @@ export class LineMonitor {
 
   private ingest(rows: UsageRow[]) {
     const now = this.now();
-    for (const row of rows) this.stats.ingest(row, this.isOwn(row, now), now);
+    for (const row of rows) {
+      const taken = this.stats.ingest(row, this.isOwn(row, now), now);
+      if (taken?.sample.swap && taken.sample.end >= now - QUARTER_MS)
+        this.pendingSwaps.add(taken.line);
+    }
   }
 
   /**
@@ -396,9 +418,8 @@ export class LineMonitor {
       .some((check) => checkOutcome(check) === 'mismatch');
   }
 
-  /** The anomalies of a line's last 30 minutes against its week before them. */
-  async anomaliesOf(line: string, now: number): Promise<[AnomalyKind, string][]> {
-    const current = this.stats.window(line, now - RECENT_MS, now);
+  /** The baseline of the quarter ending at `end`: the week before it, less its troubled slots. */
+  private baselineOf(line: string, end: number, now: number) {
     const spans = this.quarantineSpans(line, now);
     const troubled = new Map<number, boolean>();
     const skip = (at: number) => {
@@ -407,47 +428,85 @@ export class LineMonitor {
       if (value === undefined) troubled.set(start, (value = this.troubled(line, start, spans)));
       return value;
     };
-    const base = this.stats.window(line, now - WEEK_MS, now - RECENT_MS, { skip });
+    // The quarter, and the quarter before it read as a half hour, stay out.
+    return this.stats.window(line, end - WEEK_MS, end - 3 * QUARTER_MS, { skip });
+  }
+
+  /** The figures of the quarter ending at `to`, each from the half hour when the quarter is short. */
+  private quarterOf(line: string, to: number) {
+    const narrow = this.stats.window(line, to - QUARTER_MS, to);
+    const wide = this.stats.window(line, to - 2 * QUARTER_MS, to);
+    const pick = (enough: (window: WindowStats) => boolean) =>
+      enough(narrow) ? narrow : enough(wide) ? wide : null;
+    return {
+      ttft: pick((window) => window.ttftN >= ANOMALY.minCurrent),
+      speed: pick((window) => window.speedN >= ANOMALY.minCurrent),
+      cache: pick((window) => window.bigN >= ANOMALY.cacheMinCurrent),
+    };
+  }
+
+  /** The cache, first-token and speed anomalies of the quarter ending at `end`. */
+  quarterAnomalies(line: string, end: number, now = end): [AnomalyKind, string][] {
+    const base = this.baselineOf(line, end, now);
+    const current = this.quarterOf(line, end);
+    const before = this.quarterOf(line, end - QUARTER_MS);
     const found: [AnomalyKind, string][] = [];
-    if (current.swaps.length) {
-      const last = current.swaps[current.swaps.length - 1];
-      if (await this.swapConfirmed(line, last.at, now))
-        found.push([
-          'swap',
-          `回复自称 ${last.served}，请求的是 ${splitLine(line)?.model}（${current.swaps.length} 次）`,
-        ]);
-    }
+    const cache = current.cache;
     if (
-      current.bigN >= ANOMALY.cacheMinCurrent &&
+      cache?.bigHitRate != null &&
       base.bigN >= ANOMALY.cacheMinBaseline &&
-      current.bigHitRate !== null &&
       base.bigHitRate !== null &&
       base.bigHitRate >= ANOMALY.cacheKept &&
-      current.bigHitRate < Math.max(ANOMALY.cacheFloor, base.bigHitRate * ANOMALY.cacheShare)
+      cache.bigHitRate < Math.max(ANOMALY.cacheFloor, base.bigHitRate * ANOMALY.cacheShare)
     )
       found.push([
         'cache',
-        `长提示缓存命中 ${pct(current.bigHitRate)}，基线 ${pct(base.bigHitRate)}`,
+        `长提示缓存命中 ${pct(cache.bigHitRate)}，基线 ${pct(base.bigHitRate)}`,
       ]);
-    if (
-      current.ttft !== null &&
+    const slow = (window: WindowStats | null) =>
+      window?.ttft != null &&
       base.ttft !== null &&
-      current.ttftN >= ANOMALY.minCurrent &&
       base.ttftN >= ANOMALY.minBaseline &&
-      current.ttft > base.ttft * ANOMALY.ttftRatio
-    )
-      found.push(['ttft', `首字延迟中位数 ${ms(current.ttft)}，基线 ${ms(base.ttft)}`]);
-    if (
-      current.speed !== null &&
-      base.speed !== null &&
-      base.speed > 0 &&
-      current.speedN >= ANOMALY.minCurrent &&
-      base.speedN >= ANOMALY.minBaseline &&
-      (current.speed < base.speed * ANOMALY.speedLow ||
-        current.speed > base.speed * ANOMALY.speedHigh)
-    )
-      found.push(['speed', `输出速度中位数 ${tps(current.speed)}，基线 ${tps(base.speed)}`]);
+      window.ttft > base.ttft * ANOMALY.ttftRatio;
+    if (slow(current.ttft) && slow(before.ttft))
+      found.push([
+        'ttft',
+        `首字延迟中位数 ${ms(current.ttft!.ttft!)}，基线 ${ms(base.ttft!)}，连续两刻钟超过 ${ANOMALY.ttftRatio} 倍`,
+      ]);
+    const way = (window: WindowStats | null) => {
+      if (window?.speed == null || base.speed === null || base.speed <= 0) return 0;
+      if (base.speedN < ANOMALY.minBaseline) return 0;
+      if (window.speed < base.speed * ANOMALY.speedLow) return -1;
+      if (window.speed > base.speed * ANOMALY.speedHigh) return 1;
+      return 0;
+    };
+    const speedWay = way(current.speed);
+    if (speedWay && speedWay === way(before.speed))
+      found.push([
+        'speed',
+        `输出速度中位数 ${tps(current.speed!.speed!)}，基线 ${tps(base.speed!)}，连续两刻钟${
+          speedWay < 0 ? `低于 ${ANOMALY.speedLow}` : `高于 ${ANOMALY.speedHigh}`
+        } 倍`,
+      ]);
     return found;
+  }
+
+  /** A confirmed swap among the replies that ended in the last quarter hour before `now`. */
+  async swapOf(line: string, now: number): Promise<[AnomalyKind, string] | null> {
+    const swaps = this.stats.window(line, now - QUARTER_MS, now + 1).swaps;
+    if (!swaps.length) return null;
+    const last = swaps[swaps.length - 1];
+    if (!(await this.swapConfirmed(line, last.at, now))) return null;
+    return [
+      'swap',
+      `回复自称 ${last.served}，请求的是 ${splitLine(line)?.model}（${swaps.length} 次）`,
+    ];
+  }
+
+  /** A swap in the last quarter hour, and the anomalies of the last quarter that ended. */
+  async anomaliesOf(line: string, now: number): Promise<[AnomalyKind, string][]> {
+    const swap = await this.swapOf(line, now);
+    return [...(swap ? [swap] : []), ...this.quarterAnomalies(line, quarterStart(now), now)];
   }
 
   /** Whether Magpie's ledger, which forgives aliases and relay renames, counts the swap too. */
@@ -469,12 +528,25 @@ export class LineMonitor {
     return count > 0;
   }
 
-  /** Notes the anomalies of the lines in use in the current slot. */
+  /**
+   * Notes anomalies into the current slot: a swap as soon as its reply is
+   * logged, the other figures once a quarter, on the quarter just past.
+   */
   private async watch(now: number) {
     const start = slotStart(now);
-    for (const line of this.stats.activeLines(now, RECENT_MS)) {
+    const quarter = quarterStart(now - QUARTER_GRACE_MS);
+    const swaps = [...this.pendingSwaps];
+    this.pendingSwaps.clear();
+    for (const line of swaps) {
       if (this.incidents.isQuarantined(line)) continue;
-      for (const [kind, message] of await this.anomaliesOf(line, now))
+      const swap = await this.swapOf(line, now);
+      if (swap) this.slots.addAnomaly(line, start, swap[0], swap[1], now);
+    }
+    for (const line of this.stats.activeLines(now, JUDGED_SPAN_MS)) {
+      if (this.judgedQuarter.get(line) === quarter) continue;
+      this.judgedQuarter.set(line, quarter);
+      if (this.incidents.isQuarantined(line)) continue;
+      for (const [kind, message] of this.quarterAnomalies(line, quarter, now))
         this.slots.addAnomaly(line, start, kind, message, now);
     }
   }
@@ -509,7 +581,7 @@ export class LineMonitor {
         .filter(([, setting]) => setting.always)
         .map(([line]) => line),
       ...this.incidents.listActive().map((incident) => incident.line),
-      ...this.stats.activeLines(now, RECENT_MS),
+      ...this.stats.activeLines(now, JUDGED_SPAN_MS),
     ]);
     await this.adopt([...lines]);
     for (const line of lines) {
@@ -976,6 +1048,7 @@ export class LineMonitor {
     const parts = splitLine(line)!;
     const lastSeen = this.stats.lastSeen(line);
     const current = this.slots.get(line, slotStart(now));
+    const judged = quarterStart(now - QUARTER_GRACE_MS);
     return {
       line,
       provider: parts.provider,
@@ -983,7 +1056,9 @@ export class LineMonitor {
       active: lastSeen >= now - this.activeWindowMs,
       lastSeen: lastSeen ? new Date(lastSeen).toISOString() : null,
       lastStatus: this.stats.lastStatus(line),
-      recent: metrics(this.stats.window(line, now - RECENT_MS, now)),
+      recent: metrics(this.stats.window(line, judged - 2 * QUARTER_MS, judged)),
+      recentFrom: new Date(judged - 2 * QUARTER_MS).toISOString(),
+      recentTo: new Date(judged).toISOString(),
       week: metrics(this.stats.window(line, now - WEEK_MS, now, { own: true })),
       anomalies: Object.values(current?.anomalies || {}).filter(
         (item): item is string => typeof item === 'string',
@@ -1037,12 +1112,13 @@ export class LineMonitor {
     provider: AdminProvider | undefined,
     providerMissing: boolean,
     now: number,
+    setting: LineSetting = this.settings.get(line),
+    providerHidden = this.settings.provider(splitLine(line)!.provider).hidden,
   ): HiddenReason | null {
-    const parts = splitLine(line)!;
-    const setting = this.settings.get(line);
     const incident = this.incidents.get(line);
     if (setting.hidden) return 'manual';
-    if (this.settings.provider(parts.provider).hidden) return 'provider';
+    if (providerHidden) return 'provider';
+    if (setting.shown) return null;
     if (provider && decideOnly(provider)) return 'undetectable';
     if (incident) return null;
     if (providerMissing) return 'missing';
@@ -1206,7 +1282,9 @@ export class LineMonitor {
     }
     if (patch.always !== undefined) next.always = Boolean(patch.always);
     if (patch.enforce !== undefined) next.enforce = Boolean(patch.enforce);
-    if (patch.hidden !== undefined) next.hidden = Boolean(patch.hidden);
+    if (patch.hidden === true) Object.assign(next, { hidden: true, shown: false });
+    else if (patch.hidden === false)
+      Object.assign(next, { hidden: false, shown: await this.hiddenByItself(line) });
     const before = this.expected(line).join('\n');
     const saved = await this.settings.set(line, next);
     if (patch.expected === null) await this.adopt([line]);
@@ -1216,9 +1294,59 @@ export class LineMonitor {
     return { ...saved, expected: this.expected(line) };
   }
 
-  async configureProvider(id: string, patch: { hidden?: boolean }) {
+  /**
+   * Hides or shows a provider. `all` with `hidden: false` shows every line of
+   * it too: the ones hidden by hand and the ones hidden by themselves.
+   */
+  async configureProvider(id: string, patch: { hidden?: boolean; all?: boolean }) {
     if (!id || id.includes('/')) throw new Error('provider 无效');
-    return this.settings.setProvider(id, { hidden: Boolean(patch.hidden) });
+    const saved = await this.settings.setProvider(id, { hidden: Boolean(patch.hidden) });
+    if (!patch.hidden && patch.all) {
+      const lines = new Set<string>();
+      const admin = await this.cachedProviders().catch(() => [] as AdminProvider[]);
+      for (const model of admin.find((item) => item.id === id)?.models || [])
+        if (model.on) lines.add(lineKey(id, model.id));
+      for (const line of [
+        ...this.stats.keys(),
+        ...this.log.lines(),
+        ...this.settings.entries().map(([line]) => line),
+      ])
+        if (splitLine(line)?.provider === id) lines.add(line);
+      const patches: [string, Partial<LineSetting>][] = [];
+      for (const line of lines)
+        if (this.settings.get(line).hidden || (await this.hiddenByItself(line)))
+          patches.push([line, { hidden: false, shown: await this.hiddenByItself(line) }]);
+      if (patches.length) await this.settings.setMany(patches);
+    }
+    return saved;
+  }
+
+  /** Whether a line would be hidden by itself, not by hand: off, gone, unused or not a chat model. */
+  private async hiddenByItself(line: string) {
+    const parts = splitLine(line);
+    if (!parts) return false;
+    let admin: AdminProvider[] | null = null;
+    try {
+      admin = await this.cachedProviders();
+    } catch {
+      admin = null;
+    }
+    const info = admin?.find((item) => item.id === parts.provider);
+    const setting = this.settings.get(line);
+    const reason = this.hiddenReason(
+      line,
+      info,
+      Boolean(admin && !info),
+      this.now(),
+      { ...setting, hidden: false, shown: false },
+      false,
+    );
+    return reason !== null;
+  }
+
+  /** A line's stored settings, as kept on disk. */
+  settingsOf(line: string): LineSetting {
+    return this.settings.get(line);
   }
 
   /** Queues a check and returns at once; the page follows it through the overview. */
@@ -1233,7 +1361,13 @@ export class LineMonitor {
     return { queued };
   }
 
-  checks(options: { line?: string; before?: string; limit?: number }): CheckPage {
+  checks(options: {
+    line?: string;
+    before?: string;
+    until?: string;
+    page?: number;
+    limit?: number;
+  }): CheckPage {
     return this.log.page(options);
   }
 }

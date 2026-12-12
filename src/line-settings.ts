@@ -15,6 +15,11 @@ export interface LineSetting {
   enforce?: boolean;
   /** Hidden by hand from the main list. */
   hidden?: boolean;
+  /**
+   * Shown by hand: kept in the main list though it would be hidden by itself
+   * (its provider off or gone, not used for a week, or not a chat model).
+   */
+  shown?: boolean;
 }
 
 export interface ProviderSetting {
@@ -133,5 +138,6 @@ function clean(setting: LineSetting & { expected?: unknown }): LineSetting {
   if (setting.always === true) out.always = true;
   if (setting.enforce === false) out.enforce = false;
   if (setting.hidden === true) out.hidden = true;
+  else if (setting.shown === true) out.shown = true;
   return out;
 }

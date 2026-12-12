@@ -139,17 +139,51 @@ export class CheckLog {
     return [...this.byLine.keys()];
   }
 
-  /** Newest first, older than `before`, `limit` at a time. */
-  page(options: { line?: string; before?: string; limit?: number } = {}) {
-    const list = options.line ? this.byLine.get(options.line) || [] : this.all;
-    const before = options.before ? Date.parse(options.before) : Number.POSITIVE_INFINITY;
-    const limit = Math.max(1, Math.min(200, options.limit || 20));
-    const start = Number.isFinite(before)
-      ? list.findIndex((check) => Date.parse(check.at) < before)
-      : 0;
-    if (start < 0) return { checks: [] as LineCheck[], more: false, total: list.length };
+  /**
+   * Newest first, `limit` to a page. `until` pins the list to the checks at or
+   * before a time, so the pages past the first hold still while new checks
+   * land; `newer` counts those. `before` reads on from a check instead.
+   */
+  page(
+    options: {
+      line?: string;
+      before?: string;
+      until?: string;
+      page?: number;
+      limit?: number;
+    } = {},
+  ) {
+    const all = options.line ? this.byLine.get(options.line) || [] : this.all;
+    const limit = Math.max(1, Math.min(200, Math.floor(options.limit || 20)));
+    const until = options.until ? Date.parse(options.until) : Number.NaN;
+    let newer = 0;
+    if (Number.isFinite(until)) {
+      newer = all.findIndex((check) => Date.parse(check.at) <= until);
+      if (newer < 0) newer = all.length;
+    }
+    const list = newer ? all.slice(newer) : all;
+    const pages = Math.max(1, Math.ceil(list.length / limit));
+    const before = options.before ? Date.parse(options.before) : Number.NaN;
+    let start: number;
+    let page: number;
+    if (Number.isFinite(before)) {
+      start = list.findIndex((check) => Date.parse(check.at) < before);
+      if (start < 0) start = list.length;
+      page = Math.floor(start / limit) + 1;
+    } else {
+      page = Math.max(1, Math.min(pages, Math.floor(options.page || 1)));
+      start = (page - 1) * limit;
+    }
     const checks = list.slice(start, start + limit);
-    return { checks, more: start + limit < list.length, total: list.length };
+    return {
+      checks,
+      more: start + limit < list.length,
+      total: list.length,
+      page,
+      pages,
+      pageSize: limit,
+      newer,
+    };
   }
 
   flush() {

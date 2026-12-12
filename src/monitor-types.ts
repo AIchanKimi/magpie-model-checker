@@ -73,8 +73,10 @@ export interface LineView {
   active: boolean;
   lastSeen: string | null;
   lastStatus: number | null;
-  /** The last 30 minutes, the window anomalies are judged on. */
+  /** The last two quarters judged for anomalies, without the plugin's probes. */
   recent: LineMetrics;
+  recentFrom: string;
+  recentTo: string;
   /** The last seven days. */
   week: LineMetrics;
   /** The current slot's anomalies. */
@@ -268,7 +270,13 @@ export interface Overview {
 export interface CheckPage {
   checks: LineCheck[];
   more: boolean;
+  /** Checks in the list, past the `until` pin when there is one. */
   total: number;
+  page: number;
+  pages: number;
+  pageSize: number;
+  /** Checks newer than the `until` pin. */
+  newer: number;
 }
 
 export type BankUpdate =

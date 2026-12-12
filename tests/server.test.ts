@@ -69,6 +69,10 @@ test('serves the overview and refuses line actions while monitoring is off', asy
     checks: [],
     more: false,
     total: 0,
+    page: 1,
+    pages: 1,
+    pageSize: 20,
+    newer: 0,
   });
   expect(state.config).toEqual({
     port: 0,

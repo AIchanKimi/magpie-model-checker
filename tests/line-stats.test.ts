@@ -53,6 +53,15 @@ describe('line stats', () => {
     expect(stats.drainTouched()).toEqual([]);
   });
 
+  test('a window counts a request by when it ended, a slot by when it started', () => {
+    const stats = new LineStats();
+    const edge = BASE + HOUR;
+    stats.ingest(row(edge - 60_000, { ms: 120_000 }), false, edge + HOUR);
+    expect(stats.window('acme/m1', edge - 15 * 60_000, edge).tries).toBe(0);
+    expect(stats.window('acme/m1', edge, edge + 15 * 60_000).tries).toBe(1);
+    expect(stats.slot('acme/m1', BASE)?.tries).toBe(1);
+  });
+
   test('samples older than eight days are dropped, slot totals stay', () => {
     const stats = new LineStats();
     const now = BASE + 9 * 24 * HOUR;

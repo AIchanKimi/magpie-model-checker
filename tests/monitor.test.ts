@@ -1,11 +1,11 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Detector } from '../vendor/lmfpd-sdk/index.js';
-import { LineMonitor, type MonitorOptions } from '../src/monitor';
+import { LineMonitor, QUARTER_GRACE_MS, QUARTER_MS, type MonitorOptions } from '../src/monitor';
 import { LineSettings } from '../src/line-settings';
-import { slotStart } from '../src/line-stats';
+import { slotStart, type LineStats } from '../src/line-stats';
 import type { AdminProvider } from '../src/magpie-admin';
 import { mergeSlots, slotPercent, type UptimeSlot } from '../src/monitor-types';
 
@@ -189,15 +189,18 @@ describe('line monitor', () => {
     const { monitor, use } = await fixture(acme());
     expect((await monitor.check('acme/m1')).ok).toBe(true);
     const now = Date.now();
+    // Logged as they end, just before now.
+    const quick = { ttft_ms: 100, ms: 300 };
     await use(
-      row(now, { agent: 'magpie', callerKeyId: 'probe-key' }),
-      row(now, { agent: 'codex' }),
+      row(now - 500, { ...quick, agent: 'magpie', callerKeyId: 'probe-key' }),
+      row(now - 500, { ...quick, agent: 'codex' }),
       // Long after the probe, but under the key it used.
       row(now + 10 * 60_000, { agent: 'magpie', callerKeyId: 'probe-key' }),
     );
     await Bun.sleep(2);
     const line = monitor.snapshot().lines.find((item) => item.line === 'acme/m1');
-    expect(line?.recent.tries).toBe(1);
+    const stats = (monitor as unknown as { stats: LineStats }).stats;
+    expect(stats.window('acme/m1', now - HOUR, now + HOUR).tries).toBe(1);
     expect(line?.week.tries).toBe(2);
     const slot = (await monitor.overview()).providers[0].models[0].slots.at(-1)!;
     expect(slot.tries).toBe(1);
@@ -366,6 +369,36 @@ describe('line monitor', () => {
     const hidden = (await monitor.overview()).providers.find((item) => item.id === 'acme')!;
     expect(hidden.hidden).toBe(true);
     expect(hidden.models.find((model) => model.line === 'acme/m1')?.hidden).toBe('provider');
+
+    // Shown by hand, a line stays in the list whatever would hide it by itself.
+    await monitor.configureProvider('acme', { hidden: false });
+    await monitor.configure('acme/m3', { hidden: false });
+    await monitor.configure('acme/m2', { hidden: false });
+    await monitor.configureProvider('sleepy', { hidden: false, all: true });
+    const shown = async () =>
+      Object.fromEntries(
+        (await monitor.overview()).providers.flatMap((provider) =>
+          provider.models.map((model) => [model.line, model.hidden]),
+        ),
+      );
+    expect(await shown()).toMatchObject({
+      'acme/m2': null,
+      'acme/m3': null,
+      'sleepy/m1': null,
+    });
+    // m2 was hidden by hand, and unused besides: showing it covers both.
+    expect(monitor.settingsOf('acme/m2')).toMatchObject({ shown: true });
+    expect(monitor.settingsOf('acme/m2').hidden).toBeUndefined();
+    expect(monitor.settingsOf('acme/m3')).toMatchObject({ shown: true });
+    await monitor.configure('acme/m3', { hidden: true });
+    expect(monitor.settingsOf('acme/m3')).toMatchObject({ hidden: true });
+    expect(monitor.settingsOf('acme/m3').shown).toBeUndefined();
+    // A line in use is shown without being pinned.
+    await monitor.configure('acme/m1', { hidden: true });
+    await monitor.configure('acme/m1', { hidden: false });
+    expect(monitor.settingsOf('acme/m1').shown).toBeUndefined();
+    await monitor.configureProvider('sleepy', { hidden: true });
+    expect((await shown())['sleepy/m1']).toBe('provider');
   });
 
   test('refuses a fingerprint the reference bank does not have', async () => {
@@ -397,15 +430,24 @@ describe('line monitor', () => {
 });
 
 describe('line monitor anomalies', () => {
-  test('a slow first token, a collapsed cache and a confirmed swap against the week before', async () => {
+  const baseline = (now: number, extra: Record<string, unknown> = {}) =>
+    Array.from({ length: 40 }, (_, index) => row(now - (2 + index) * HOUR, extra));
+  /** `count` rows spread over the quarter ending at `end`. */
+  const quarter = (end: number, count: number, extra: Record<string, unknown> = {}) =>
+    Array.from({ length: count }, (_, index) =>
+      row(end - (index + 1) * Math.floor(QUARTER_MS / (count + 1)) - 10_000, extra),
+    );
+
+  test('a slow first token two quarters running, a collapsed cache and a confirmed swap', async () => {
     const now = BASE + HOUR;
     const { monitor, use, swap, calls } = await fixture(acme(), { now: () => now });
     const big = { in: 1000, cache_read: 9000 };
-    const baseline = Array.from({ length: 40 }, (_, index) => row(now - (2 + index) * HOUR, big));
-    const current = Array.from({ length: 12 }, (_, index) =>
-      row(now - (index + 1) * 60_000, { ttft_ms: 3000, ms: 8000, in: 10000, cache_read: 0 }),
+    const slow = { ttft_ms: 4000, ms: 9000, in: 10000, cache_read: 0 };
+    await use(
+      ...baseline(now, big),
+      ...quarter(now, 12, slow),
+      ...quarter(now - QUARTER_MS, 12, slow),
     );
-    await use(...baseline, ...current);
     const kinds = async () => (await monitor.anomaliesOf('acme/m1', now)).map(([kind]) => kind);
     expect(await kinds()).toEqual(['cache', 'ttft']);
 
@@ -419,14 +461,60 @@ describe('line monitor anomalies', () => {
     ).toContain('swap');
   });
 
-  test('a steady line raises nothing', async () => {
+  test('one slow quarter is not enough, nor a speed off both ways', async () => {
     const now = BASE + HOUR;
     const { monitor, use } = await fixture(acme(), { now: () => now });
     await use(
-      ...Array.from({ length: 40 }, (_, index) => row(now - (2 + index) * HOUR)),
-      ...Array.from({ length: 12 }, (_, index) => row(now - (index + 1) * 60_000)),
+      ...baseline(now),
+      ...quarter(now, 12, { ttft_ms: 4000, ms: 9000, out: 100 }),
+      ...quarter(now - QUARTER_MS, 12, { out: 2000 }),
     );
+    expect(monitor.quarterAnomalies('acme/m1', now)).toEqual([]);
+  });
+
+  test('a speed off the same way two quarters running', async () => {
+    const now = BASE + HOUR;
+    const { monitor, use } = await fixture(acme(), { now: () => now });
+    await use(
+      ...baseline(now),
+      ...quarter(now, 12, { out: 200 }),
+      ...quarter(now - QUARTER_MS, 12, { out: 200 }),
+    );
+    const found = monitor.quarterAnomalies('acme/m1', now);
+    expect(found.map(([kind]) => kind)).toEqual(['speed']);
+    expect(found[0][1]).toContain('连续两刻钟低于');
+  });
+
+  test('a quarter short of samples is read as the half hour', async () => {
+    const now = BASE + HOUR;
+    const { monitor, use } = await fixture(acme(), { now: () => now });
+    const slow = { ttft_ms: 4000, ms: 9000 };
+    // 6 a quarter: the last quarter reads as its half hour, the one before has none to add.
+    await use(...baseline(now), ...quarter(now, 6, slow), ...quarter(now - QUARTER_MS, 6, slow));
+    expect(monitor.quarterAnomalies('acme/m1', now)).toEqual([]);
+    await use(...quarter(now - 2 * QUARTER_MS, 6, slow));
+    expect(monitor.quarterAnomalies('acme/m1', now).map(([kind]) => kind)).toEqual(['ttft']);
+  });
+
+  test('a steady line raises nothing', async () => {
+    const now = BASE + HOUR;
+    const { monitor, use } = await fixture(acme(), { now: () => now });
+    await use(...baseline(now), ...quarter(now, 12), ...quarter(now - QUARTER_MS, 12));
     expect(await monitor.anomaliesOf('acme/m1', now)).toEqual([]);
+  });
+
+  test('each quarter is judged once, after it ends', async () => {
+    let clock = BASE + HOUR + QUARTER_GRACE_MS + 1000;
+    const { monitor, use } = await fixture(acme(), { now: () => clock });
+    const end = BASE + HOUR;
+    const spy = spyOn(monitor, 'quarterAnomalies');
+    await use(...baseline(end), ...quarter(end, 12));
+    await inner(monitor).tick();
+    await inner(monitor).tick();
+    expect(spy.mock.calls.map((call) => call[1])).toEqual([end]);
+    clock = end + QUARTER_MS + QUARTER_GRACE_MS;
+    await inner(monitor).tick();
+    expect(spy.mock.calls.map((call) => call[1])).toEqual([end, end + QUARTER_MS]);
   });
 });
 

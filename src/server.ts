@@ -292,20 +292,26 @@ export async function startServer(input: Options = {}) {
             if (typeof body.hidden === 'boolean') patch.hidden = body.hidden;
             response = json(await monitor.configure(line, patch));
           } else if (path === '/api/providers/config' && req.method === 'POST') {
-            const body = await bodyOf<{ id?: unknown; hidden?: unknown }>(req);
+            const body = await bodyOf<{ id?: unknown; hidden?: unknown; all?: unknown }>(req);
             if (typeof body.id !== 'string' || !body.id)
               return json({ error: 'id is required' }, 400, cors);
             if (!monitor.enabled)
               return json({ error: monitor.reason || 'Monitoring is off.' }, 409, cors);
             response = json(
-              await monitor.configureProvider(body.id, { hidden: body.hidden === true }),
+              await monitor.configureProvider(body.id, {
+                hidden: body.hidden === true,
+                all: body.all === true,
+              }),
             );
           } else if (path === '/api/lines/checks' && req.method === 'GET') {
             const limit = Number(url.searchParams.get('limit') || 20);
+            const page = Number(url.searchParams.get('page') || 1);
             response = json(
               monitor.checks({
                 line: url.searchParams.get('line') || undefined,
                 before: url.searchParams.get('before') || undefined,
+                until: url.searchParams.get('until') || undefined,
+                page: Number.isFinite(page) ? page : 1,
                 limit: Number.isFinite(limit) ? limit : 20,
               }),
             );

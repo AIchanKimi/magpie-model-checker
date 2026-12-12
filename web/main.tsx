@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import {
   ArrowClockwise,
+  CaretLeft,
   CaretRight,
   Check,
   CircleNotch,
@@ -102,6 +103,11 @@ function ago(value: string | null | undefined) {
 
 const clock = (value: string | null | undefined) =>
   value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : '';
+
+const hourMinute = (value: string) =>
+  Number.isFinite(Date.parse(value))
+    ? new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
+    : '';
 
 const seconds = (ms: number) =>
   ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
@@ -292,6 +298,92 @@ function Uptime({ value, slots }: { value: number | null; slots: UptimeSlot[] })
   );
 }
 
+/** Hides on a second click: the first asks, and the question lapses after a few seconds. */
+function HideButton({
+  label,
+  confirm,
+  disabled,
+  onHide,
+}: {
+  label: string;
+  confirm: string;
+  disabled: boolean;
+  onHide: () => void;
+}) {
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    if (!armed) return;
+    const timer = setTimeout(() => setArmed(false), 5000);
+    const onKey = (event: KeyboardEvent) => event.key === 'Escape' && setArmed(false);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [armed]);
+  if (armed && !disabled)
+    return (
+      <span className="confirm-hide" role="group" aria-label={label}>
+        <button
+          type="button"
+          className="ctl danger"
+          autoFocus
+          onClick={() => {
+            setArmed(false);
+            onHide();
+          }}
+        >
+          <EyeSlash size={13} />
+          {tr(`确认${confirm}`, confirm)}
+        </button>
+        <button
+          type="button"
+          className="ctl square"
+          aria-label={tr('取消', 'Cancel')}
+          title={tr('取消', 'Cancel')}
+          onClick={() => setArmed(false)}
+        >
+          <X size={13} />
+        </button>
+      </span>
+    );
+  return (
+    <button
+      type="button"
+      className="ctl square"
+      title={label}
+      aria-label={label}
+      disabled={disabled}
+      onClick={() => setArmed(true)}
+    >
+      <EyeSlash size={14} />
+    </button>
+  );
+}
+
+function ShowButton({
+  label,
+  disabled,
+  onShow,
+}: {
+  label: string;
+  disabled: boolean;
+  onShow: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="ctl square"
+      title={label}
+      aria-label={label}
+      disabled={disabled}
+      onClick={onShow}
+    >
+      <Eye size={14} />
+    </button>
+  );
+}
+
 function Toggle({
   on,
   label,
@@ -342,7 +434,9 @@ function metricsText(label: string, metrics: LineMetrics) {
 }
 
 type Row = ModelView & { providerName: string; providerOff: boolean; providerHidden: boolean };
-type View = 'provider' | 'claimed' | 'fingerprint';
+/** How the lines are grouped; the hidden lines and the check log are tabs of their own. */
+type View = 'provider' | 'fingerprint';
+type Tab = View | 'hidden' | 'history';
 interface Group {
   key: string;
   /** The provider's id, in the provider view. */
@@ -415,24 +509,17 @@ function groupsOf(state: PageState, view: View, query: string, hidden: boolean) 
               },
             ],
           ]
-        : view === 'claimed'
-          ? [
+        : row.expected.length
+          ? row.expected.map((model) => [
+              `fingerprint:${model}`,
+              () => blank(`fingerprint:${model}`, model),
+            ])
+          : [
               [
-                `claimed:${normalize(row.model)}`,
-                () => blank(`claimed:${normalize(row.model)}`, row.model),
+                'fingerprint:',
+                () => blank('fingerprint:', tr('没有目标指纹', 'No fingerprint set')),
               ],
-            ]
-          : row.expected.length
-            ? row.expected.map((model) => [
-                `fingerprint:${model}`,
-                () => blank(`fingerprint:${model}`, model),
-              ])
-            : [
-                [
-                  'fingerprint:',
-                  () => blank('fingerprint:', tr('没有目标指纹', 'No fingerprint set')),
-                ],
-              ];
+            ];
     for (const [key, make] of keys) {
       let group = groups.get(key);
       if (!group) groups.set(key, (group = make()));
@@ -476,14 +563,17 @@ function App() {
   });
   const [state, setState] = useState<PageState | null>(null);
   const [error, setError] = useState('');
-  const [view, setView] = useState<View>(() => {
+  const [tab, setTab] = useState<Tab>(() => {
     try {
       const saved = localStorage.getItem('mc-view');
-      return saved === 'claimed' || saved === 'fingerprint' ? saved : 'provider';
+      return saved === 'fingerprint' || saved === 'hidden' || saved === 'history'
+        ? saved
+        : 'provider';
     } catch {
       return 'provider';
     }
   });
+  const view: View = tab === 'fingerprint' ? 'fingerprint' : 'provider';
   const [open, setOpen] = useState<Set<string>>(
     () => new Set(boot().initialProvider ? [`provider:${boot().initialProvider}`] : []),
   );
@@ -514,9 +604,9 @@ function App() {
   }, [lang]);
   useEffect(() => {
     try {
-      localStorage.setItem('mc-view', view);
+      localStorage.setItem('mc-view', tab);
     } catch {}
-  }, [view]);
+  }, [tab]);
   useEffect(
     () =>
       subscribeTheme((next) => {
@@ -531,7 +621,7 @@ function App() {
       const message = event.data;
       const id = message?.magpie === 1 && message.event === 'action' && message.data?.provider?.id;
       if (typeof id !== 'string') return;
-      setView('provider');
+      setTab('provider');
       setOpen((current) => new Set([...current, `provider:${id}`]));
       focus.current = id;
     };
@@ -574,7 +664,7 @@ function App() {
       target.scrollIntoView({ block: 'start' });
       focus.current = '';
     }
-  }, [state, view]);
+  }, [state, tab]);
 
   const act = async (key: string, path: string, body: unknown) => {
     setPending((current) => new Set([...current, key]));
@@ -596,7 +686,8 @@ function App() {
     check: (lines, key = lines[0]) => act(`check:${key}`, 'api/lines/check', { lines }),
     configure: (line, patch) => act(`config:${line}`, 'api/lines/config', { line, ...patch }),
     release: (line) => act(`release:${line}`, 'api/lines/unquarantine', { line }),
-    hideProvider: (id, hidden) => act(`provider:${id}`, 'api/providers/config', { id, hidden }),
+    hideProvider: (id, hidden, all = false) =>
+      act(`provider:${id}`, 'api/providers/config', { id, hidden, all }),
   };
   const checkBank = () => act('bank', 'api/bank/check', {});
 
@@ -651,19 +742,25 @@ function App() {
     <div className={`app-shell ${embedded ? 'embedded' : 'standalone'}`}>
       {!embedded && <h1 className="standalone-title">{tr('模型线路检查', 'Model Checker')}</h1>}
       <div className="page-tools">
-        <nav className="segs" aria-label={tr('分组方式', 'Group by')}>
+        <nav className="segs" aria-label={tr('视图', 'View')}>
           {(
             [
               ['provider', tr('按 Provider', 'By provider')],
-              ['claimed', tr('按宣称模型', 'By claimed model')],
-              ['fingerprint', tr('按指纹', 'By fingerprint')],
+              ['fingerprint', tr('按目标指纹', 'By target fingerprint')],
+              [
+                'hidden',
+                state
+                  ? tr(`已隐藏（${hiddenCount}）`, `Hidden (${hiddenCount})`)
+                  : tr('已隐藏', 'Hidden'),
+              ],
+              ['history', tr('检测记录', 'Checks')],
             ] as const
           ).map(([value, label]) => (
             <button
               key={value}
-              className={`opt ${view === value ? 'on' : ''}`}
-              aria-pressed={view === value}
-              onClick={() => setView(value)}
+              className={`opt ${tab === value ? 'on' : ''}`}
+              aria-pressed={tab === value}
+              onClick={() => setTab(value)}
             >
               {label}
             </button>
@@ -794,7 +891,7 @@ function App() {
             </span>
           </div>
         )}
-        {state && (
+        {state && tab !== 'history' && (
           <div className="filters">
             <input
               type="search"
@@ -807,7 +904,18 @@ function App() {
             />
             <Legend />
             <span className="filters-actions">
-              <button className="text" onClick={() => setOpen(new Set(groups.map((g) => g.key)))}>
+              <button
+                className="text"
+                onClick={() =>
+                  setOpen(
+                    new Set(
+                      tab === 'hidden'
+                        ? hiddenGroups.map((group) => `hidden:${group.key}`)
+                        : groups.map((group) => group.key),
+                    ),
+                  )
+                }
+              >
                 {tr('全部展开', 'Expand all')}
               </button>
               <button className="text" onClick={() => setOpen(new Set())}>
@@ -816,40 +924,44 @@ function App() {
             </span>
           </div>
         )}
-        {state && !groups.length && (
-          <div className="empty">
-            {query
-              ? tr('没有匹配的线路。', 'No lines match.')
-              : tr(
-                  '还没有在用的线路：近 7 天用量日志里出现过的线路，以及设了常态监测的线路会显示在这里。',
-                  'No lines in use yet: lines in the last 7 days of the usage log, and lines set to always watch, appear here.',
-                )}
-          </div>
+        {state && (tab === 'provider' || tab === 'fingerprint') && (
+          <>
+            {!groups.length && (
+              <div className="empty">
+                {query
+                  ? tr('没有匹配的线路。', 'No lines match.')
+                  : tr(
+                      '还没有在用的线路：近 7 天用量日志里出现过的线路，以及设了常态监测的线路会显示在这里。',
+                      'No lines in use yet: lines in the last 7 days of the usage log, and lines set to always watch, appear here.',
+                    )}
+              </div>
+            )}
+            <div className="groups">{groups.map((group) => card(group, false))}</div>
+          </>
         )}
-        <div className="groups">{state && groups.map((group) => card(group, false))}</div>
-        {state && hiddenCount > 0 && (
-          <details className="fold hidden-lines">
-            <summary>
-              <EyeSlash size={14} />
-              {tr(`已隐藏（${hiddenCount}）`, `Hidden (${hiddenCount})`)}
-            </summary>
-            <p className="hint">
+        {state && tab === 'hidden' && (
+          <>
+            <p className="hint tab-hint">
               {tr(
-                '手动隐藏的、provider 已关闭或已不存在的、无法检测的，以及 7 天没用过的线路。隐藏只影响这里的显示，已隔离的线路不会被隐藏。',
-                'Lines hidden by hand, of a provider that is off or gone, that cannot be checked, or unused for 7 days. Hiding only affects this list; a quarantined line is never hidden.',
+                '手动隐藏的、provider 已关闭或已不存在的、无法检测的，以及 7 天没用过的线路。隐藏只影响显示，监控和检测照常；已隔离的线路不会被隐藏。点睁开的眼睛即可显示。',
+                'Lines hidden by hand, of a provider that is off or gone, that cannot be checked, or unused for 7 days. Hiding only affects the list; monitoring and checks go on, and a quarantined line is never hidden. Click the open eye to show one.',
               )}
             </p>
-            <div className="groups">{hiddenGroups.map((group) => card(group, true))}</div>
-          </details>
+            {!hiddenGroups.length ? (
+              <div className="empty">
+                {query
+                  ? tr('没有匹配的线路。', 'No lines match.')
+                  : tr('没有隐藏的线路。', 'No hidden lines.')}
+              </div>
+            ) : (
+              <div className="groups">{hiddenGroups.map((group) => card(group, true))}</div>
+            )}
+          </>
         )}
-        {state && (
-          <details className="fold recent">
-            <summary>
-              <ClockCounterClockwise size={14} />
-              {tr('全部检测记录', 'All checks')}
-            </summary>
+        {state && tab === 'history' && (
+          <section className="history-tab">
             <CheckHistory showLine stamp={state.lastTailAt || ''} />
-          </details>
+          </section>
         )}
       </main>
       {dialog === 'settings' && state && (
@@ -886,7 +998,7 @@ interface Actions {
   check: (lines: string[], key?: string) => void;
   configure: (line: string, patch: Record<string, unknown>) => void;
   release: (line: string) => void;
-  hideProvider: (id: string, hidden: boolean) => void;
+  hideProvider: (id: string, hidden: boolean, all?: boolean) => void;
 }
 
 function GroupCard({
@@ -950,21 +1062,6 @@ function GroupCard({
                 )}
           </span>
         </button>
-        {group.provider && (
-          <button
-            type="button"
-            className="ctl square"
-            disabled={!enabled || pending.has(`provider:${group.provider}`)}
-            aria-label={
-              group.hidden
-                ? tr('取消隐藏这个 provider', 'Show this provider')
-                : tr('隐藏这个 provider', 'Hide this provider')
-            }
-            onClick={() => actions.hideProvider(group.provider!, !group.hidden)}
-          >
-            {group.hidden ? <Eye size={14} /> : <EyeSlash size={14} />}
-          </button>
-        )}
         {!hiddenList && (
           <button
             type="button"
@@ -981,6 +1078,24 @@ function GroupCard({
             {tr('全部检测', 'Check all')}
           </button>
         )}
+        {group.provider &&
+          (hiddenList ? (
+            <ShowButton
+              label={tr('显示这个 provider 的全部线路', 'Show this provider and all its lines')}
+              disabled={!enabled || pending.has(`provider:${group.provider}`)}
+              onShow={() => actions.hideProvider(group.provider!, false, true)}
+            />
+          ) : (
+            <>
+              <span className="ctl-gap" aria-hidden="true" />
+              <HideButton
+                label={tr('隐藏这个 provider', 'Hide this provider')}
+                confirm={tr('隐藏 provider', 'Hide provider')}
+                disabled={!enabled || pending.has(`provider:${group.provider}`)}
+                onHide={() => actions.hideProvider(group.provider!, true)}
+              />
+            </>
+          ))}
       </div>
       {group.slots.length > 0 && (
         <div className="group-uptime">
@@ -994,6 +1109,7 @@ function GroupCard({
               key={row.line}
               row={row}
               view={view}
+              hiddenList={hiddenList}
               enabled={enabled}
               pending={pending}
               references={references}
@@ -1009,6 +1125,7 @@ function GroupCard({
 function ModelRow({
   row,
   view,
+  hiddenList,
   enabled,
   pending,
   references,
@@ -1016,6 +1133,7 @@ function ModelRow({
 }: {
   row: Row;
   view: View;
+  hiddenList: boolean;
   enabled: boolean;
   pending: Set<string>;
   references: { value: string; label: string }[];
@@ -1037,7 +1155,11 @@ function ModelRow({
     ];
   }, [references, row.expected]);
   const week = metricsText(tr('近 7 天', '7 days'), row.week);
-  const recent = metricsText(tr('近 30 分钟（不含探针）', '30 min (no probes)'), row.recent);
+  const span = `${hourMinute(row.recentFrom)}–${hourMinute(row.recentTo)}`;
+  const recent = metricsText(
+    tr(`上次评估 ${span}（不含探针）`, `Last judged ${span} (no probes)`),
+    row.recent,
+  );
   return (
     <div className={`model-row ${row.incident ? 'quarantined' : ''}`}>
       <div className="model-top">
@@ -1128,17 +1250,35 @@ function ModelRow({
           >
             <ClockCounterClockwise size={14} />
           </button>
-          <button
-            type="button"
-            className="ctl square"
-            disabled={!enabled || configuring || (!row.settings.hidden && Boolean(row.incident))}
-            aria-label={
-              row.settings.hidden ? tr('取消隐藏', 'Show') : tr('隐藏这条线路', 'Hide this line')
-            }
-            onClick={() => actions.configure(row.line, { hidden: !row.settings.hidden })}
-          >
-            {row.settings.hidden ? <Eye size={14} /> : <EyeSlash size={14} />}
-          </button>
+          {hiddenList ? (
+            row.hidden === 'provider' ? (
+              <ShowButton
+                label={tr('取消隐藏所属的 provider', 'Show its provider')}
+                disabled={!enabled || pending.has(`provider:${row.provider}`)}
+                onShow={() => actions.hideProvider(row.provider, false)}
+              />
+            ) : (
+              <ShowButton
+                label={tr('显示这条线路', 'Show this line')}
+                disabled={!enabled || configuring}
+                onShow={() => actions.configure(row.line, { hidden: false })}
+              />
+            )
+          ) : (
+            <>
+              <span className="ctl-gap" aria-hidden="true" />
+              <HideButton
+                label={
+                  row.incident
+                    ? tr('已隔离的线路不能隐藏', 'A quarantined line cannot be hidden')
+                    : tr('隐藏这条线路', 'Hide this line')
+                }
+                confirm={tr('隐藏线路', 'Hide line')}
+                disabled={!enabled || configuring || Boolean(row.incident)}
+                onHide={() => actions.configure(row.line, { hidden: true })}
+              />
+            </>
+          )}
         </div>
       </div>
       <div className="model-meta">
@@ -1229,40 +1369,26 @@ function CheckHistory({
   /** Changes when a new check may have landed. */
   stamp: string;
 }) {
-  const [checks, setChecks] = useState<LineCheck[]>([]);
-  const [more, setMore] = useState(false);
-  const [total, setTotal] = useState(0);
+  const [data, setData] = useState<CheckPage | null>(null);
+  const [page, setPage] = useState(1);
+  /** Past the first page the list is pinned to the newest check seen there. */
+  const [until, setUntil] = useState<string | undefined>();
   const [loading, setLoading] = useState(false);
   const [problem, setProblem] = useState('');
-  const fetchPage = useCallback(
-    async (before?: string) => {
-      const params = new URLSearchParams({ limit: '15' });
-      if (line) params.set('line', line);
-      if (before) params.set('before', before);
-      return api<CheckPage>(`api/lines/checks?${params}`);
-    },
-    [line],
-  );
+  useEffect(() => {
+    setPage(1);
+    setUntil(undefined);
+  }, [line]);
   useEffect(() => {
     let alive = true;
     setLoading(true);
-    fetchPage()
-      .then((page) => {
+    const params = new URLSearchParams({ limit: String(HISTORY_PAGE), page: String(page) });
+    if (line) params.set('line', line);
+    if (until) params.set('until', until);
+    api<CheckPage>(`api/lines/checks?${params}`)
+      .then((next) => {
         if (!alive) return;
-        // A refresh keeps the older pages already loaded.
-        setChecks((current) => {
-          const fresh = new Set(page.checks.map((item) => `${item.line}@${item.at}`));
-          const oldest = page.checks.at(-1)?.at;
-          const kept = oldest
-            ? current.filter(
-                (item) =>
-                  Date.parse(item.at) < Date.parse(oldest) && !fresh.has(`${item.line}@${item.at}`),
-              )
-            : [];
-          if (!kept.length) setMore(page.more);
-          return [...page.checks, ...kept];
-        });
-        setTotal(page.total);
+        setData(next);
         setProblem('');
       })
       .catch((e) => alive && setProblem(errorText(e)))
@@ -1270,20 +1396,14 @@ function CheckHistory({
     return () => {
       alive = false;
     };
-  }, [fetchPage, stamp]);
-  const loadMore = async () => {
-    setLoading(true);
-    try {
-      const page = await fetchPage(checks.at(-1)?.at);
-      setChecks((current) => [...current, ...page.checks]);
-      setMore(page.more);
-      setProblem('');
-    } catch (e) {
-      setProblem(errorText(e));
-    } finally {
-      setLoading(false);
-    }
+  }, [line, page, until, stamp]);
+  const goTo = (next: number) => {
+    if (!data || next === page || next < 1 || next > data.pages) return;
+    if (next === 1) setUntil(undefined);
+    else if (!until) setUntil(data.checks[0]?.at);
+    setPage(next);
   };
+  const checks = data?.checks || [];
   if (!checks.length)
     return (
       <p className="history-empty">
@@ -1350,16 +1470,84 @@ function CheckHistory({
       </table>
       <div className="history-foot">
         <span>
-          {tr(`共 ${total} 条，已显示 ${checks.length} 条`, `${checks.length} of ${total}`)}
+          {tr(
+            `共 ${data!.total} 条 · 每页 ${data!.pageSize} 条`,
+            `${data!.total} checks · ${data!.pageSize} a page`,
+          )}
         </span>
-        {more && (
-          <button className="text" disabled={loading} onClick={() => void loadMore()}>
-            {loading ? tr('读取中…', 'Loading…') : tr('加载更多', 'Load more')}
+        {data!.newer > 0 && (
+          <button className="text" onClick={() => goTo(1)}>
+            {tr(`有 ${data!.newer} 条新记录，回到第 1 页`, `${data!.newer} newer · back to page 1`)}
           </button>
+        )}
+        {data!.pages > 1 && (
+          <Pager page={data!.page} pages={data!.pages} busy={loading} onPage={goTo} />
         )}
         {problem && <span className="error">{problem}</span>}
       </div>
     </div>
+  );
+}
+
+const HISTORY_PAGE = 20;
+
+/** The page numbers to show: the first, the last, and two either side of the current. */
+function pageList(page: number, pages: number): (number | null)[] {
+  const out: (number | null)[] = [];
+  for (let at = 1; at <= pages; at++) {
+    if (at === 1 || at === pages || Math.abs(at - page) <= 2) out.push(at);
+    else if (out.at(-1) !== null) out.push(null);
+  }
+  return out;
+}
+
+function Pager({
+  page,
+  pages,
+  busy,
+  onPage,
+}: {
+  page: number;
+  pages: number;
+  busy: boolean;
+  onPage: (page: number) => void;
+}) {
+  return (
+    <nav className="pager" aria-label={tr('翻页', 'Pages')}>
+      <button
+        className="pager-step"
+        disabled={busy || page <= 1}
+        aria-label={tr('上一页', 'Previous page')}
+        onClick={() => onPage(page - 1)}
+      >
+        <CaretLeft size={12} />
+      </button>
+      {pageList(page, pages).map((at, index) =>
+        at === null ? (
+          <span key={`gap-${index}`} className="pager-gap">
+            …
+          </span>
+        ) : (
+          <button
+            key={at}
+            className={`pager-page ${at === page ? 'on' : ''}`}
+            aria-current={at === page ? 'page' : undefined}
+            disabled={busy && at !== page}
+            onClick={() => onPage(at)}
+          >
+            {at}
+          </button>
+        ),
+      )}
+      <button
+        className="pager-step"
+        disabled={busy || page >= pages}
+        aria-label={tr('下一页', 'Next page')}
+        onClick={() => onPage(page + 1)}
+      >
+        <CaretRight size={12} />
+      </button>
+    </nav>
   );
 }
 

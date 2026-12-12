@@ -14,7 +14,10 @@ const SLOT_VALUES_MAX = 2000;
 export const BIG_PROMPT = 4096;
 
 export interface Sample {
+  /** When the request started: Magpie's `t`, which files it under a slot. */
   at: number;
+  /** When it ended (`t` + `ms`), when the log line is written: windows count by this. */
+  end: number;
   /** A try of this plugin's own fingerprint probe. */
   own: boolean;
   status: number | null;
@@ -84,7 +87,12 @@ export class LineStats {
   /** Slots changed since the last drain, as `line\nstart`. */
   private touched = new Set<string>();
 
-  ingest(row: UsageRow, own: boolean, now = Date.now()) {
+  /** Takes one usage row; returns its line and sample, or nothing for a row that is no line's. */
+  ingest(
+    row: UsageRow,
+    own: boolean,
+    now = Date.now(),
+  ): { line: string; sample: Sample } | undefined {
     if (typeof row.provider !== 'string' || typeof row.model !== 'string') return;
     if (isMagpieProbe(row)) return;
     const provider = row.provider.trim();
@@ -98,8 +106,10 @@ export class LineStats {
       line = { provider, model, samples: [], slots: new Map(), lastSeen: 0, lastStatus: null };
       this.lines.set(key, line);
     }
+    const took = Number(row.ms);
     const sample: Sample = {
       at,
+      end: at + (Number.isFinite(took) && took > 0 ? took : 0),
       own,
       status: Number.isFinite(Number(row.status)) ? Number(row.status) : null,
       try: trySample(row),
@@ -143,6 +153,7 @@ export class LineStats {
       if (sample.swap) slot.swaps++;
     }
     this.touched.add(`${key}\n${start}`);
+    return { line: key, sample };
   }
 
   /** Drops per-request samples past the baseline's reach; slot totals stay. */
@@ -192,7 +203,10 @@ export class LineStats {
   }
 
   /**
-   * The tries of a span. Own probes are left out unless asked for: the
+   * The tries that ended inside a span. A request is written to the log when
+   * it ends, so a span counted by end is complete once it has passed, and a
+   * request across its edge falls in the next one instead of in neither.
+   * Own probes are left out unless asked for: the
    * anomaly baseline wants the agents' traffic alone, since a probe is a
    * short fixed prompt that never reads a cache. Asked for, they count in
    * every figure, as Magpie's usage page counts them.
@@ -215,7 +229,7 @@ export class LineStats {
     let bigPrompt = 0;
     let bigRead = 0;
     for (const sample of this.lines.get(line)?.samples || []) {
-      if (sample.at < from || sample.at >= to) continue;
+      if (sample.end < from || sample.end >= to) continue;
       if (sample.own && !options.own) continue;
       if (options.skip?.(sample.at)) continue;
       const item = sample.try;

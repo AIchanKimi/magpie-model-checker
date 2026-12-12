@@ -81,14 +81,20 @@ given management access; create a new one.
 
 ## Lines page
 
-The home page is every line. Each provider is a collapsible group of its models;
-switch to **By claimed model** (the same model name across providers) or **By
-fingerprint** (lines judged to be the same reference model).
+Four tabs sit at the top:
+
+- **By provider**: each provider is a collapsible group of its models;
+- **By target fingerprint**: lines grouped by the fingerprint they are judged against,
+  each group opening to that line at every provider. Tier and date suffixes (`-max`,
+  `-1017`, …) differ between vendors, so grouping by name would split one model; a line
+  with several target fingerprints shows in each group;
+- **Hidden**: see below;
+- **Checks**: every line's check records, page by page.
 
 Each model row has its name, state and actions on top, and below them:
 
-- requests, failures, TTFT, output speed and cache hits over seven days and the last
-  30 minutes, last use and last check;
+- requests, failures, TTFT, output speed and cache hits over seven days and the two
+  quarter hours last judged, last use and last check;
 - the full-width seven-day status strip and uptime;
 - the current slot's anomalies, quarantine and version suggestion.
 
@@ -101,17 +107,23 @@ Actions:
 - **Always watch**: recheck every slot even when no agent used it for seven days, and
   never hide it as inactive;
 - **Quarantine on mismatch**: off means a mismatch only notifies;
-- **Check**, **Release**, check records and **Hide**.
+- **Check**, **Release**, check records;
+- **Hide**, set apart at the far right: one click turns it into **Hide line**, a second
+  one hides; five seconds without it, or Esc, puts it back.
 
 Check records are a table: time, line, trigger (anomaly / periodic / retest / manual /
 settings), result, detected model with probability and runner-up, target fingerprint,
-samples and duration, note; **Load more** pages back.
+samples and duration, note. Twenty to a page with numbered pages; past page 1 the list is
+pinned where page 1 was left, so new checks do not shift it, and the footer says how many
+are newer, with a link back to page 1.
 
 **Check all** on a group header queues every line in it that can be judged.
 
 ### Hidden lines
 
-These lines sit in **Hidden** at the bottom, still viewable and usable, with the reason:
+These lines sit in the **Hidden** tab, still viewable and usable, with the reason. In the
+main list the hide button is a struck-out eye and asks first; in **Hidden** it is always
+an open eye that shows at once:
 
 | Reason            | Meaning                                                                              |
 | ----------------- | ------------------------------------------------------------------------------------ |
@@ -122,6 +134,11 @@ These lines sit in **Hidden** at the bottom, still viewable and usable, with the
 | Unused for 7 days | No request or check for seven days, and not always watched                           |
 
 Quarantined lines are never hidden.
+
+Showing a line hidden by hand unhides it. Showing one hidden by itself (provider off,
+unused for a week, …) marks it shown by hand, and it stays in the main list until hidden
+again. Showing a provider group unhides the provider and shows all its lines; showing a
+line hidden with its provider unhides the provider.
 
 ### Status strip
 
@@ -158,26 +175,50 @@ Metrics follow Magpie's usage page exactly (ported from `internal/usage` and
   whose vendor reports no cache data.
 
 The seven-day figures include the plugin's own probes, as Magpie's usage page counts
-them; the 30-minute figures are the anomaly window and count agent traffic only (a
+them; the "last judged" figures are the two quarter hours the last anomaly check read, and
+count agent traffic only (a
 probe is a short prompt that never reads a cache, and would pull an idle line's cache
 hits to nearly zero).
 
 ## Anomalies, checks and quarantine
 
-**Anomalies**: every 15 seconds the new usage is read and the lines in use evaluated.
-The last 30 minutes are compared with the seven days before (minus slots that were
-quarantined or mismatched); any of these is an anomaly event of the current slot:
+**Anomalies**: the log is read every 2 seconds. A reply naming another model is judged
+as soon as it is logged; the other figures once a quarter hour (:00, :15, :30, :45, 30
+seconds after it so the requests that just ended are logged), on the quarter just past,
+never twice. A request counts in the quarter it ended in, so one across the edge falls
+in the next. The baseline is the seven days before, less the last three quarters and the
+slots that had an anomaly, a quarantine or a mismatch. Any of these is an anomaly event
+of the current two-hour slot:
 
 - replies name another model than requested, and Magpie's usage ledger counts it as a
   swap too (aliases and relay renames are not);
-- long-prompt (≥4096 tokens) cache hits: a baseline of 30% or more drops under a quarter
-  of it (and under 5%); needs 3 current and 10 baseline long prompts;
-- median TTFT above twice the baseline;
-- median output speed under 0.6× or above 1.6× the baseline;
-- the last two need 10 current and 30 baseline samples.
+- long-prompt (≥4096 tokens) cache hits: a baseline of 30% or more drops in the quarter
+  under a quarter of it (and under 5%); needs 3 in the quarter and 10 baseline long prompts;
+- median TTFT above 3× the baseline **two quarters running**;
+- median output speed off the same way **two quarters running**: both under 0.6× or both
+  above 1.6× the baseline;
+- the last two need 10 samples a quarter and 30 in the baseline. A quarter short of 10
+  reads the half hour ending with it; still short, that figure is not judged that quarter.
 
-The 15 seconds only paces reading the log and comparing; no request is sent. The
-30-minute window and medians keep single outliers from counting.
+These numbers come from replaying all of this machine's usage (2026-11-05 to 12-12,
+63,000 requests):
+
+| Way                                                      | Evaluations | Anomaly slots (TTFT / speed / cache) |
+| -------------------------------------------------------- | ----------- | ------------------------------------ |
+| Old: last 30 minutes every 15 s, TTFT 2× once            | about 40k   | 62 / 30 / 72                         |
+| New: once a quarter, TTFT 3× and speed both two in a row | 2951        | 15 / 19 / 32                         |
+
+- No shorter window: on the busiest line (opendesign/deepseek-v4.1-flash) only half of
+  5-minute windows have 10 TTFT samples, and on vxvxvx/gpt-6.2-sol-max only 5% have 10
+  speed samples; at 15 minutes 62% and 27%, and a short quarter widens to the half hour;
+- TTFT is noisy: at 2× with 10 samples a steady line crosses in about 10% of quarters,
+  hence 3× two quarters running;
+- a single quarter's speed crosses for 1–2% of quarters, two the same way about 0.3%;
+  the real change on vxvxvx/gpt-6.2-sol-max around 12-08 (about 50–100 tok/s to
+  240–580 tok/s) is still caught;
+- a cache collapse misfires in about 0.3% of quarters and is the most direct sign of a
+  new upstream, so one quarter is enough;
+- failures only color the strip and never trigger a check.
 
 **When to check**: each line gets at most one round per need per two-hour slot:
 
@@ -222,7 +263,7 @@ Everything lives in `~/.config/magpie/fingerprint/monitor/` and is never pruned:
 | ---------------------- | ------------------------------------------------------------------------------------- |
 | `slots/YYYY-MM.json`   | Per line and two-hour slot: requests, failures, probes, TTFT, speed, cache, anomalies |
 | `checks/YYYY-MM.jsonl` | Every check in full                                                                   |
-| `settings.json`        | Fingerprints, always watch, quarantine on mismatch, hidden                            |
+| `settings.json`        | Fingerprints, always watch, quarantine on mismatch, hidden or shown by hand           |
 | `incidents.json`       | Current and past quarantines with the allow lists before them                         |
 
 Per-request samples stay in memory for eight days as the baseline; slot totals are

@@ -86,8 +86,11 @@ API refuses any request that carries `Origin`, `Sec-Fetch-Site` or
 
 The monitor reads the gateway's own `usage.jsonl` rather than polling every
 provider. `MAGPIE_FINGERPRINT_USAGE` overrides the default
-`~/.config/magpie/usage.jsonl`. It reads new lines every 2 seconds and evaluates
-the lines in use every 15 seconds; neither sends a request. Every row counts,
+`~/.config/magpie/usage.jsonl`. It reads new lines every 2 seconds and, every
+15 seconds, looks for new swapped replies and for a quarter hour that has ended
+and not been judged; neither sends a request. Each line's quarter is judged once,
+30 seconds after it ends, on the requests that ended in it (`t` is when Magpie
+started a request; the row is written when it ends, at `t + ms`). Every row counts,
 with the metrics of Magpie's usage page (`internal/usage`, `speed_rank.go`)
 ported to `src/usage-metrics.ts` and checked against Magpie's own test tables.
 Rows Magpie marks as its own probes, MCP calls or searches count nowhere, as in
@@ -98,7 +101,7 @@ one logged as agent `magpie` on the probed line during a probe, teaches the
 monitor the probe key's `callerKeyId`, and every later row under that key is the
 plugin's. Probe rows count in the seven-day figures and in the status strip's
 failures, as Magpie's usage page counts them, but not in the anomaly windows
-(the 30 minutes and the baseline) nor in the 30-minute figures: a probe is a
+(the quarters and the baseline) nor in the "last judged" figures: a probe is a
 short fixed prompt that never reads a cache.
 
 Four management calls are used:
@@ -177,7 +180,7 @@ atomically with owner-only permissions and never pruned:
 | File                   | Contents                                                                                                                                                 |
 | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `incidents.json`       | Active quarantines with the allow lists to restore, and every released one                                                                               |
-| `settings.json`        | Per line: fingerprints, always watch, quarantine on mismatch, hidden; per provider: hidden                                                               |
+| `settings.json`        | Per line: fingerprints, always watch, quarantine on mismatch, hidden or shown by hand; per provider: hidden                                              |
 | `checks/YYYY-MM.jsonl` | Every check with its trigger, the fingerprints it was judged against and the top candidates. A legacy `checks.jsonl` is migrated and renamed `.migrated` |
 | `slots/YYYY-MM.json`   | Per line and two-hour slot (even Shanghai hours): tries, failures, probe tries, median TTFT and speed, cache tokens, self-named swaps, anomalies         |
 
@@ -189,16 +192,16 @@ strip is derived from slots, checks and incidents.
 The page talks to the service with a bearer token injected into its boot
 document:
 
-| Endpoint                                     | Purpose                                                                                                  |
-| -------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| `GET /api/overview`                          | Providers, models, states, settings, status strips, hidden reasons, bank state                           |
-| `GET /api/lines/checks?line=&before=&limit=` | A page of check records, newest first, with the total                                                    |
-| `POST /api/lines/check`                      | Queue `{ line }` or `{ lines: [] }`; answers `{ queued }` at once                                        |
-| `POST /api/lines/config`                     | `{ line, expected?, always?, enforce?, hidden? }`; `expected` is up to 20 bank models, `null` re-matches |
-| `POST /api/providers/config`                 | `{ id, hidden }`                                                                                         |
-| `POST /api/lines/unquarantine`               | `{ line }`: restore the saved allow lists                                                                |
-| `POST /api/bank/check`                       | Check the reference bank for an update now                                                               |
-| `GET /api/lines`                             | The monitor's raw snapshot                                                                               |
+| Endpoint                                          | Purpose                                                                                                                                                              |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/overview`                               | Providers, models, states, settings, status strips, hidden reasons, bank state                                                                                       |
+| `GET /api/lines/checks?line=&page=&limit=&until=` | A numbered page of check records, newest first; `until` pins the list, `newer` counts the checks after it                                                            |
+| `POST /api/lines/check`                           | Queue `{ line }` or `{ lines: [] }`; answers `{ queued }` at once                                                                                                    |
+| `POST /api/lines/config`                          | `{ line, expected?, always?, enforce?, hidden? }`; `expected` is up to 20 bank models, `null` re-matches; `hidden: false` also pins a line hidden by itself as shown |
+| `POST /api/providers/config`                      | `{ id, hidden, all? }`; `all` with `hidden: false` also shows every line of the provider                                                                             |
+| `POST /api/lines/unquarantine`                    | `{ line }`: restore the saved allow lists                                                                                                                            |
+| `POST /api/bank/check`                            | Check the reference bank for an update now                                                                                                                           |
+| `GET /api/lines`                                  | The monitor's raw snapshot                                                                                                                                           |
 
 The service checks the reference bank at start and every 24 hours. It compares
 the cached detector SHA-256 with `bundle.json` and downloads the new snapshot
