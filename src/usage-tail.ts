@@ -20,8 +20,13 @@ export interface UsageRow {
   effort?: string;
   ms?: number;
   ttft_ms?: number;
+  first_text_ms?: number;
   first_reasoning_ms?: number;
+  flow_ms?: number;
   status?: number;
+  /** Set for a call Magpie did not make itself: "reported", "search", "probe"… */
+  source?: string;
+  kind?: string;
   response_id?: string;
   session?: string;
   ep?: string;

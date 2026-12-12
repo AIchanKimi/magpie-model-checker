@@ -46,6 +46,59 @@ const median = (values: number[]) => {
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
 };
 
+const MIN_DECODE_MS = 100;
+const MAX_DECODE_SPEED = 10000;
+const HELD_SHARE = 4;
+const THINK_PACE = 20;
+const HELD_WINDOW_MS = 1000;
+
+const num = (value: unknown) => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+};
+
+function decodeWindow(out: number, ms: number, ttft: number) {
+  const window = ms - ttft;
+  if (out <= 0 || ttft <= 0 || window < MIN_DECODE_MS || out * 1000 > MAX_DECODE_SPEED * window)
+    return 0;
+  return window;
+}
+
+/**
+ * Output tokens a second the way Magpie's usage page counts them
+ * (internal/usage DecodeOf): output over the decode window, from the first
+ * output of any kind to the end, so the prompt-reading wait is TTFT's and not
+ * the speed's. A reply that came in one held-back burst tells no speed.
+ */
+export function decodeSpeed(row: UsageRow): number | null {
+  const ttft = num(row.ttft_ms);
+  const ms = num(row.ms);
+  const reasoning = num(row.reasoning);
+  const firstText = num(row.first_text_ms);
+  const flow = num(row.flow_ms);
+  const think = num(row.first_reasoning_ms);
+  let out = num(row.out);
+  if (ttft <= 0) return null;
+  let start = ttft;
+  let from = ttft;
+  const answer = out - reasoning;
+  if (reasoning > 0 && firstText > 0) from = firstText;
+  if (reasoning > 0 && think <= 0) {
+    if (firstText <= 0) return null;
+    out = answer;
+    start = firstText;
+  } else if (reasoning > out) return null;
+  else if (think > 0 && think < start) start = think;
+  const window = decodeWindow(out, ms, start);
+  if (!window) return null;
+  const tail = ms - from;
+  if (flow > 0 && flow * HELD_SHARE < tail) return null;
+  if (window < HELD_WINDOW_MS && start > HELD_SHARE * window) return null;
+  if (reasoning > 0 && firstText > 0 && answer * (firstText - ttft) > THINK_PACE * reasoning * tail)
+    return null;
+  return out / (window / 1000);
+}
+
 const rc = (ms: number, now: number) => Math.floor((now - ms) / BUCKET_MS);
 
 /**
@@ -61,6 +114,8 @@ export class HealthMonitor {
 
   ingest(row: UsageRow, now = Date.now()) {
     if (typeof row.provider !== 'string' || typeof row.model !== 'string') return;
+    // Calls a client reported, web searches and Magpie's own probes are not traffic on the line.
+    if (row.source) return;
     const provider = row.provider.trim();
     const model = row.model.trim();
     if (!provider || !model) return;
@@ -96,9 +151,8 @@ export class HealthMonitor {
     bucket.last = Math.max(bucket.last, time);
     if (Number(row.ttft_ms) > 0 && bucket.ttft.length < MAX_VALUES)
       bucket.ttft.push(Number(row.ttft_ms));
-    const ms = Number(row.ms);
-    const out = Number(row.out);
-    if (ms > 0 && out > 0 && bucket.speed.length < MAX_VALUES) bucket.speed.push(out / (ms / 1000));
+    const speed = decodeSpeed(row);
+    if (speed !== null && bucket.speed.length < MAX_VALUES) bucket.speed.push(speed);
     if (Number(row.in) > 0 || Number(row.cache_read) > 0) {
       bucket.input += Math.max(0, Number(row.in) || 0);
       bucket.cacheRead += Math.max(0, Number(row.cache_read) || 0);
