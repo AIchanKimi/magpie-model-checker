@@ -11,6 +11,10 @@ export interface LineCheck {
   family: string;
   samples: number;
   durationMs: number;
+  /** The reference model this check was judged against; missing in checks before it was kept. */
+  expected?: string;
+  probability?: number | null;
+  candidates?: { model: string; score: number; probability: number | null }[];
   error?: string;
 }
 

@@ -38,7 +38,21 @@ export interface AdminProvider {
   accountModels?: Record<string, string[]>;
   unlisted?: boolean;
   noModels?: boolean;
+  chat?: string;
+  responses?: string;
+  anthropic?: string;
+  gemini?: string;
+  /** Base of a decision API: Magpie's internal routing judge, not a conversation model. */
+  decide?: string;
 }
+
+/** Magpie's Provider.DecideOnly: a decision API with no conversation endpoint. */
+export const decideOnly = (provider: AdminProvider) =>
+  Boolean(provider.decide) &&
+  !provider.chat &&
+  !provider.responses &&
+  !provider.anthropic &&
+  !provider.gemini;
 
 export interface AdminLogin {
   user?: string;

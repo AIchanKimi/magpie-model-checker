@@ -118,6 +118,13 @@ function detector(samples = 3): Detector {
           prediction_name: 'm1',
           family_prediction: 'f',
           family_prediction_name: 'F',
+          probability: 0.62,
+          results: [
+            { model: 'm1', score: 0.9, probability: 0.62 },
+            { model: 'm1-1017', score: 0.88, probability: 0.35 },
+            { model: 'm2', score: 0.4, probability: 0.02 },
+            { model: 'm3', score: 0.1, probability: 0.01 },
+          ],
         },
         samples: Array.from({ length: samples }, () => ({ state: 'complete' })),
       };
@@ -140,6 +147,9 @@ describe('fingerprint verdict', () => {
     expect(result.samples).toBe(3);
     expect(seen.every((item) => item.session.startsWith('mc-'))).toBe(true);
     expect(seen[0].anthropicVersion).toBe('2023-06-01');
+    expect(result.expected).toBe('m1');
+    expect(result.probability).toBe(0.62);
+    expect(result.candidates?.map((item) => item.model)).toEqual(['m1', 'm1-1017', 'm2']);
   });
 
   test('a tier-suffixed line is judged against the model it claims', async () => {

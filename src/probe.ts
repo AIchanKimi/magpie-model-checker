@@ -31,7 +31,19 @@ export interface ProbeResult {
   routeMismatch: boolean;
   samples: number;
   durationMs: number;
+  /** The reference model the verdict was judged against. */
+  expected?: string;
+  /** Closed-set probability of the prediction, when the bank is calibrated. */
+  probability?: number | null;
+  /** The best-ranked reference models, so a near tie can be seen. */
+  candidates?: Candidate[];
   error?: string;
+}
+
+export interface Candidate {
+  model: string;
+  score: number;
+  probability: number | null;
 }
 
 const scoreable = (samples: { state: string }[]) =>
@@ -216,8 +228,13 @@ export async function fingerprint(
         Boolean(item.model && !sameModel(item.model, line) && !sameModel(item.model, target.model)),
     );
     const prediction = analysis.prediction || '';
-    const exact =
-      analysis.decision === 'scored' && sameModel(prediction, target.claims || target.model);
+    const expected = target.claims || target.model;
+    const exact = analysis.decision === 'scored' && sameModel(prediction, expected);
+    const candidates = (analysis.results || []).slice(0, 3).map((item) => ({
+      model: item.model,
+      score: item.score,
+      probability: item.probability ?? null,
+    }));
     return {
       ok: exact && !routeMismatch,
       decision: routeMismatch ? 'route_mismatch' : analysis.decision,
@@ -227,6 +244,9 @@ export async function fingerprint(
       routeMismatch,
       samples: scoreable(result.samples),
       durationMs,
+      expected,
+      probability: analysis.probability ?? null,
+      candidates,
     };
   } finally {
     transport.closeTicket(session);

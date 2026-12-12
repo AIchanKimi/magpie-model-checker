@@ -222,20 +222,62 @@ describe('line monitor', () => {
     expect(auto.claims).toBe('m1');
     expect(auto.expectedSource).toBe('auto');
 
+    predict('m3');
     await monitor.configure('acme/m1-max', { expected: 'M3' });
     const manual = (await monitor.overview()).providers[0].models[0];
     expect(manual.claims).toBe('m3');
     expect(manual.autoClaims).toBe('m1');
     expect(manual.expectedSource).toBe('manual');
 
-    predict('m3');
-    expect((await monitor.check('acme/m1-max', true)).ok).toBe(true);
+    // Picking a fingerprint judges the line again against it at once.
+    for (let i = 0; i < 100 && !monitor.snapshot().checks.length; i++) await Bun.sleep(10);
+    const recheck = monitor.snapshot().checks[0];
+    expect(recheck?.ok).toBe(true);
+    expect(recheck?.expected).toBe('m3');
+    expect(recheck?.prediction).toBe('m3');
+
+    await monitor.configure('acme/m1-max', { always: true });
+    await Bun.sleep(20);
+    expect(monitor.snapshot().checks).toHaveLength(1);
+
     predict('m1');
     expect((await monitor.check('acme/m1-max', true)).ok).toBe(false);
     expect(calls.some((call) => call.path.endsWith('/accountmodels'))).toBe(true);
 
     await monitor.configure('acme/m1-max', { expected: null });
     expect((await monitor.overview()).providers[0].models[0].claims).toBe('m1');
+  });
+
+  test('leaves out decision-only providers, Magpie’s internal routing judge', async () => {
+    const { monitor, dir } = await fixture([
+      {
+        id: 'judge',
+        decide: 'https://judge.example/v1',
+        models: [{ id: 'decision-model-preview', on: true }],
+      },
+      {
+        id: 'acme',
+        chat: 'https://acme.example/v1',
+        decide: 'https://acme.example/v1beta',
+        models: [{ id: 'm1', on: true }],
+      },
+    ]);
+    await writeFile(
+      join(dir, 'usage.jsonl'),
+      JSON.stringify({
+        t: new Date().toISOString(),
+        provider: 'judge',
+        model: 'decision-model-preview',
+        ms: 100,
+        status: 200,
+      }) + '\n',
+    );
+    await (monitor as unknown as { poll: () => Promise<void> }).poll();
+    expect(monitor.snapshot().lines.map((line) => line.line)).toContain(
+      'judge/decision-model-preview',
+    );
+    const overview = await monitor.overview();
+    expect(overview.providers.map((provider) => provider.id)).toEqual(['acme']);
   });
 
   test('refuses a fingerprint the reference bank does not have', async () => {

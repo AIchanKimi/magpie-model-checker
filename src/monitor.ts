@@ -18,7 +18,7 @@ import {
   type AllowSnapshot,
 } from './lines';
 import { LineSettings, type LineSetting } from './line-settings';
-import { MagpieAdmin, type AdminGroup, type AdminProvider } from './magpie-admin';
+import { decideOnly, MagpieAdmin, type AdminGroup, type AdminProvider } from './magpie-admin';
 import { notify as desktopNotify } from './notify';
 import { fingerprint, ProbeTransport, type ProbeResult } from './probe';
 import { readBankManifest } from './reference-bank';
@@ -517,6 +517,9 @@ export class LineMonitor {
       family: result.family,
       samples: result.samples,
       durationMs: result.durationMs,
+      ...(result.expected ? { expected: result.expected } : {}),
+      ...(result.probability !== undefined ? { probability: result.probability } : {}),
+      ...(result.candidates?.length ? { candidates: result.candidates } : {}),
       ...(result.error ? { error: result.error } : {}),
     };
     try {
@@ -986,12 +989,15 @@ export class LineMonitor {
         providersError = this.admin.redact(error);
       }
     const found = new Map<string, { info?: AdminProvider; lines: Map<string, boolean> }>();
+    // Decision-only providers serve Magpie's internal routing judge; agents never talk to them.
+    const internal = new Set(admin.filter(decideOnly).map((provider) => provider.id));
     const entry = (id: string) => {
       let item = found.get(id);
       if (!item) found.set(id, (item = { lines: new Map() }));
       return item;
     };
     for (const provider of admin) {
+      if (internal.has(provider.id)) continue;
       const item = entry(provider.id);
       item.info = provider;
       for (const model of provider.models || [])
@@ -1004,7 +1010,7 @@ export class LineMonitor {
     ];
     for (const line of known) {
       const parts = splitLine(line);
-      if (!parts) continue;
+      if (!parts || internal.has(parts.provider)) continue;
       const item = entry(parts.provider);
       if (!item.lines.has(line)) item.lines.set(line, false);
     }
@@ -1060,7 +1066,12 @@ export class LineMonitor {
     }
     if (patch.always !== undefined) next.always = Boolean(patch.always);
     if (patch.enforce !== undefined) next.enforce = Boolean(patch.enforce);
-    return this.settings.set(line, next);
+    const before = this.claims(line);
+    const saved = await this.settings.set(line, next);
+    // The verdict on screen was judged against the old fingerprint; judge again against the new one.
+    if (patch.expected !== undefined && this.enabled && this.claims(line) !== before)
+      this.request([line]);
+    return saved;
   }
 
   /** Queues a check and returns at once; the page follows it through the overview. */
