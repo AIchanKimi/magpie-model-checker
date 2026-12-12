@@ -121,9 +121,11 @@ models missing from the reference bank are not verdicts and do not start uptime.
 The monitor tails `~/.config/magpie/usage.jsonl` (`MAGPIE_FINGERPRINT_USAGE` to
 override), keeps five-minute buckets per provider/model line, and watches only
 lines seen in the last ten minutes. A shift in time to first token, output speed
-or failure rate triggers a fingerprint check after a five-minute debounce. Active
-lines without a shift, and lines set to always watch, are rechecked every
-`MAGPIE_FINGERPRINT_CHECK_MINUTES` (15 by default). Metrics only schedule checks;
+or failure rate triggers one fingerprint check, at least five minutes after the
+previous one. One episode triggers one check: if the shift persists after it, the
+line returns to the periodic schedule; only a shift that returns after more than
+ten minutes away counts as new. Active lines, and lines set to always watch, are
+rechecked every `MAGPIE_FINGERPRINT_CHECK_MINUTES` (15 by default). Metrics only schedule checks;
 the fingerprint is the sole verdict. Only `scored` with a prediction of the claimed
 model passes. `partial`, `unscorable`, `not_model`, a different prediction, or a
 route mismatch fail.

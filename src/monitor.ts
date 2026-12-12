@@ -107,6 +107,8 @@ export class LineMonitor {
   private lastChecks = new Map<string, LineCheck>();
   private checks: LineCheck[] = [];
   private mismatches = new Map<string, { model: string; served: string; at: number }>();
+  /** The anomaly each line is in: when it began and when it was last seen. */
+  private episodes = new Map<string, { since: number; seen: number }>();
   /** The reference bank by normalized id. */
   private bankRefs = new Map<string, ReferenceModel>();
   private settings: LineSettings;
@@ -357,19 +359,31 @@ export class LineMonitor {
       if (this.incidents.isQuarantined(line)) continue;
       if (!this.judgeable(line)) continue;
       const last = this.lastCheckAt.get(line) || 0;
-      const mismatch = this.mismatches.get(line);
-      const anomaly =
-        this.health.anomalies(line, now)[0] ||
-        (mismatch && mismatch.at >= now - this.activeWindowMs
-          ? {
-              kind: 'served' as const,
-              message: `实际服务 ${mismatch.served}，不是请求的 ${mismatch.model}`,
-            }
-          : undefined);
-      if (anomaly ? now - last >= this.anomalyCooldownMs : now - last >= this.periodicMs)
+      const episode = this.episode(line, now);
+      // An anomaly asks for one check; a line that stays odd after passing
+      // is left to the periodic schedule until the anomaly clears and returns.
+      const fresh = episode !== undefined && last < episode.since;
+      if (fresh ? now - last >= this.anomalyCooldownMs : now - last >= this.periodicMs)
         this.enqueue(line);
     }
     void this.drain();
+  }
+
+  /** The line's ongoing anomaly; a gap shorter than the cooldown does not end it. */
+  private episode(line: string, now: number) {
+    const mismatch = this.mismatches.get(line);
+    const odd =
+      this.health.anomalies(line, now).length > 0 ||
+      Boolean(mismatch && mismatch.at >= now - this.activeWindowMs);
+    let episode = this.episodes.get(line);
+    if (episode && now - episode.seen > this.anomalyCooldownMs * 2) {
+      this.episodes.delete(line);
+      episode = undefined;
+    }
+    if (!odd) return undefined;
+    if (!episode) this.episodes.set(line, (episode = { since: now, seen: now }));
+    episode.seen = now;
+    return episode;
   }
 
   private enqueue(line: string) {

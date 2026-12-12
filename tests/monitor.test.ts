@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Detector } from '../vendor/lmfpd-sdk/index.js';
-import { LineMonitor, countsForUptime } from '../src/monitor';
+import { LineMonitor, countsForUptime, type MonitorOptions } from '../src/monitor';
 import { LineSettings } from '../src/line-settings';
 import type { AdminProvider } from '../src/magpie-admin';
 import { mergeSlots, type UptimeSlot } from '../src/monitor-types';
@@ -15,7 +15,7 @@ afterEach(async () => {
   cleanups = [];
 });
 
-async function fixture(providers: AdminProvider[]) {
+async function fixture(providers: AdminProvider[], extra: Partial<MonitorOptions> = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'magpie-monitor-'));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
   await mkdir(dir, { recursive: true });
@@ -72,6 +72,7 @@ async function fixture(providers: AdminProvider[]) {
         notifications.push(`${title}: ${message}`);
         return true;
       },
+      ...extra,
     },
     { detector: async () => detector },
   );
@@ -323,6 +324,47 @@ describe('line monitor', () => {
     expect(countsForUptime({ decision: 'unknown_model' })).toBe(false);
     expect(countsForUptime({ decision: 'scored' })).toBe(true);
     expect(countsForUptime({ decision: 'not_model' })).toBe(true);
+  });
+});
+
+describe('line monitor schedule', () => {
+  test('a lasting anomaly asks for one check, then waits for the periodic one', async () => {
+    let clock = Date.parse('2026-12-12T06:00:00.000Z');
+    const { monitor } = await fixture(
+      [{ id: 'acme', models: [{ id: 'm1', on: true }], keyList: [{ id: 'K1', on: true }] }],
+      { now: () => clock, periodicMs: 60 * 60_000 },
+    );
+    let odd = true;
+    const health = (monitor as unknown as { health: Record<string, unknown> }).health;
+    health.activeLines = () => ['acme/m1'];
+    health.anomalies = () => (odd ? [{ kind: 'ttft', message: 'slow' }] : []);
+    const tick = (monitor as unknown as { tick: () => Promise<void> }).tick.bind(monitor);
+    const run = async (minutes: number) => {
+      clock += minutes * 60_000;
+      await tick();
+      await Bun.sleep(15);
+    };
+    const count = () => monitor.snapshot().checks.length;
+
+    await run(0);
+    expect(count()).toBe(1);
+    for (let i = 0; i < 7; i++) await run(3);
+    expect(count()).toBe(1);
+
+    odd = false;
+    await run(3);
+    await run(3);
+    odd = true;
+    await run(1);
+    expect(count()).toBe(1);
+
+    odd = false;
+    await run(11);
+    odd = true;
+    await run(1);
+    expect(count()).toBe(2);
+    await run(3);
+    expect(count()).toBe(2);
   });
 });
 
