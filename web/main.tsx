@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import {
   ArrowClockwise,
   CaretRight,
+  Check,
   CircleNotch,
   ClockCounterClockwise,
   Gear,
@@ -24,6 +25,7 @@ import {
 } from '../src/monitor-types';
 import { embedded, pluginOptions, subscribeTheme } from './magpie';
 import { AppMenu } from './AppMenu';
+import { SearchMenu } from './SearchMenu';
 import { localeFor, type Locale } from './locale';
 import './vendor/magpie-ui.css';
 import './style.css';
@@ -66,6 +68,8 @@ let language: Locale = 'zh-Hans';
 const tr = (zh: string, en: string) => (language === 'en' ? en : zh);
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const sameRef = (a: string | null | undefined, b: string | null | undefined) =>
+  Boolean(a && b && normalize(a) === normalize(b));
 const normalize = (id: string) =>
   id.trim().toLowerCase().replace(/[._]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
 
@@ -192,34 +196,36 @@ function Uptime({
   );
 }
 
-function Switch({
+function Toggle({
   on,
   label,
+  hint,
   disabled,
   onChange,
 }: {
   on: boolean;
   label: string;
+  hint: string;
   disabled?: boolean;
   onChange: (next: boolean) => void;
 }) {
   return (
-    <label className="switch-field">
-      <button
-        type="button"
-        className={`lib-switch ${on ? 'on' : ''}`}
-        role="switch"
-        aria-checked={on}
-        aria-label={label}
-        disabled={disabled}
-        onClick={() => onChange(!on)}
-      >
-        <i />
-      </button>
-      <span>{label}</span>
-    </label>
+    <button
+      type="button"
+      className={`ctl toggle ${on ? 'on' : ''}`}
+      aria-pressed={on}
+      title={hint}
+      disabled={disabled}
+      onClick={() => onChange(!on)}
+    >
+      <i aria-hidden="true">{on && <Check size={10} weight="bold" />}</i>
+      {label}
+    </button>
   );
 }
+
+const percentText = (value: number | null | undefined) =>
+  typeof value === 'number' ? ` ${Math.round(value * 100)}%` : '';
 
 type Row = ModelView & { providerName: string; providerOff: boolean };
 type View = 'provider' | 'claimed' | 'fingerprint';
@@ -790,7 +796,8 @@ function GroupCard({
           </span>
         </button>
         <button
-          className="text group-check"
+          type="button"
+          className="ctl group-check"
           disabled={!enabled || !checkable.length || pending.has(`check:${group.key}`)}
           title={tr(
             '检测这一组里所有能判定的线路',
@@ -914,6 +921,9 @@ function ModelRow({
               {check.prediction && !check.ok
                 ? tr(`，指向 ${check.prediction}`, `, looks like ${check.prediction}`)
                 : ''}
+              {check.expected && !sameRef(check.expected, row.claims)
+                ? tr(`（当时按 ${check.expected} 判定）`, ` (judged against ${check.expected})`)
+                : ''}
             </span>
           )}
         </div>
@@ -944,65 +954,80 @@ function ModelRow({
         )}
       </div>
       <div className="model-controls">
-        <div className="fingerprint-pick">
-          <span>{tr('匹配指纹', 'Fingerprint')}</span>
-          <AppMenu
-            label={tr('匹配指纹', 'Fingerprint')}
-            value={row.settings.expected || ''}
-            options={fingerprintOptions}
-            disabled={!enabled || configuring || !references.length}
-            onChange={(value) => onConfigure(row.line, { expected: value || null })}
-          />
-        </div>
-        <Switch
+        <SearchMenu
+          label={tr('匹配指纹', 'Fingerprint')}
+          value={row.settings.expected || ''}
+          options={fingerprintOptions}
+          pinned={1}
+          placeholder={tr('搜索参考模型', 'Search references')}
+          empty={tr('没有匹配的参考模型', 'No reference matches')}
+          disabled={!enabled || configuring || !references.length}
+          onChange={(value) => onConfigure(row.line, { expected: value || null })}
+        />
+        <Toggle
           on={row.settings.always}
           label={tr('常态监测', 'Always watch')}
+          hint={tr(
+            '没在使用时也按周期检测这条线路',
+            'Check the line on schedule even when it is not in use',
+          )}
           disabled={!enabled || configuring}
           onChange={(always) => onConfigure(row.line, { always })}
         />
-        <Switch
+        <Toggle
           on={row.settings.enforce}
-          label={tr('不符即隔离', 'Quarantine on mismatch')}
+          label={tr('不符即隔离', 'Quarantine')}
+          hint={tr(
+            '指纹不符时把它从 provider 的模型范围里移除；关掉则只通知',
+            'Take the model out of the provider on a mismatch; off only notifies',
+          )}
           disabled={!enabled || configuring}
           onChange={(enforce) => onConfigure(row.line, { enforce })}
         />
-        <div className="model-actions">
+        <span className="ctl-gap" />
+        {row.incident && (
           <button
-            className="text primary"
-            disabled={
-              !enabled ||
-              !row.judgeable ||
-              row.checking ||
-              row.queued ||
-              pending.has(`check:${row.line}`)
-            }
-            onClick={() => onCheck([row.line])}
+            type="button"
+            className="ctl"
+            disabled={pending.has(`release:${row.line}`)}
+            onClick={() => onRelease(row.line)}
           >
-            {row.checking
-              ? tr('检测中…', 'Checking…')
-              : row.queued
-                ? tr('排队中', 'Queued')
-                : tr('检测', 'Check')}
+            {tr('解除隔离', 'Release')}
           </button>
-          {row.incident && (
-            <button
-              className="text"
-              disabled={pending.has(`release:${row.line}`)}
-              onClick={() => onRelease(row.line)}
-            >
-              {tr('解除隔离', 'Release')}
-            </button>
+        )}
+        <button
+          type="button"
+          className="ctl primary"
+          disabled={
+            !enabled ||
+            !row.judgeable ||
+            row.checking ||
+            row.queued ||
+            pending.has(`check:${row.line}`)
+          }
+          onClick={() => onCheck([row.line])}
+        >
+          {row.checking || row.queued ? (
+            <CircleNotch size={12} className="spin" />
+          ) : (
+            <Play size={11} weight="fill" />
           )}
-          <button
-            className={`icon icon-button ${history ? 'on' : ''}`}
-            aria-expanded={history}
-            aria-label={tr('检测历史', 'Check history')}
-            title={tr('检测历史', 'Check history')}
-            onClick={() => setHistory(!history)}
-          >
-            <ClockCounterClockwise size={14} />
-          </button>
-        </div>
+          {row.checking
+            ? tr('检测中', 'Checking')
+            : row.queued
+              ? tr('排队中', 'Queued')
+              : tr('检测', 'Check')}
+        </button>
+        <button
+          type="button"
+          className={`ctl square ${history ? 'on' : ''}`}
+          aria-expanded={history}
+          aria-label={tr('检测历史', 'Check history')}
+          title={tr('检测历史', 'Check history')}
+          onClick={() => setHistory(!history)}
+        >
+          <ClockCounterClockwise size={14} />
+        </button>
       </div>
       {history && (
         <div className="model-history">
@@ -1038,7 +1063,25 @@ function CheckList({ checks, showLine }: { checks: LineCheck[]; showLine?: boole
                 {decisionLabel(check)}
               </Badge>
             </td>
-            <td>{check.prediction || '—'}</td>
+            <td className="prediction">
+              <span>
+                {check.prediction || '—'}
+                {check.prediction ? percentText(check.probability) : ''}
+              </span>
+              {check.candidates && check.candidates.length > 1 && (
+                <small
+                  title={check.candidates
+                    .map((item) => `${item.model}${percentText(item.probability)}`)
+                    .join('\n')}
+                >
+                  {tr('其次', 'then')} {check.candidates[1].model}
+                  {percentText(check.candidates[1].probability)}
+                </small>
+              )}
+            </td>
+            <td className="expected">
+              {check.expected ? tr(`按 ${check.expected} 判定`, `vs ${check.expected}`) : ''}
+            </td>
             <td>
               {tr(`${check.samples} 个样本`, `${check.samples} samples`)}
               {check.durationMs ? ` · ${(check.durationMs / 1000).toFixed(1)}s` : ''}

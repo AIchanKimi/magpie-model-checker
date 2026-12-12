@@ -154,11 +154,11 @@ offline scoring.
 Under the data directory, `monitor/` holds the plugin's own state, written
 atomically with owner-only permissions:
 
-| File             | Contents                                                                                            |
-| ---------------- | --------------------------------------------------------------------------------------------------- |
-| `incidents.json` | Active quarantines with the allow lists to restore, and the last 100 released ones                  |
-| `settings.json`  | Per line: hand-picked fingerprint, always watch, quarantine on mismatch, and the first verdict time |
-| `checks.jsonl`   | Every check, newest last; rotated at 5 MiB. The last 2000 are loaded for history and status strips  |
+| File             | Contents                                                                                                                                                                    |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `incidents.json` | Active quarantines with the allow lists to restore, and the last 100 released ones                                                                                          |
+| `settings.json`  | Per line: hand-picked fingerprint, always watch, quarantine on mismatch, and the first verdict time                                                                         |
+| `checks.jsonl`   | Every check, newest last, with the fingerprint it was judged against and the top three candidates; rotated at 5 MiB. The last 2000 are loaded for history and status strips |
 
 These are independent of upstream Fingerprint's job files; this plugin has no
 batch jobs. The status strip is derived from `incidents.json` and

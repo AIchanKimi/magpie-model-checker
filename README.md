@@ -87,15 +87,24 @@ Each model row shows:
 - its state: matches, quarantined, mismatch (kept on), check failed, not checked,
   no reference, queued or checking;
 - time to first token, output speed, failure rate and cache hit rate, last use and
-  the last check;
+  the last check. Speed is counted as on Magpie's usage page: output tokens over the
+  decode window, from the first output or reasoning to the end, without the wait
+  before the first token; a reply held back and let go in one burst tells none;
 - the seven-day status strip and uptime;
 - settings on the right:
   - **Fingerprint**: _Auto_ strips tier or date suffixes from the model name and looks
-    it up in the reference bank; pick any reference model by hand instead;
+    it up in the reference bank; type to filter and pick any reference model by hand
+    instead. A change rechecks the line against the new fingerprint at once;
   - **Always watch**: recheck on schedule even when no agent uses it;
   - **Quarantine on mismatch**: off means a mismatch only notifies and Magpie is not
     changed;
-- **Check**, **Release** and the line's check history.
+- **Check**, **Release** and the line's check history. Each check records the
+  fingerprint it was judged against, the prediction's probability and the
+  runner-up, so jitter between close versions shows (such as
+  `deepseek-v4.1-flash` and `deepseek-v4.1-flash-1017`).
+
+Decision-only providers, the ones Magpie uses internally to judge routing and that
+have no conversation endpoint, are not agent lines and are left off the page.
 
 **Check all** on a group header queues every line in it that has a reference.
 

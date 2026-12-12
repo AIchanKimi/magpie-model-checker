@@ -1,8 +1,60 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import type { KeyboardEvent } from 'react';
+import type { KeyboardEvent, RefObject } from 'react';
 import { createPortal } from 'react-dom';
 
 export type AppMenuOption = { value: string; label: string };
+
+type Placement = { top: number; left: number; width: number; maxHeight: number };
+
+/** Keeps a fixed popover beside its trigger, flipping above it when there is no room below. */
+export function usePlacement(
+  open: boolean,
+  anchor: RefObject<HTMLElement | null>,
+  popover: RefObject<HTMLElement | null>,
+  contentKey: unknown,
+  minWidth = 170,
+) {
+  const [position, setPosition] = useState<Placement | null>(null);
+  useLayoutEffect(() => {
+    if (!open) {
+      setPosition(null);
+      return;
+    }
+    const place = () => {
+      if (!anchor.current || !popover.current) return;
+      const rect = anchor.current.getBoundingClientRect();
+      const margin = 8;
+      const gap = 4;
+      const width = Math.min(
+        Math.max(rect.width, minWidth),
+        Math.max(0, window.innerWidth - margin * 2),
+      );
+      const below = Math.max(0, window.innerHeight - rect.bottom - gap - margin);
+      const above = Math.max(0, rect.top - gap - margin);
+      const desired = Math.min(320, popover.current.scrollHeight + 2);
+      const upward = below < desired && above > below;
+      const maxHeight = Math.min(320, upward ? above : below);
+      const height = Math.min(desired, maxHeight);
+      setPosition({
+        top: upward ? rect.top - gap - height : rect.bottom + gap,
+        left: Math.max(margin, Math.min(rect.left, window.innerWidth - margin - width)),
+        width,
+        maxHeight,
+      });
+    };
+    place();
+    window.addEventListener('resize', place);
+    const onScroll = (event: Event) => {
+      if (!popover.current?.contains(event.target as Node)) place();
+    };
+    window.addEventListener('scroll', onScroll, true);
+    return () => {
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', onScroll, true);
+    };
+  }, [open, contentKey, minWidth]);
+  return position;
+}
 
 type AppMenuProps = {
   label: string;
@@ -21,12 +73,6 @@ export function AppMenu({ label, value, options, onChange, disabled = false }: A
   const list = useRef<HTMLDivElement>(null);
   const keyboardNavigation = useRef(true);
   const [open, setOpen] = useState(false);
-  const [position, setPosition] = useState<{
-    top: number;
-    left: number;
-    width: number;
-    maxHeight: number;
-  } | null>(null);
   const selected = Math.max(
     0,
     options.findIndex((option) => option.value === value),
@@ -34,41 +80,7 @@ export function AppMenu({ label, value, options, onChange, disabled = false }: A
   const [active, setActive] = useState(selected);
 
   useEffect(() => setActive(selected), [selected]);
-  useLayoutEffect(() => {
-    if (!open) return;
-    const place = () => {
-      if (!button.current || !list.current) return;
-      const rect = button.current.getBoundingClientRect();
-      const margin = 8;
-      const gap = 4;
-      const width = Math.min(
-        Math.max(rect.width, 170),
-        Math.max(0, window.innerWidth - margin * 2),
-      );
-      const below = Math.max(0, window.innerHeight - rect.bottom - gap - margin);
-      const above = Math.max(0, rect.top - gap - margin);
-      const desired = Math.min(280, list.current.scrollHeight + 2);
-      const upward = below < desired && above > below;
-      const maxHeight = Math.min(280, upward ? above : below);
-      const height = Math.min(desired, maxHeight);
-      setPosition({
-        top: upward ? rect.top - gap - height : rect.bottom + gap,
-        left: Math.max(margin, Math.min(rect.left, window.innerWidth - margin - width)),
-        width,
-        maxHeight,
-      });
-    };
-    place();
-    window.addEventListener('resize', place);
-    const onScroll = (event: Event) => {
-      if (event.target !== list.current) place();
-    };
-    window.addEventListener('scroll', onScroll, true);
-    return () => {
-      window.removeEventListener('resize', place);
-      window.removeEventListener('scroll', onScroll, true);
-    };
-  }, [open, options.length]);
+  const position = usePlacement(open, button, list, options.length);
   useEffect(() => {
     if (open) list.current?.focus();
   }, [open]);
