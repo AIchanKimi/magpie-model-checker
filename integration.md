@@ -3,11 +3,11 @@
 ## Plugin contract
 
 The package is a Magpie page plugin. Its manifest declares `page.file` as
-`page/index.html`, a local service on port `4388` (configurable through the
-`port` option), and one provider-menu action named `fingerprint`. Magpie sends
-the action as `{ id, provider: { id, name } }` to the page frame. The page boot
-document captures this event before navigating to the service, so the selected
-provider is preserved across the service navigation.
+`page/index.html`, a local service on port `47388` (configurable through the
+`port` option), and one provider-menu action, **Check lines** (id
+`fingerprint`). Magpie sends the action as `{ id, provider: { id, name } }` to
+the page frame. The page boot document captures this event before navigating to
+the service, so the lines page opens with that provider expanded.
 
 A current Magpie release with `page.service` support is required. The service is bound to loopback. In a
 desktop window it is reached at `http://127.0.0.1:<port>`; in `magpie web`,
@@ -36,7 +36,7 @@ page loading errors to identify its cause.
 
 If the launcher scripts cannot load at all, static HTML attempts to open the
 default loopback service after six seconds and also shows a manual recovery
-link. This path cannot read plugin options: change `4388` in the link if you
+link. This path cannot read plugin options: change `47388` in the link if you
 configured another port. When `boot.js` does load, it cancels this static
 navigation before waiting for the bridge, so a slow handshake cannot override
 a custom port or Magpie's remote service URL.
@@ -50,32 +50,30 @@ styles and a small selection of Magpie's list, group and segmented-control CSS.
 It adds no sidebar or duplicate application header inside the plugin frame.
 Standalone mode keeps its own theme and language controls.
 
+The settings dialog reads and writes the plugin options through the bridge's
+`magpie.options.get` and `magpie.options.set`. Magpie restarts the service after
+a write; the boot document passes its own URL to the service page as
+`launcher`, and the page returns there so the restarted service is reached on its
+new port. Opened outside Magpie, the dialog shows the options but cannot save
+them.
+
 The iframe remains isolated: the bridge exchanges messages with its parent;
 it does not access the parent DOM or load private host scripts. The pinned
 upstream revision is documented in `THIRD_PARTY_NOTICES.md`.
 
 ## Gateway reads
 
-The service reads `GET /v1/models` for the text model catalog and
-`GET /v1/magpie/quotas?kept=1` for cached subscription account labels. The
-`kept=1` form does not ask vendors for a fresh quota reading. Account rows are
-projected to provider, user id, and display name (the account's alias, else
-its user) only; upstream credentials, balances, and raw quota records are never
-sent to the browser.
-
-Gateway authentication uses `Authorization: Bearer <key>` when an API key is
-configured. Loopback Magpie normally needs no key. A remote gateway must be
-shared and requires its enabled gateway key. `X-Magpie-Account` can pin a
-gateway request to one account id or signed-in user, but is only meaningful to
-Magpie and is never forwarded upstream. A header value is ASCII, so a user that
-isn't (`北冥`) is sent percent-encoded (`encodeURIComponent`), which Magpie
-v0.1.2658 and later read back; an ASCII user is sent as it is.
+The service reads `GET /v1/models` to learn each line's native endpoints, so a
+probe uses Responses, Chat Completions or Messages as the line supports.
+Gateway authentication uses `Authorization: Bearer <key>` with the `apiKey`
+option. Loopback Magpie normally needs no key; a remote gateway must be shared
+and requires its enabled gateway key.
 
 ## Line monitoring and the management API
 
-The monitor is disabled until a gateway key with `Admin` is supplied as
-`MAGPIE_FINGERPRINT_ADMIN_KEY`. Create one on the Magpie host, then grant it
-loopback management:
+The monitor is disabled until a gateway key with `Admin` is supplied as the
+`adminKey` option (or `MAGPIE_FINGERPRINT_ADMIN_KEY` for a standalone run).
+Create one on the Magpie host, then grant it loopback management:
 
 ```sh
 magpie gateway-key add model-checker
@@ -90,7 +88,8 @@ The monitor reads the gateway's own `usage.jsonl` rather than polling every
 provider. `MAGPIE_FINGERPRINT_USAGE` overrides the default
 `~/.config/magpie/usage.jsonl`. Rows whose `session` starts with `mc-` are the
 plugin's probes and are excluded from the baseline. Only lines seen in the recent
-window are candidates; there is no global sweep of every configured model.
+window, plus lines set to always watch, are candidates; there is no global sweep
+of every configured model.
 
 Four management calls are used:
 
@@ -126,146 +125,77 @@ route check is skipped, and the fingerprint verdict alone decides. The
 fingerprint verdict is the only enforcement trigger; latency, throughput and
 failure rate only schedule a check.
 
-## Custom request headers
-
-Under **Run settings → Advanced settings**, enter one `Name: value` per line.
-For example:
-
-```text
-User-Agent: my-client/1.0
-X-Client-Name: fingerprint
-```
-
-These headers apply to every sample in that batch, across Chat Completions,
-Responses and Messages. They are not sent to the model catalog, account reads,
-route metadata or reference downloads. Only header names are recorded in job
-history and exports; values remain in memory for the run and are not saved by
-the page. A later batch without custom headers uses the normal defaults.
-
-For API-key providers, Magpie normally forwards the client's `User-Agent`.
-Provider/model fixed headers or the provider's Magpie User-Agent setting can
-override it. To explicitly forward a header, add its name to that provider's
-`passHeaders` setting in Magpie; other custom headers such as `X-Client-Name`
-require this list. Passed-through headers take precedence over fixed
-provider/model headers. Subscription-account integrations may supply their own
-headers instead. The plugin does not change provider settings.
-
-Authentication, routing and transport headers remain managed by Magpie:
-`Authorization`, `X-API-Key`, cookies, `Host`, `Content-*`, `Proxy-*`, `Sec-*`,
-`X-Magpie-*` and connection-framing headers cannot be overridden here.
-Use at most 24 headers and 8 KiB total, with printable ASCII values of at most
-2048 characters each; duplicate names are rejected case-insensitively.
-
-### Client identity presets
-
-The preset menu fills the same editable header field. Selecting a preset replaces
-its contents; editing the text returns the menu to **Custom**. Successful batch
-submission clears both. The page also lists the exact header names to put in
-the target Magpie provider's `passHeaders` setting, including `User-Agent` when
-you need to override a fixed provider/model UA. Presets do not change the
-selected API protocol or provider configuration, and loading them makes no
-network request.
-
-The following snapshots were checked on **2026-11-17**. Codex and OpenCode use
-the product/version prefix of their real UA, omitting machine, terminal and
-SDK-generated suffixes.
-
-| Preset                 | Snapshot | Prefilled headers                                                                                         | Evidence and scope                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| ---------------------- | -------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Codex CLI              | 0.169.0  | `User-Agent: codex_cli_rs/0.169.0`; `originator: codex_cli_rs`                                            | [Released client defaults and UA](https://github.com/openai/codex/blob/d32063f96c2dff1dc96af839b3952abb6acfeda4/codex-rs/login/src/auth/default_client.rs#L152-L175), release `rust-v0.169.0`. There is no separate stable `version` header.                                                                                                                                                                                                           |
-| Claude Code (headless) | 2.1.326  | `User-Agent: claude-cli/2.1.326 (external, sdk-cli)`; `x-app: cli`                                        | Observed from the [official 2.1.326 binary package](https://registry.npmjs.org/@anthropic-ai/claude-code-darwin-arm64/2.1.326), running `-p` against an isolated localhost Messages stub with a dummy key. This is the headless entry point.                                                                                                                                                                                                           |
-| OpenCode               | 1.19.6   | `User-Agent: opencode/1.19.6`; `originator: opencode`                                                     | [Released OpenAI-provider hook](https://github.com/anomalyco/opencode/blob/f4e363c8295fa90a03dddc451882fffe8fbce357/packages/opencode/src/plugin/openai/codex.ts#L559-L568). Other providers have the UA but do not universally set `originator`.                                                                                                                                                                                                      |
-| Cline                  | 4.1.26   | `User-Agent: Cline/4.1.26`; `HTTP-Referer: https://cline.bot`; `X-Title: Cline`                           | [First-party provider header builder](https://github.com/cline/cline/blob/4cdfb19a5e897b9e75827cbb4f280f322e27e44a/sdk/packages/llms/src/providers/request-headers.ts#L78-L101), with the [VS Code host version](https://github.com/cline/cline/blob/4cdfb19a5e897b9e75827cbb4f280f322e27e44a/apps/vscode/src/sdk/cline-session-factory.ts#L177-L185). This profile is for Cline's own API; its direct OpenRouter path does not add this identity set. |
-| Roo Code               | 3.53.0   | `User-Agent: RooCode/3.53.0`; `HTTP-Referer: https://github.com/RooVetGit/Roo-Cline`; `X-Title: Roo Code` | [Header constants](https://github.com/RooCodeInc/Roo-Code/blob/b867ec9145750d0ae1ff7f02d35406e9bf2a0b16/src/api/providers/constants.ts#L3-L7), used by its [OpenRouter handler](https://github.com/RooCodeInc/Roo-Code/blob/b867ec9145750d0ae1ff7f02d35406e9bf2a0b16/src/api/providers/openrouter.ts#L151-L155).                                                                                                                                       |
-
-Session/thread/request IDs, account fields, SDK runtime claims and protocol
-capability flags are excluded. In particular, Claude Code's `anthropic-beta`
-set depends on its entry point and capabilities; its API version and SDK headers
-are not client-identity presets. See Anthropic's [gateway protocol](https://code.claude.com/docs/en/llm-gateway-protocol).
-
-Gemini CLI was also checked. Its [native UA](https://github.com/google-gemini/gemini-cli/blob/4fa64e71b9b4e1bb65a86cc2863574f561b82340/packages/core/src/core/contentGenerator.ts#L242-L283)
-contains version, model, platform and surface data; its SDK supplies
-`x-goog-api-client`. Its native GenAI/Vertex/Code Assist transport is outside
-this plugin's three supported protocols, so it is not offered as a protocol
-profile.
-
-## Job files
-
-Each batch is saved as `jobs/<id>.json` under the data directory. A pinned
-target keeps `account` (Magpie's id for the account: its user, an email or a
-login, which routing matches and rests it by) and, when the catalog listed it,
-`accountName`, in `config.targets[]` and `results[].target`. When every target
-is pinned to the same account, `config.account` and `config.accountName` name
-it too. Jobs saved before 0.2.2 have none of these fields and load as they were.
+Magpie's provider page shows the models the user ticked. Per-account allow
+lists written through `provider/accountmodels` are not shown there, so a model
+the plugin quarantined still looks ticked in Magpie; requests no longer reach it.
 
 ## Local development
 
 ```sh
-bun run rebuild
+bun run check
 bun start
 ```
 
 The default gateway is `http://127.0.0.1:3425`. Set
 `MAGPIE_FINGERPRINT_GATEWAY` (or `MAGPIE_ADDR`) when Magpie listens elsewhere.
-Set `MAGPIE_FINGERPRINT_API_KEY` only when that gateway requires a key. The
-service port is controlled by `MAGPIE_FINGERPRINT_PORT`; data defaults to
-`~/.config/magpie/fingerprint`.
-
-The standalone illustrative fixture is opt-in:
-
-```sh
-bun src/cli.ts --demo
-```
-
-Demo mode never calls a real gateway or model. Numeric first-release detection
-uses the pinned `lmfpd-sdk` 0.2.0 request/analyze flow; the SDK has no public
-tokenizer API. Each job retains its loaded reference snapshot and records
-`builtAt`; remote data is not version-pinned or verified against a locally
-pinned hash. Jobs use three common challenges per batch, bounded concurrency,
-and explicit cancellation/limits.
-The detector reports model-family evidence, not identity authentication.
+The service port is controlled by `MAGPIE_FINGERPRINT_PORT` (default `47388`);
+data defaults to `~/.config/magpie/fingerprint`. Detection uses the pinned
+`lmfpd-sdk` 0.2.0 request/analyze flow. The detector reports model-family
+evidence, not identity authentication.
 
 ## Options and persistence
 
-Plugin options accept `port`, `gateway`, `apiKey`, `dataDir`, and `bankSource`.
-Keep the API key in the service environment when possible. `MAGPIE_FINGERPRINT_DATA_DIR`
-overrides persistence; `MAGPIE_FINGERPRINT_BANK_SOURCE` can point to a local bank
-directory for fully offline scoring. Each batch retains its loaded detector instance.
+Plugin options accept `apiKey`, `adminKey` and `port`, plus `gateway`,
+`dataDir` and `bankSource`. An empty `port` falls back to `47388`.
+`MAGPIE_FINGERPRINT_DATA_DIR` overrides persistence;
+`MAGPIE_FINGERPRINT_BANK_SOURCE` can point to a local bank directory for fully
+offline scoring.
 
-When the page opens, it requests `POST /api/bank/check`. The service compares
+Under the data directory, `monitor/` holds the plugin's own state, written
+atomically with owner-only permissions:
+
+| File             | Contents                                                                                            |
+| ---------------- | --------------------------------------------------------------------------------------------------- |
+| `incidents.json` | Active quarantines with the allow lists to restore, and the last 100 released ones                  |
+| `settings.json`  | Per line: hand-picked fingerprint, always watch, quarantine on mismatch, and the first verdict time |
+| `checks.jsonl`   | Every check, newest last; rotated at 5 MiB. The last 2000 are loaded for history and status strips  |
+
+These are independent of upstream Fingerprint's job files; this plugin has no
+batch jobs. The status strip is derived from `incidents.json` and
+`checks.jsonl`, so a quarantine older than the last 100 releases no longer shows.
+
+The page talks to the service with a bearer token injected into its boot
+document:
+
+| Endpoint                       | Purpose                                                                       |
+| ------------------------------ | ----------------------------------------------------------------------------- |
+| `GET /api/overview`            | Providers, models, states, settings, status strips, recent checks, bank state |
+| `POST /api/lines/check`        | Queue `{ line }` or `{ lines: [] }`; answers `{ queued }` at once             |
+| `POST /api/lines/config`       | `{ line, expected?, always?, enforce? }`; `expected` must be in the bank      |
+| `POST /api/lines/unquarantine` | `{ line }`: restore the saved allow lists                                     |
+| `POST /api/bank/check`         | Check the reference bank for an update now                                    |
+| `GET /api/lines`               | The monitor's raw snapshot                                                    |
+
+The service checks the reference bank at start and every 24 hours. It compares
 the cached detector SHA-256 with `bundle.json` and downloads the new snapshot
-when they differ. The service checks the downloaded detector against the
-manifest hash before replacing the cache and skips snapshots older than the
-active one. While the page stays open, it repeats this check every 24 hours.
-A manual check uses `POST /api/bank/check?force=1`. The check is
-single-flight and throttled to once per 24 hours per service process, with a
-15-minute retry after a failure. The service loads a usable cached snapshot
-before checking remotely and keeps it active if the update fails. A valid `POST /api/jobs` also loads
-data when the service has not loaded a snapshot yet.
+when they differ, verifies the download against the manifest hash before
+replacing the cache, and skips snapshots older than the active one. The check is
+single-flight, with a 15-minute retry after a failure. A usable cached snapshot
+stays active if the update fails; the monitor reloads the bank after an update.
 
 The default sources are `https://lm.ikale.io/data/` and, as fallback,
 `https://cdn.jsdmirror.com/npm/lmfpd-data@latest/`. Checks request only each
 source's `bundle.json`; changed data is fetched through the pinned SDK. These
 hosts see the client IP but receive no provider credentials, model ids,
-prompts or replies. A custom HTTP(S) `bankSource` replaces these defaults. A
-local `bankSource` is read from disk on open and can be reloaded from the page. The
-bundled SDK's own stale-while-revalidate setting stays disabled so update
-checks and detector replacement use one coordinated path.
+prompts or replies. A custom HTTP(S) `bankSource` replaces these defaults.
 
-Jobs are stored as atomic JSON files with owner-only permissions. The current limit
-is 200 batches, 24 targets per batch, three concurrent targets and three concurrent
-samples per target. The batch deadline is 10–900 seconds. Restarted unfinished jobs
-become `interrupted`; already received raw replies remain available.
-
-The SDK's `requestSample` does not accept a transport or external abort signal.
-A second loopback-only listener provides one-shot, authenticated, job-bound sample
-URLs. It forwards only the prescribed model/protocol to the configured gateway,
-adds session/account headers, records provenance, and binds upstream fetches to
-the job controller. It cannot be reached through the page service proxy.
+The SDK's `requestSample` does not accept a transport. A second loopback-only
+listener issues an authenticated probe ticket per check, valid for its three
+samples, forwards only the prescribed model/protocol to the gateway, and records
+the route headers Magpie returns. It cannot be reached through the page service
+proxy.
 
 The page's relative asset/API URLs also work under Magpie's remote proxy prefix.
-Exports provide JSON text and clipboard/manual-copy fallback because Magpie's
-iframe sandbox can block downloads. Standalone browser users can download a file.
 
 ## Multiple Magpie hosts
 
@@ -274,10 +204,5 @@ configuration match. The remaining host takes over if the owner exits. Different
 configurations or unrelated applications on the port are rejected. The public
 health digest uses HMAC-SHA256 with an owner-only, random per-install key; the
 gateway API key still participates in matching. If the install cannot persist
-that key, processes refuse to share a listener. After upgrading, turn Fingerprint
-off and back on once to release an older listener.
-
-For OpenAI-compatible chat streams, a clean EOF after an explicit `stop` is
-normalized with `[DONE]` when the gateway omitted that sentinel. The raw response
-text is unchanged, and provenance records `streamNormalization: chat-done-after-stop`.
-Incomplete finishes, errors, and disconnected streams are never repaired.
+that key, processes refuse to share a listener. After upgrading, turn Model
+Checker off and back on once to release an older listener.
