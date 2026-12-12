@@ -46,7 +46,7 @@
       "file": "page/index.html",
       "icon": "page/icon.svg",
       "service": {
-        "port": 4388,
+        "port": 47388,
         "option": "port"
       }
     },
@@ -54,17 +54,19 @@
       {
         "id": "fingerprint",
         "menu": "provider",
-        "title": "Fingerprint",
+        "title": "Check lines",
         "titles": {
-          "zh": "检测指纹",
-          "zh-TW": "檢測指紋",
-          "ja": "指紋を検査",
-          "de": "Fingerabdruck prüfen"
+          "zh": "检查线路",
+          "zh-TW": "檢查線路",
+          "ja": "回線をチェック",
+          "de": "Leitungen prüfen"
         }
       }
     ],
     "options": {
-      "port": 4388
+      "port": 47388,
+      "apiKey": "",
+      "adminKey": ""
     },
     "permissions": []
   },

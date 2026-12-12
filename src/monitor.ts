@@ -2,7 +2,7 @@ import { appendFile, mkdir, readFile, rename, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Api, Detector } from '../vendor/lmfpd-sdk/index.js';
 import { Gateway } from './gateway';
-import { HealthMonitor } from './health';
+import { HealthMonitor, type LineHealth } from './health';
 import { IncidentStore, type CheckAttempt, type Incident } from './incidents';
 import {
   groupIndex,
@@ -17,17 +17,34 @@ import {
   splitLine,
   type AllowSnapshot,
 } from './lines';
+import { LineSettings, type LineSetting } from './line-settings';
 import { MagpieAdmin, type AdminGroup, type AdminProvider } from './magpie-admin';
 import { notify as desktopNotify } from './notify';
 import { fingerprint, ProbeTransport, type ProbeResult } from './probe';
 import { readBankManifest } from './reference-bank';
 import { UsageTail, type UsageRow } from './usage-tail';
-import type { LineCheck, LineView, MonitorSnapshot } from './monitor-types';
+import { mergeSlots, type SlotState, type UptimeSlot } from './monitor-types';
+import type {
+  LineCheck,
+  LineView,
+  ModelView,
+  MonitorSnapshot,
+  Overview,
+  ProviderView,
+  ReferenceModel,
+} from './monitor-types';
 
 export type { LineCheck, LineView, MonitorSnapshot } from './monitor-types';
 
 const APIS: Api[] = ['responses', 'chat_completions', 'messages'];
 const CHECK_LOG_MAX = 5 * 1024 * 1024;
+const UPTIME_WINDOW_MS = 7 * 24 * 3_600_000;
+const SLOT_MS = 2 * 3_600_000;
+/** Slots start on Shanghai's 00:00, 04:00, 08:00 … whatever the host's zone. */
+const SLOT_OFFSET_MS = 8 * 3_600_000;
+const SLOT_COUNT = UPTIME_WINDOW_MS / SLOT_MS;
+const CHECKS_KEPT = 2000;
+const PROVIDER_CACHE_MS = 15_000;
 
 export interface MonitorOptions {
   gateway: string;
@@ -35,7 +52,6 @@ export interface MonitorOptions {
   adminKey: string;
   dataDir: string;
   usagePath: string;
-  demo?: boolean;
   activeWindowMs?: number;
   periodicMs?: number;
   anomalyCooldownMs?: number;
@@ -49,6 +65,11 @@ export interface MonitorOptions {
 interface MonitorDeps {
   detector: () => Promise<Detector | undefined>;
 }
+
+/** Checks that reached a verdict; probes that failed to run say nothing about the line. */
+const NON_VERDICTS = new Set(['error', 'busy', 'unknown_model', 'queued']);
+export const countsForUptime = (check: Pick<LineCheck, 'decision'>) =>
+  !NON_VERDICTS.has(check.decision);
 
 function chooseApi(endpoints: string[]): Api {
   const values = (endpoints || []).map((value) => value.toLowerCase());
@@ -86,7 +107,10 @@ export class LineMonitor {
   private lastChecks = new Map<string, LineCheck>();
   private checks: LineCheck[] = [];
   private mismatches = new Map<string, { model: string; served: string; at: number }>();
-  private bankModels = new Set<string>();
+  /** The reference bank by normalized id. */
+  private bankRefs = new Map<string, ReferenceModel>();
+  private settings: LineSettings;
+  private providerCache: { at: number; value: AdminProvider[] } | null = null;
   private bankReady = false;
   private catalogAt = 0;
   private catalog = new Map<string, Api>();
@@ -109,15 +133,14 @@ export class LineMonitor {
     deps: MonitorDeps,
   ) {
     this.detector = deps.detector;
-    this.enabled = !options.demo && Boolean(options.adminKey);
-    this.reason = options.demo
-      ? '示例模式不监控真实线路。'
-      : options.adminKey
-        ? ''
-        : '未配置 MAGPIE_FINGERPRINT_ADMIN_KEY（带 Admin 的网关密钥），监控未启动。';
+    this.enabled = Boolean(options.adminKey);
+    this.reason = options.adminKey
+      ? ''
+      : '未设置 Admin Key（带 Admin 权限的网关密钥），监控未启动。';
     this.notify = options.notify || desktopNotify;
     this.now = options.now || Date.now;
     this.incidents = new IncidentStore(join(options.dataDir, 'monitor'));
+    this.settings = new LineSettings(join(options.dataDir, 'monitor'));
     this.admin = new MagpieAdmin(options.gateway, options.adminKey);
     this.gateway = new Gateway(options.gateway, options.apiKey);
     this.transport = new ProbeTransport({ url: options.gateway, key: options.apiKey });
@@ -150,6 +173,7 @@ export class LineMonitor {
     if (!this.enabled) return;
     await this.incidents.load();
     await mkdir(join(this.options.dataDir, 'monitor'), { recursive: true, mode: 0o700 });
+    await this.settings.load();
     await this.loadChecks();
     await this.loadBank();
   }
@@ -202,12 +226,18 @@ export class LineMonitor {
     }
   }
 
+  /** A new reference snapshot was installed: match lines against it from now on. */
+  async reloadBank() {
+    if (this.enabled) await this.loadBank();
+  }
+
   private async loadBank() {
     try {
       const manifest = await readBankManifest(join(this.options.dataDir, 'reference.bin'));
-      const models = (manifest.models || []).map((model) => normalizeModel(model));
-      this.bankModels = new Set(models);
-      this.bankReady = models.length > 0;
+      this.bankRefs = new Map(
+        manifest.references.map((reference) => [normalizeModel(reference.id), reference]),
+      );
+      this.bankReady = this.bankRefs.size > 0;
     } catch {
       /* Downloaded later; the tick tries again. */
     }
@@ -236,7 +266,7 @@ export class LineMonitor {
     const path = join(this.options.dataDir, 'monitor', 'checks.jsonl');
     try {
       const text = await readFile(path, 'utf8');
-      const lines = text.trim().split('\n').slice(-100);
+      const lines = text.trim().split('\n').slice(-CHECKS_KEPT);
       this.checks = lines
         .map((line) => {
           try {
@@ -247,11 +277,15 @@ export class LineMonitor {
         })
         .filter((item): item is LineCheck => Boolean(item?.line && item?.at))
         .reverse();
-      for (const check of this.checks) {
+      // Oldest first, so each line ends on its latest check and keeps its
+      // schedule across a restart instead of being probed again at once.
+      for (const check of [...this.checks].reverse()) {
+        if (countsForUptime(check)) await this.settings.touch(check.line, check.at);
         this.lastChecks.set(check.line, check);
         const at = Date.parse(check.at);
-        if (Number.isFinite(at))
-          this.probeWindow(check.line, at - (check.durationMs || 0) - 5000, at + 15000);
+        if (!Number.isFinite(at)) continue;
+        this.probeWindow(check.line, at - (check.durationMs || 0) - 5000, at + 15000);
+        this.lastCheckAt.set(check.line, Math.max(this.lastCheckAt.get(check.line) || 0, at));
       }
     } catch {
       /* No checks yet. */
@@ -260,10 +294,11 @@ export class LineMonitor {
 
   private async recordCheck(check: LineCheck) {
     this.lastChecks.set(check.line, check);
+    if (countsForUptime(check)) await this.settings.touch(check.line, check.at).catch(() => {});
     this.checks = [
       check,
       ...this.checks.filter((item) => item.line !== check.line || item.at !== check.at),
-    ].slice(0, 100);
+    ].slice(0, CHECKS_KEPT);
     const path = join(this.options.dataDir, 'monitor', 'checks.jsonl');
     const line = JSON.stringify(check) + '\n';
     this.logWrite = this.logWrite
@@ -295,12 +330,19 @@ export class LineMonitor {
     return this.catalog.get(`${provider}/${model}`.toLowerCase()) || 'chat_completions';
   }
 
-  private claims(model: string) {
-    return claimedModel(model, this.bankModels);
+  /** The reference model a line must match: the user's pick, else the one its name claims. */
+  private claims(line: string): string | null {
+    return this.settings.get(line).expected || this.autoClaims(line);
   }
 
-  private judgeable(model: string) {
-    return this.claims(model) !== null;
+  /** The reference model the line's own name points to, tier and date tags taken off. */
+  private autoClaims(line: string): string | null {
+    const auto = claimedModel(splitLine(line)?.model || '', this.bankRefs);
+    return auto ? this.bankRefs.get(auto)?.id || auto : null;
+  }
+
+  private judgeable(line: string) {
+    return this.claims(line) !== null;
   }
 
   private async tick() {
@@ -309,9 +351,11 @@ export class LineMonitor {
     const now = this.now();
     for (const incident of this.incidents.listActive())
       if (Date.parse(incident.retryAt) <= now) this.enqueue(incident.line);
-    for (const line of this.health.activeLines(now, this.activeWindowMs)) {
+    const lines = new Set(this.health.activeLines(now, this.activeWindowMs));
+    for (const [line, setting] of this.settings.entries()) if (setting.always) lines.add(line);
+    for (const line of lines) {
       if (this.incidents.isQuarantined(line)) continue;
-      if (!this.judgeable(splitLine(line)?.model || '')) continue;
+      if (!this.judgeable(line)) continue;
       const last = this.lastCheckAt.get(line) || 0;
       const mismatch = this.mismatches.get(line);
       const anomaly =
@@ -383,7 +427,7 @@ export class LineMonitor {
         durationMs: 0,
         error: '线路格式无效',
       };
-    if (!this.judgeable(parts.model)) {
+    if (!this.judgeable(line)) {
       await bump();
       return {
         at: now,
@@ -433,7 +477,7 @@ export class LineMonitor {
           provider: parts.provider,
           model: parts.model,
           api,
-          claims: this.claims(parts.model) || undefined,
+          claims: this.claims(line) || undefined,
         },
         AbortSignal.timeout(180_000),
       );
@@ -468,7 +512,12 @@ export class LineMonitor {
           void this.notify('线路已恢复', `${line} 复测通过，已恢复原来的模型范围。`);
         }
       } else if (result.decision !== 'error') {
-        await this.quarantine(line, check, incident, lifted);
+        if (!incident && this.settings.get(line).enforce === false)
+          void this.notify(
+            '模型指纹不符（未隔离）',
+            `${line}：${this.reasonText(check, undefined, false)}`,
+          );
+        else await this.quarantine(line, check, incident, lifted);
       } else if (incident) {
         // A failed probe is not a verdict: keep the line as it was and retry.
         await this.requarantine(incident, check);
@@ -482,6 +531,7 @@ export class LineMonitor {
         });
     } finally {
       if (probeSpan) probeSpan.to = this.now() + 15000;
+      this.providerCache = null;
       this.checking.delete(line);
       await this.recordCheck(check);
     }
@@ -732,69 +782,36 @@ export class LineMonitor {
       }
     }
     const released = await this.incidents.release(line);
+    this.providerCache = null;
     if (released) void this.notify('线路已手动恢复', `${line} 已解除隔离。`);
     return { ok: true, incident: released };
   }
 
-  snapshot(): MonitorSnapshot {
-    const now = this.now();
-    const views: LineView[] = this.health.snapshot(now).map((health) => {
-      const incident = this.incidents.get(health.line);
-      const mismatch = this.mismatches.get(health.line);
-      return {
-        line: health.line,
-        provider: health.provider,
-        model: health.model,
-        active: health.lastSeen >= now - this.activeWindowMs,
-        judgeable: this.judgeable(health.model),
-        claims: this.claims(health.model),
-        lastSeen: health.lastSeen ? new Date(health.lastSeen).toISOString() : null,
-        lastStatus: health.lastStatus,
-        ttftMs: health.ttftMs,
-        speed: health.speed,
-        cacheHitRate: health.cacheHitRate,
-        failureRate: health.failureRate,
-        samples: health.samples,
-        anomaly:
-          this.health.anomalies(health.line, now)[0]?.message ||
-          (mismatch && mismatch.at >= now - this.activeWindowMs
-            ? `实际服务 ${mismatch.served}，不是请求的 ${mismatch.model}`
-            : null),
-        incident: incident
-          ? {
-              kind: incident.kind,
-              reason: incident.reason,
-              detail: incident.detail,
-              createdAt: incident.createdAt,
-              retryAt: incident.retryAt,
-              attempts: incident.attempts.length,
-              decision: incident.decision,
-              prediction: incident.prediction,
-              owned: incident.owned,
-            }
-          : null,
-        check: this.lastChecks.get(health.line) || null,
-      };
-    });
-    // Quarantined lines that the log no longer lists still need a row to release.
-    for (const incident of this.incidents.listActive())
-      if (!views.some((view) => view.line === incident.line))
-        views.push({
-          line: incident.line,
-          provider: incident.provider,
-          model: incident.model,
-          active: false,
-          judgeable: this.judgeable(incident.model),
-          claims: this.claims(incident.model),
-          lastSeen: null,
-          lastStatus: null,
-          ttftMs: null,
-          speed: null,
-          cacheHitRate: null,
-          failureRate: 0,
-          samples: 0,
-          anomaly: null,
-          incident: {
+  private lineView(line: string, health: LineHealth | undefined, now: number): LineView {
+    const parts = splitLine(line)!;
+    const incident = this.incidents.get(line);
+    const mismatch = this.mismatches.get(line);
+    return {
+      line,
+      provider: parts.provider,
+      model: parts.model,
+      active: Boolean(health && health.lastSeen >= now - this.activeWindowMs),
+      judgeable: this.judgeable(line),
+      claims: this.claims(line),
+      lastSeen: health?.lastSeen ? new Date(health.lastSeen).toISOString() : null,
+      lastStatus: health?.lastStatus ?? null,
+      ttftMs: health?.ttftMs ?? null,
+      speed: health?.speed ?? null,
+      cacheHitRate: health?.cacheHitRate ?? null,
+      failureRate: health?.failureRate ?? 0,
+      samples: health?.samples ?? 0,
+      anomaly:
+        (health && this.health.anomalies(line, now)[0]?.message) ||
+        (mismatch && mismatch.at >= now - this.activeWindowMs
+          ? `实际服务 ${mismatch.served}，不是请求的 ${mismatch.model}`
+          : null),
+      incident: incident
+        ? {
             kind: incident.kind,
             reason: incident.reason,
             detail: incident.detail,
@@ -804,9 +821,21 @@ export class LineMonitor {
             decision: incident.decision,
             prediction: incident.prediction,
             owned: incident.owned,
-          },
-          check: this.lastChecks.get(incident.line) || null,
-        });
+          }
+        : null,
+      check: this.lastChecks.get(line) || null,
+    };
+  }
+
+  snapshot(): MonitorSnapshot {
+    const now = this.now();
+    const views: LineView[] = this.health
+      .snapshot(now)
+      .map((health) => this.lineView(health.line, health, now));
+    // Quarantined lines that the log no longer lists still need a row to release.
+    for (const incident of this.incidents.listActive())
+      if (!views.some((view) => view.line === incident.line))
+        views.push(this.lineView(incident.line, undefined, now));
     return {
       enabled: this.enabled,
       ...(this.reason ? { reason: this.reason } : {}),
@@ -820,5 +849,215 @@ export class LineMonitor {
       incidents: this.incidents.listActive(),
       checks: this.checks.slice(0, 50),
     };
+  }
+
+  private quarantineSpans(line: string, now: number): [number, number][] {
+    return [
+      ...this.incidents
+        .listActive()
+        .filter((incident) => incident.line === line)
+        .map((incident) => [Date.parse(incident.createdAt), now] as [number, number]),
+      ...this.incidents
+        .listRecent()
+        .filter((incident) => incident.line === line && incident.restoredAt)
+        .map(
+          (incident) =>
+            [Date.parse(incident.createdAt), Date.parse(incident.restoredAt!)] as [number, number],
+        ),
+    ];
+  }
+
+  private downtime(spans: [number, number][], from: number, to: number) {
+    let down = 0;
+    for (const [start, end] of spans) {
+      const overlap = Math.min(end, to) - Math.max(start, from);
+      if (overlap > 0) down += overlap;
+    }
+    return down;
+  }
+
+  /** Share of the last seven days since the first check that the line was not quarantined. */
+  private uptime(line: string, now: number): number | null {
+    const since = Date.parse(this.settings.get(line).since || '');
+    if (!Number.isFinite(since)) return null;
+    const start = Math.max(now - UPTIME_WINDOW_MS, since);
+    if (now <= start) return null;
+    const down = this.downtime(this.quarantineSpans(line, now), start, now);
+    return Math.max(0, 1 - down / (now - start));
+  }
+
+  /** The last seven days in two-hour slots, oldest first, ending with the current one. */
+  private slots(line: string, now: number): UptimeSlot[] {
+    const since = Date.parse(this.settings.get(line).since || '');
+    const spans = this.quarantineSpans(line, now);
+    const checks = this.checks.filter((check) => check.line === line);
+    const end = Math.floor((now + SLOT_OFFSET_MS) / SLOT_MS) * SLOT_MS - SLOT_OFFSET_MS + SLOT_MS;
+    return Array.from({ length: SLOT_COUNT }, (_, index) => {
+      const from = end - (SLOT_COUNT - index) * SLOT_MS;
+      const to = from + SLOT_MS;
+      const inside = checks.filter((check) => {
+        const at = Date.parse(check.at);
+        return at >= from && at < to;
+      });
+      const start = Math.max(from, Number.isFinite(since) ? since : Infinity);
+      const stop = Math.min(to, now);
+      let state: SlotState = 'none';
+      if (stop > start) {
+        const down = this.downtime(spans, start, stop);
+        state =
+          down * 2 >= stop - start
+            ? 'down'
+            : down > 0 ||
+                inside.some(
+                  (check) => !check.ok && (check.decision === 'error' || countsForUptime(check)),
+                )
+              ? 'degraded'
+              : 'up';
+      }
+      return {
+        from: new Date(from).toISOString(),
+        to: new Date(to).toISOString(),
+        state,
+        checks: inside.length,
+      };
+    });
+  }
+
+  private modelView(
+    line: string,
+    picked: boolean,
+    health: LineHealth | undefined,
+    now: number,
+  ): ModelView {
+    const setting = this.settings.get(line);
+    const view = this.lineView(line, health, now);
+    return {
+      ...view,
+      picked,
+      autoClaims: this.autoClaims(line),
+      expectedSource: setting.expected ? 'manual' : view.claims ? 'auto' : null,
+      settings: {
+        expected: setting.expected || null,
+        always: Boolean(setting.always),
+        enforce: setting.enforce !== false,
+      },
+      uptime: this.uptime(line, now),
+      slots: this.slots(line, now),
+      since: setting.since || null,
+      checks: this.checks.filter((check) => check.line === line).slice(0, 10),
+      queued: this.queued.has(line),
+      checking: this.checking.has(line),
+    };
+  }
+
+  private async cachedProviders() {
+    const now = this.now();
+    if (this.providerCache && now - this.providerCache.at < PROVIDER_CACHE_MS)
+      return this.providerCache.value;
+    const value = await this.admin.providers();
+    this.providerCache = { at: now, value };
+    return value;
+  }
+
+  /** Every provider with the models it offers, and each model's state, settings and history. */
+  async overview(): Promise<Overview> {
+    const now = this.now();
+    const healths = new Map(this.health.snapshot(now).map((health) => [health.line, health]));
+    let admin: AdminProvider[] = [];
+    let providersError: string | undefined;
+    if (this.enabled)
+      try {
+        admin = await this.cachedProviders();
+      } catch (error) {
+        providersError = this.admin.redact(error);
+      }
+    const found = new Map<string, { info?: AdminProvider; lines: Map<string, boolean> }>();
+    const entry = (id: string) => {
+      let item = found.get(id);
+      if (!item) found.set(id, (item = { lines: new Map() }));
+      return item;
+    };
+    for (const provider of admin) {
+      const item = entry(provider.id);
+      item.info = provider;
+      for (const model of provider.models || [])
+        if (model.on) item.lines.set(lineKey(provider.id, model.id), true);
+    }
+    const known = [
+      ...healths.keys(),
+      ...this.incidents.listActive().map((incident) => incident.line),
+      ...this.settings.entries().map(([line]) => line),
+    ];
+    for (const line of known) {
+      const parts = splitLine(line);
+      if (!parts) continue;
+      const item = entry(parts.provider);
+      if (!item.lines.has(line)) item.lines.set(line, false);
+    }
+    const rank = (model: ModelView) =>
+      model.incident ? 0 : model.active ? 1 : model.picked ? 2 : 3;
+    const providers: ProviderView[] = [...found.entries()]
+      .map(([id, item]) => {
+        const models = [...item.lines.entries()]
+          .map(([line, picked]) => this.modelView(line, picked, healths.get(line), now))
+          .sort((a, b) => rank(a) - rank(b) || a.model.localeCompare(b.model));
+        const uptimes = models
+          .map((model) => model.uptime)
+          .filter((value): value is number => value !== null);
+        return {
+          id,
+          name: item.info?.name || id,
+          off: Boolean(item.info?.off),
+          missing: Boolean(this.enabled && !providersError && !item.info),
+          uptime: uptimes.length
+            ? uptimes.reduce((sum, value) => sum + value, 0) / uptimes.length
+            : null,
+          slots: mergeSlots(models.map((model) => model.slots)),
+          models,
+        };
+      })
+      .filter((provider) => provider.models.length);
+    return {
+      enabled: this.enabled,
+      ...(this.reason ? { reason: this.reason } : {}),
+      adminReady: this.admin.enabled,
+      bankReady: this.bankReady,
+      lastTailAt: this.lastTailAt,
+      ...(this.lastTailError ? { lastTailError: this.lastTailError } : {}),
+      ...(providersError ? { providersError } : {}),
+      references: [...this.bankRefs.values()].sort((a, b) => a.id.localeCompare(b.id)),
+      providers,
+      recent: this.checks.slice(0, 30),
+    };
+  }
+
+  /** Saves the user's choices for a line; an expected model must be in the bank. */
+  async configure(
+    line: string,
+    patch: { expected?: string | null; always?: boolean; enforce?: boolean },
+  ) {
+    if (!splitLine(line)) throw new Error('线路格式无效');
+    const next: Partial<LineSetting> = {};
+    if (patch.expected !== undefined) {
+      const expected = patch.expected?.trim() || '';
+      if (expected && !this.bankRefs.has(normalizeModel(expected)))
+        throw new Error(`参考库没有 ${expected}`);
+      next.expected = expected ? this.bankRefs.get(normalizeModel(expected))!.id : undefined;
+    }
+    if (patch.always !== undefined) next.always = Boolean(patch.always);
+    if (patch.enforce !== undefined) next.enforce = Boolean(patch.enforce);
+    return this.settings.set(line, next);
+  }
+
+  /** Queues a check and returns at once; the page follows it through the overview. */
+  request(lines: string[]) {
+    let queued = 0;
+    for (const line of lines)
+      if (splitLine(line) && this.judgeable(line) && !this.checking.has(line)) {
+        this.enqueue(line);
+        queued++;
+      }
+    void this.drain();
+    return { queued };
   }
 }

@@ -5,10 +5,15 @@ export type MagpieTheme = {
 };
 
 type ThemeListener = (theme: MagpieTheme) => void;
+export type PluginOptions = Record<string, unknown>;
 type MagpieBridge = {
   theme?: unknown;
   ready?: Promise<unknown>;
   onTheme?: (listener: (theme: unknown) => void) => void;
+  options?: {
+    get: () => Promise<PluginOptions>;
+    set: (options: PluginOptions) => Promise<PluginOptions>;
+  };
 };
 
 declare global {
@@ -89,4 +94,18 @@ export function subscribeTheme(listener: ThemeListener): () => void {
   if (latestTheme) listener(latestTheme);
   wireBridge();
   return () => listeners.delete(listener);
+}
+
+/** The plugin's options as Magpie keeps them (plugins.json), through the page
+ * bridge; null outside Magpie's window or when the bridge does not answer. */
+export async function pluginOptions() {
+  if (!embedded) return null;
+  await bridgeLoaded;
+  const api = bridge();
+  if (!api?.options) return null;
+  await Promise.race([
+    api.ready?.catch(() => undefined),
+    new Promise((resolve) => setTimeout(resolve, 3000)),
+  ]);
+  return api.options;
 }

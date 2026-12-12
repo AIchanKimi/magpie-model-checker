@@ -1,11 +1,9 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startServer } from '../src/server';
-import { Store } from '../src/store';
-import { demoHistory } from '../src/demo';
 let dir: string, base: string, token: string, service: Awaited<ReturnType<typeof startServer>>;
 const api = (path: string, init: RequestInit = {}) =>
   fetch(`${base}/api/${path}`, {
@@ -36,7 +34,13 @@ beforeAll(async () => {
   await mkdir(join(dir, 'ui/assets'));
   await writeFile(join(dir, 'ui/assets/app.js'), 'export {};');
   await writeFile(join(dir, 'outside.txt'), 'not served');
-  service = await startServer({ port: 0, dataDir: dir, uiDir: join(dir, 'ui'), demo: true });
+  service = await startServer({
+    port: 0,
+    dataDir: dir,
+    uiDir: join(dir, 'ui'),
+    gateway: 'http://127.0.0.1:9',
+    bankCheck: false,
+  });
   base = `http://127.0.0.1:${service.port}`;
   const html = await (await fetch(base)).text();
   token = JSON.parse(html.match(/window\.__FINGERPRINT__=(.*?)<\/script>/)![1]).token;
@@ -46,30 +50,44 @@ afterAll(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 test('requires bearer token and rejects cross-site origins and rebinding hosts', async () => {
-  expect((await fetch(`${base}/api/bootstrap`)).status).toBe(401);
+  expect((await fetch(`${base}/api/overview`)).status).toBe(401);
   expect((await fetch(base, { headers: { origin: 'https://attacker.example' } })).status).toBe(403);
   expect(await rawStatus('attacker.example')).toBe(403);
-  expect((await api('bootstrap', { headers: { origin: 'null' } })).status).toBe(200);
+  expect((await api('overview', { headers: { origin: 'null' } })).status).toBe(200);
   expect(
     (
-      await fetch(`${base}/api/jobs`, { method: 'OPTIONS', headers: { origin: 'null' } })
+      await fetch(`${base}/api/overview`, { method: 'OPTIONS', headers: { origin: 'null' } })
     ).headers.get('access-control-allow-headers'),
   ).toContain('Authorization');
 });
-test('serves the monitor state and refuses checks while monitoring is off', async () => {
-  const state = await api('lines');
-  expect(state.status).toBe(200);
-  const snapshot = await state.json();
+test('serves the overview and refuses line actions while monitoring is off', async () => {
+  const state = await (await api('overview')).json();
+  expect(state.enabled).toBe(false);
+  expect(state.reason).toContain('Admin Key');
+  expect(state.providers).toEqual([]);
+  expect(state.recent).toEqual([]);
+  expect(state.config).toEqual({
+    port: 0,
+    gateway: 'http://127.0.0.1:9',
+    apiKey: false,
+    adminKey: false,
+  });
+  expect(state.bank.state).toBe('missing');
+
+  const snapshot = await (await api('lines')).json();
   expect(snapshot.enabled).toBe(false);
   expect(Array.isArray(snapshot.lines)).toBe(true);
-  expect(Array.isArray(snapshot.incidents)).toBe(true);
 
-  const check = await api('lines/check', {
-    method: 'POST',
-    body: JSON.stringify({ line: 'acme/m1' }),
-  });
-  expect(check.status).toBe(200);
-  expect((await check.json()).decision).toBe('error');
+  for (const [path, body] of [
+    ['lines/check', { line: 'acme/m1' }],
+    ['lines/check', { lines: ['acme/m1'] }],
+    ['lines/config', { line: 'acme/m1', always: true }],
+  ] as const) {
+    const response = await api(path, { method: 'POST', body: JSON.stringify(body) });
+    expect(response.status).toBe(409);
+  }
+  expect((await api('lines/check', { method: 'POST', body: '{}' })).status).toBe(400);
+  expect((await api('lines/config', { method: 'POST', body: '[]' })).status).toBe(400);
 
   const release = await api('lines/unquarantine', {
     method: 'POST',
@@ -77,6 +95,18 @@ test('serves the monitor state and refuses checks while monitoring is off', asyn
   });
   expect(release.status).toBe(400);
   expect((await release.json()).ok).toBe(false);
+  expect((await api('jobs')).status).toBe(404);
+});
+test('hands the page a launcher address only when it is a page URL', async () => {
+  const bootOf = async (launcher: string) => {
+    const html = await (await fetch(`${base}/?launcher=${encodeURIComponent(launcher)}`)).text();
+    return JSON.parse(html.match(/window\.__FINGERPRINT__=(.*?)<\/script>/)![1]);
+  };
+  expect((await bootOf('wails://localhost/_magpie/plugin/abc/page/index.html')).launcher).toBe(
+    'wails://localhost/_magpie/plugin/abc/page/index.html',
+  );
+  expect((await bootOf('javascript:alert(1)')).launcher).toBe('');
+  expect((await bootOf('not a url')).launcher).toBe('');
 });
 test('allows the native WebKit sandbox to connect only to the validated listener', async () => {
   for (const host of [`127.0.0.1:${service.port}`, `localhost:${service.port}`]) {
@@ -87,7 +117,7 @@ test('allows the native WebKit sandbox to connect only to the validated listener
     );
     expect(policy).not.toContain('allow-same-origin');
   }
-  const preflight = await fetch(`${base}/api/bootstrap`, {
+  const preflight = await fetch(`${base}/api/overview`, {
     method: 'OPTIONS',
     headers: {
       origin: 'null',
@@ -97,7 +127,7 @@ test('allows the native WebKit sandbox to connect only to the validated listener
   });
   expect(preflight.status).toBe(204);
   expect(preflight.headers.get('access-control-allow-origin')).toBe('null');
-  expect((await api('bootstrap', { headers: { origin: 'null' } })).status).toBe(200);
+  expect((await api('overview', { headers: { origin: 'null' } })).status).toBe(200);
   expect(
     (await fetch(base, { headers: { host: 'attacker.example' } })).headers.has(
       'content-security-policy',
@@ -135,14 +165,13 @@ test('serves the interface assets on every system, and nothing outside them', as
   expect(asset.status).toBe(200);
   expect(asset.headers.get('content-type')).toBe('text/javascript');
   expect(await asset.text()).toBe('export {};');
-  for (const path of ['/assets/missing.js', '/%2e%2e/outside.txt', '/assets/%2e%2e/%2e%2e/outside.txt', '/..%5coutside.txt'])
+  for (const path of [
+    '/assets/missing.js',
+    '/%2e%2e/outside.txt',
+    '/assets/%2e%2e/%2e%2e/outside.txt',
+    '/..%5coutside.txt',
+  ])
     expect((await fetch(`${base}${path}`)).status).toBe(404);
-});
-test('demo is explicitly identified; catalog and history never pretend to be measurements', async () => {
-  const boot = await (await api('bootstrap')).json();
-  expect(boot.demo).toBe(true);
-  expect(boot.models.length).toBeGreaterThan(0);
-  expect(boot.jobs.every((j: any) => j.demo === true)).toBe(true);
 });
 test('names the Magpie web proxy origin in sandbox CSP without accepting policy injection', async () => {
   const proxy = 'https://magpie.example:9443';
@@ -162,69 +191,7 @@ test('names the Magpie web proxy origin in sandbox CSP without accepting policy 
   ]) {
     expect((await fetch(`${base}/?uiOrigin=${encodeURIComponent(invalid)}`)).status).toBe(400);
   }
-  expect((await api('bootstrap', { headers: { origin: proxy } })).status).toBe(403);
-});
-test('creates one batch, streams snapshots, cancels, exports and deletes it', async () => {
-  const config = {
-    targets: [{ model: 'openai/gpt-5.5' }],
-    api: 'auto',
-    effort: '',
-    serviceTier: 'default',
-    strict: false,
-    targetParallel: 1,
-    sampleParallel: 3,
-    deadlineSeconds: 10,
-  };
-  const created = await api('jobs', { method: 'POST', body: JSON.stringify(config) });
-  expect(created.status).toBe(202);
-  const job = await created.json();
-  expect((await api('jobs', { method: 'POST', body: JSON.stringify(config) })).status).toBe(409);
-  const events = await api(`jobs/${job.id}/events`);
-  expect(events.headers.get('content-type')).toContain('text/event-stream');
-  const reader = events.body!.getReader();
-  expect(new TextDecoder().decode((await reader.read()).value)).toContain('event: snapshot');
-  await reader.cancel();
-  expect((await api(`jobs/${job.id}/cancel`, { method: 'POST' })).status).toBe(200);
-  let finished: any;
-  for (let i = 0; i < 50; i++) {
-    finished = await (await api(`jobs/${job.id}`)).json();
-    if (finished.state === 'cancelled') break;
-    await Bun.sleep(30);
-  }
-  expect(finished.state).toBe('cancelled');
-  expect(finished.results[0].analysis).toBeNull();
-  const exported = await (await api(`jobs/${job.id}/export`)).json();
-  expect(exported.schema).toBe('magpie-fingerprint/v1');
-  expect(exported.demo).toBe(true);
-  expect((await api(`jobs/${job.id}`, { method: 'DELETE' })).status).toBe(200);
-  expect((await api(`jobs/${job.id}`)).status).toBe(404);
-});
-test('restart marks unfinished persisted tasks as interrupted and preserves original evidence', async () => {
-  const storeDir = join(dir, 'interrupted');
-  const a = new Store(storeDir);
-  await a.load();
-  const j = demoHistory();
-  j.id = 'unfinished';
-  j.state = 'running';
-  j.results[0].state = 'running';
-  await a.save(j);
-  const b = new Store(storeDir);
-  await b.load();
-  const recovered = b.jobs.get(j.id)!;
-  expect(recovered.state).toBe('interrupted');
-  expect(recovered.results[0].analysis).toBeNull();
-  expect(recovered.results[0].samples[0].raw_text).toBe(j.results[0].samples[0].raw_text);
-});
-test('validation fails before starting malformed jobs', async () => {
-  expect((await api('jobs', { method: 'POST', body: 'null' })).status).toBe(400);
-  expect(
-    (
-      await api('jobs', {
-        method: 'POST',
-        body: JSON.stringify({ targets: [{ model: 'unknown/model' }] }),
-      })
-    ).status,
-  ).toBe(400);
+  expect((await api('overview', { headers: { origin: proxy } })).status).toBe(403);
 });
 test('bounds chunked request bodies without trusting Content-Length', async () => {
   const body = new ReadableStream({
@@ -233,22 +200,12 @@ test('bounds chunked request bodies without trusting Content-Length', async () =
       out.close();
     },
   });
-  const response = await api('jobs', { method: 'POST', body });
+  const response = await api('lines/check', { method: 'POST', body });
   expect(response.status).toBe(413);
 });
 
-test('a second host cannot repair jobs belonging to the active service', async () => {
-  const job = demoHistory();
-  job.id = 'active-owner-job';
-  job.state = 'running';
-  const path = join(dir, 'demo-jobs', `${job.id}.json`);
-  await writeFile(path, JSON.stringify(job));
-  try {
-    await expect(
-      startServer({ port: service.port, dataDir: dir, uiDir: join(dir, 'ui'), demo: true }),
-    ).rejects.toThrow();
-    expect(JSON.parse(await readFile(path, 'utf8')).state).toBe('running');
-  } finally {
-    await rm(path, { force: true });
-  }
+test('a second service cannot take the port of the running one', async () => {
+  await expect(
+    startServer({ port: service.port, dataDir: dir, uiDir: join(dir, 'ui'), bankCheck: false }),
+  ).rejects.toThrow();
 });

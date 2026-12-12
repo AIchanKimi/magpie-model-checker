@@ -1,5 +1,6 @@
 import { open } from 'node:fs/promises';
 import { boundedText } from './http';
+import type { ReferenceModel } from './monitor-types';
 
 export const BANK_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const BANK_RETRY_INTERVAL_MS = 15 * 60 * 1000;
@@ -29,19 +30,28 @@ export async function readBankManifest(path: string) {
     if ((await file.read(bytes)).bytesRead !== length)
       throw new Error('Truncated reference cache manifest');
     const manifest = JSON.parse(bytes.toString('utf8')) as Manifest;
-    const models = (manifest.models || [])
-      .map((model) =>
-        typeof model === 'string'
-          ? model
-          : model && typeof (model as { id?: unknown }).id === 'string'
-            ? (model as { id: string }).id
-            : '',
-      )
-      .filter(Boolean);
+    const references = (manifest.models || [])
+      .map((model) => {
+        if (typeof model === 'string') return { id: model, name: model, family: '' };
+        const entry = (model || {}) as {
+          id?: unknown;
+          display_name?: unknown;
+          family_name?: unknown;
+        };
+        if (typeof entry.id !== 'string' || !entry.id) return null;
+        return {
+          id: entry.id,
+          name: typeof entry.display_name === 'string' ? entry.display_name : entry.id,
+          family: typeof entry.family_name === 'string' ? entry.family_name : '',
+        };
+      })
+      .filter((item): item is ReferenceModel => item !== null);
+    const models = references.map((item) => item.id);
     return {
       length,
       modelCount: manifest.models?.length,
       models,
+      references,
       version: bankVersion(manifest),
     };
   } finally {

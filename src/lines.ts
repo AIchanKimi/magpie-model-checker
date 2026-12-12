@@ -24,7 +24,7 @@ const VARIANT_SUFFIX = /-(max|xhigh|high|medium|low|minimal|thinking|\d{8})$/;
 
 /** The reference model a line claims to be: its own id when the bank has
  * it, else that id with trailing tier or date tags taken off one by one. */
-export function claimedModel(model: string, bank: ReadonlySet<string>): string | null {
+export function claimedModel(model: string, bank: { has(id: string): boolean }): string | null {
   let id = normalizeModel(model);
   while (id) {
     if (bank.has(id)) return id;

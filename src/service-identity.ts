@@ -92,7 +92,6 @@ export function serviceIdentity(input: Options = {}) {
     usagePath: resolve(opt.usagePath),
     dataDir: resolve(opt.dataDir),
     bankSource: opt.bankSource || null,
-    demo: opt.demo,
     uiDir: opt.uiDir ? resolve(opt.uiDir) : null,
   };
   return {

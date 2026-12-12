@@ -21,7 +21,7 @@
       staticHelp:
         'If this page stays open, open the service directly in a browser on this computer:',
       staticPortNote:
-        'This link uses the default port, 4388. If you configured another port, replace 4388 with it.',
+        'This link uses the default port, 47388. If you configured another port, replace 47388 with it.',
     },
     'zh-Hans': {
       title: '模型线路检查',
@@ -34,7 +34,7 @@
       copied: '地址已复制。',
       copyFallback: '已选中地址，请复制后在本机浏览器中打开。',
       staticHelp: '如果此页面仍停留在这里，请在本机浏览器中直接打开服务：',
-      staticPortNote: '此链接使用默认端口 4388。如果配置了其他端口，请将 4388 替换为该端口。',
+      staticPortNote: '此链接使用默认端口 47388。如果配置了其他端口，请将 47388 替换为该端口。',
     },
     'zh-Hant': {
       title: '模型線路檢查',
@@ -47,7 +47,8 @@
       copied: '網址已複製。',
       copyFallback: '已選取網址，請複製後在本機瀏覽器中開啟。',
       staticHelp: '如果此頁面仍停留在這裡，請在本機瀏覽器中直接開啟服務：',
-      staticPortNote: '此連結使用預設連接埠 4388。如果設定了其他連接埠，請將 4388 替換為該連接埠。',
+      staticPortNote:
+        '此連結使用預設連接埠 47388。如果設定了其他連接埠，請將 47388 替換為該連接埠。',
     },
     ja: {
       title: 'モデル回線チェック',
@@ -64,7 +65,7 @@
       staticHelp:
         'このページにとどまる場合は、このコンピューターのブラウザーでサービスを直接開いてください：',
       staticPortNote:
-        'このリンクは既定のポート 4388 を使用します。別のポートを設定した場合は、4388 をその番号に置き換えてください。',
+        'このリンクは既定のポート 47388 を使用します。別のポートを設定した場合は、47388 をその番号に置き換えてください。',
     },
     de: {
       title: 'Modell-Leitungsprüfung',
@@ -81,7 +82,7 @@
       staticHelp:
         'Falls diese Seite geöffnet bleibt, öffnen Sie den Dienst direkt in einem Browser auf diesem Computer:',
       staticPortNote:
-        'Dieser Link verwendet den Standardport 4388. Falls Sie einen anderen Port festgelegt haben, ersetzen Sie 4388 durch diesen Port.',
+        'Dieser Link verwendet den Standardport 47388. Falls Sie einen anderen Port festgelegt haben, ersetzen Sie 47388 durch diesen Port.',
     },
   };
   let text = messages.en;
@@ -111,7 +112,10 @@
     followLanguage(theme);
     window.magpie?.onTheme?.(followLanguage);
     const config = (await window.magpie?.options?.get?.()) || {};
-    const port = Number(config.port ?? 4388);
+    const configured = config.port;
+    const port = Number(
+      configured === undefined || configured === null || configured === '' ? 47388 : configured,
+    );
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(text.invalidPort);
     let service = window.magpie?.service;
     let localFallback = '';
@@ -134,9 +138,13 @@
       service = `http://127.0.0.1:${port}/`;
       localFallback = service;
     }
+    const launcher = String(location.href || '');
     const url = new URL(service, location.href);
     // Opaque Magpie web frames need the concrete proxy origin in connect-src.
     url.searchParams.set('uiOrigin', url.origin);
+    // The service page comes back here after saving settings: loading this
+    // page starts the plugin host again and finds the port it now uses.
+    if (launcher) url.searchParams.set('launcher', launcher);
     if (theme) {
       url.searchParams.set('theme', theme.dark ? 'dark' : 'light');
       if (theme.lang) url.searchParams.set('lang', theme.lang);

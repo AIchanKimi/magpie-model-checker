@@ -9,7 +9,7 @@ const manifest = JSON.parse(await readFile(new URL('../package.json', import.met
 function startBoot(
   lang?: string,
   remote = false,
-  port = 4388,
+  port = 47388,
   desktopHost = '',
   clipboard?: { writeText: (value: string) => Promise<void> },
   overrides: {
@@ -89,7 +89,7 @@ function startBoot(
 async function boot(
   lang?: string,
   remote = false,
-  port = 4388,
+  port = 47388,
   desktopHost = '',
   clipboard?: { writeText: (value: string) => Promise<void> },
 ) {
@@ -113,7 +113,7 @@ test('boot defaults to English and follows host languages before navigation', as
     expect(result.document.documentElement.lang).toBe(htmlLang!);
     expect(result.elements.status.textContent).toContain(status!);
     expect(result.destination?.searchParams.get('provider')).toBe('vendor');
-    expect(result.destination?.searchParams.get('uiOrigin')).toBe('http://127.0.0.1:4388');
+    expect(result.destination?.searchParams.get('uiOrigin')).toBe('http://127.0.0.1:47388');
     expect(result.destination?.searchParams.get('lang')).toBe(lang || null);
   }
 });
@@ -131,17 +131,17 @@ test('static launch address matches the manifest default and explains custom por
 test('boot stops then removes the static refresh before waiting for the bridge handshake', async () => {
   let resolveReady!: (value: { dark: boolean }) => void;
   const ready = new Promise<{ dark: boolean }>((resolve) => (resolveReady = resolve));
-  const result = startBoot(undefined, false, 4388, 'wails.localhost', undefined, { ready });
+  const result = startBoot(undefined, false, 47388, 'wails.localhost', undefined, { ready });
   expect(result.startupCalls).toEqual(['stop', 'remove']);
   resolveReady({ dark: true });
   await result.run;
-  expect(result.destination?.origin).toBe('http://127.0.0.1:4388');
+  expect(result.destination?.origin).toBe('http://127.0.0.1:47388');
 });
 
 test('boot stops then removes the static refresh before options and keeps custom ports', async () => {
   let resolveOptions!: (value: { port: number }) => void;
   const options = new Promise<{ port: number }>((resolve) => (resolveOptions = resolve));
-  const result = startBoot(undefined, false, 4388, 'wails.localhost', undefined, { options });
+  const result = startBoot(undefined, false, 47388, 'wails.localhost', undefined, { options });
   await Promise.resolve();
   expect(result.startupCalls).toEqual(['stop', 'remove']);
   resolveOptions({ port: 4391 });
@@ -153,7 +153,7 @@ test('boot keeps the configured remote service after a delayed options response'
   let resolveOptions!: (value: { port: number }) => void;
   const options = new Promise<{ port: number }>((resolve) => (resolveOptions = resolve));
   const service = 'https://fingerprint.example/';
-  const result = startBoot(undefined, false, 4388, '', undefined, { options, service });
+  const result = startBoot(undefined, false, 47388, '', undefined, { options, service });
   await Promise.resolve();
   expect(result.startupCalls).toEqual(['stop', 'remove']);
   resolveOptions({ port: 4391 });
@@ -164,30 +164,30 @@ test('boot keeps the configured remote service after a delayed options response'
 test('boot does not stop ordinary pages without the static refresh', async () => {
   let resolveReady!: (value: { dark: boolean }) => void;
   const ready = new Promise<{ dark: boolean }>((resolve) => (resolveReady = resolve));
-  const result = startBoot(undefined, false, 4388, 'wails.localhost', undefined, {
+  const result = startBoot(undefined, false, 47388, 'wails.localhost', undefined, {
     ready,
     staticMetaPresent: false,
   });
   expect(result.startupCalls).toEqual([]);
   resolveReady({ dark: true });
   await result.run;
-  expect(result.destination?.origin).toBe('http://127.0.0.1:4388');
+  expect(result.destination?.origin).toBe('http://127.0.0.1:47388');
 });
 
 test('a stalled desktop navigation offers the local service address', async () => {
-  const result = await boot('zh-CN', false, 4388, 'wails.localhost');
+  const result = await boot('zh-CN', false, 47388, 'wails.localhost');
   expect(result.elements.fallback.hidden).toBe(true);
   result.fallback?.();
   expect(result.elements.fallback.hidden).toBe(false);
-  expect(result.elements['service-url'].value).toBe('http://127.0.0.1:4388/');
+  expect(result.elements['service-url'].value).toBe('http://127.0.0.1:47388/');
   expect(result.elements.status.textContent).toContain('本机浏览器');
   const copied: string[] = [];
-  const withClipboard = await boot('en', false, 4388, 'wails.localhost', {
+  const withClipboard = await boot('en', false, 47388, 'wails.localhost', {
     writeText: async (value) => void copied.push(value),
   });
   withClipboard.fallback?.();
   await withClipboard.elements['copy-service-url'].onclick();
-  expect(copied).toEqual(['http://127.0.0.1:4388/']);
+  expect(copied).toEqual(['http://127.0.0.1:47388/']);
   expect(withClipboard.elements.status.textContent).toBe('Address copied.');
   await result.elements['copy-service-url'].onclick();
   expect(result.elements.status.textContent).toContain('已选中地址');
@@ -213,4 +213,17 @@ test("boot goes to the local service from magpie's desktop window on every syste
     expect(result.destination?.searchParams.get('uiOrigin')).toBe('http://127.0.0.1:4390');
     expect(result.elements.status.textContent).not.toContain('升级');
   }
+});
+
+test('boot tells the service page how to come back after its settings change', async () => {
+  const result = await boot('en', false, 47388, 'wails.localhost');
+  expect(result.destination?.searchParams.get('launcher')).toBe('http://127.0.0.1/boot/index.html');
+});
+
+test('an empty port option falls back to the default', async () => {
+  const result = startBoot(undefined, false, 47388, 'wails.localhost', undefined, {
+    options: Promise.resolve({ port: '' as unknown as number }),
+  });
+  await result.run;
+  expect(result.destination?.origin).toBe('http://127.0.0.1:47388');
 });

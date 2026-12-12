@@ -25,7 +25,7 @@ test('bind diagnostics distinguish port conflicts from Windows port exclusions',
 
 test('two hosts share one compatible service and the survivor takes over', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'fingerprint-hosts-'));
-  const opts = { demo: true, dataDir: dir, uiDir: join(dir, 'ui') };
+  const opts = { bankCheck: false, dataDir: dir, uiDir: join(dir, 'ui') };
   await mkdir(opts.uiDir);
   await writeFile(join(opts.uiDir, 'index.html'), '<head></head>');
   const a = await startManagedService({ ...opts, port: 0 }, 20);
@@ -58,7 +58,7 @@ test('identity hides the gateway key but still rejects a changed key', async () 
   const dir = await mkdtemp(join(tmpdir(), 'fingerprint-identity-'));
   const gateway = 'http://127.0.0.1:3425';
   const oldKey = 'old-key';
-  const opts = { dataDir: dir, demo: true, gateway };
+  const opts = { dataDir: dir, bankCheck: false, gateway };
   let owner: Awaited<ReturnType<typeof startManagedService>> | undefined;
   let attached: Awaited<ReturnType<typeof startManagedService>> | undefined;
   try {
@@ -71,7 +71,7 @@ test('identity hides the gateway key but still rejects a changed key', async () 
           apiKey: oldKey,
           dataDir: dir,
           bankSource: null,
-          demo: true,
+          bankCheck: false,
           uiDir: null,
         }),
       )
@@ -96,7 +96,7 @@ test('concurrent first starts publish one persistent identity salt', async () =>
   const source = join(import.meta.dir, '../src/service-identity.ts');
   const input = JSON.stringify({
     dataDir: dir,
-    demo: true,
+    bankCheck: false,
     gateway: 'http://127.0.0.1:3425',
     apiKey: 'race-key',
   });
@@ -128,7 +128,7 @@ test('simultaneous hosts elect one owner without touching another application', 
   });
   const port = reservation.port!;
   try {
-    await expect(startManagedService({ port, dataDir: dir, demo: true })).rejects.toThrow(
+    await expect(startManagedService({ port, dataDir: dir, bankCheck: false })).rejects.toThrow(
       'incompatible',
     );
     expect(await (await fetch(`http://127.0.0.1:${port}`)).text()).toBe('not fingerprint');
@@ -138,7 +138,9 @@ test('simultaneous hosts elect one owner without touching another application', 
   const hosts: Awaited<ReturnType<typeof startManagedService>>[] = [];
   try {
     const results = await Promise.allSettled(
-      Array.from({ length: 3 }, () => startManagedService({ port, dataDir: dir, demo: true }, 20)),
+      Array.from({ length: 3 }, () =>
+        startManagedService({ port, dataDir: dir, bankCheck: false }, 20),
+      ),
     );
     for (const result of results) if (result.status === 'fulfilled') hosts.push(result.value);
     expect(results.every((result) => result.status === 'fulfilled')).toBe(true);

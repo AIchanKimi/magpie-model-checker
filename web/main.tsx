@@ -1,40 +1,28 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   ArrowClockwise,
-  ArrowSquareOut,
-  CaretDown,
-  Check,
-  CheckCircle,
+  CaretRight,
   CircleNotch,
-  Clipboard,
   ClockCounterClockwise,
-  DownloadSimple,
-  GithubLogo,
-  Lightning,
-  List,
-  MagnifyingGlass,
+  Gear,
+  Info,
   Moon,
   Monitor,
   Play,
-  Stop,
   Sun,
-  Trash,
   WarningCircle,
+  X,
 } from '@phosphor-icons/react';
-import type {
-  BankCheckResponse,
-  Bootstrap,
-  Job,
-  Model,
-  RunRequest,
-  Target,
-  TargetResult,
-} from '../src/types';
-import type { LineView, MonitorSnapshot } from '../src/monitor-types';
-import { parseRequestHeaders } from '../src/request-headers';
-import { headerPresets, presetHeaderText } from '../src/header-presets';
-import { embedded, subscribeTheme } from './magpie';
+import {
+  mergeSlots,
+  type LineCheck,
+  type ModelView,
+  type PageState,
+  type SlotState,
+  type UptimeSlot,
+} from '../src/monitor-types';
+import { embedded, pluginOptions, subscribeTheme } from './magpie';
 import { AppMenu } from './AppMenu';
 import { localeFor, type Locale } from './locale';
 import './vendor/magpie-ui.css';
@@ -42,273 +30,345 @@ import './style.css';
 
 declare global {
   interface Window {
-    __FINGERPRINT__?: { token?: string; initialProvider?: string; theme?: string; lang?: string };
+    __FINGERPRINT__?: {
+      token?: string;
+      initialProvider?: string;
+      theme?: string;
+      lang?: string;
+      launcher?: string;
+    };
   }
 }
+
+const DEFAULT_PORT = 47388;
+const boot = () => window.__FINGERPRINT__ || {};
 const apiUrl = (path: string) => new URL(path.replace(/^\//, ''), document.baseURI).toString();
-const token = () => window.__FINGERPRINT__?.token;
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers);
-  if (token()) headers.set('Authorization', `Bearer ${token()}`);
-  if (init?.body) headers.set('content-type', 'application/json');
-  const r = await fetch(apiUrl(path), { ...init, headers });
-  if (r.status === 401) location.reload();
-  if (!r.ok) {
-    const data = await r.json().catch(() => null);
-    throw new Error(data?.error || `${r.status} ${r.statusText}`);
+
+async function api<T>(path: string, body?: unknown): Promise<T> {
+  const headers = new Headers();
+  if (boot().token) headers.set('Authorization', `Bearer ${boot().token}`);
+  if (body !== undefined) headers.set('content-type', 'application/json');
+  const response = await fetch(apiUrl(path), {
+    method: body === undefined ? 'GET' : 'POST',
+    headers,
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  if (response.status === 401) location.reload();
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    throw new Error(data?.error || `${response.status} ${response.statusText}`);
   }
-  return r.json();
+  return response.json();
 }
-type Text = {
-  locale: Locale;
-  detect: string;
-  lines: string;
-  history: string;
-  about: string;
-  settings: string;
-  ready: string;
-  offline: string;
-  start: string;
-  cancel: string;
-  search: string;
-  selected: string;
-  noModels: string;
-  provider: string;
-  model: string;
-  account: string;
-  protocol: string;
-  effort: string;
-  tier: string;
-  strict: string;
-  targetParallel: string;
-  sampleParallel: string;
-  deadline: string;
-  estimated: string;
-  live: string;
-  results: string;
-  candidates: string;
-  details: string;
-  export: string;
-  demo: string;
-  clear: string;
-  completed: string;
-  running: string;
-  failed: string;
-  queued: string;
-  cancelled: string;
-};
-const zh: Text = {
-  locale: 'zh-Hans',
-  detect: '指纹检测',
-  lines: '线路',
-  history: '检测历史',
-  about: '关于',
-  settings: '运行设置',
-  ready: '服务已连接',
-  offline: '服务离线',
-  start: '开始检测',
-  cancel: '取消任务',
-  search: '搜索模型',
-  selected: '已选择',
-  noModels: '暂无可用模型',
-  provider: '提供商',
-  model: '模型',
-  account: '账号',
-  protocol: '协议',
-  effort: '推理强度',
-  tier: '服务等级',
-  strict: '完整样本',
-  targetParallel: '模型并行',
-  sampleParallel: '样本并行',
-  deadline: '超时（秒）',
-  estimated: '预计请求',
-  live: '实时进度',
-  results: '检测结果',
-  candidates: '候选排名',
-  details: '样本详情',
-  export: '导出 JSON',
-  demo: '示例数据',
-  clear: '清空选择',
-  completed: '已完成',
-  running: '运行中',
-  failed: '失败',
-  queued: '排队中',
-  cancelled: '已取消',
-};
-const zhHant: Text = {
-  locale: 'zh-Hant',
-  detect: '指紋檢測',
-  lines: '線路',
-  history: '檢測歷史',
-  about: '關於',
-  settings: '執行設定',
-  ready: '服務已連線',
-  offline: '服務離線',
-  start: '開始檢測',
-  cancel: '取消任務',
-  search: '搜尋模型',
-  selected: '已選擇',
-  noModels: '暫無可用模型',
-  provider: '提供者',
-  model: '模型',
-  account: '帳號',
-  protocol: '協定',
-  effort: '推理強度',
-  tier: '服務等級',
-  strict: '完整樣本',
-  targetParallel: '模型並行',
-  sampleParallel: '樣本並行',
-  deadline: '逾時（秒）',
-  estimated: '預計請求',
-  live: '即時進度',
-  results: '檢測結果',
-  candidates: '候選排名',
-  details: '樣本詳情',
-  export: '匯出 JSON',
-  demo: '示例資料',
-  clear: '清除選擇',
-  completed: '已完成',
-  running: '執行中',
-  failed: '失敗',
-  queued: '排隊中',
-  cancelled: '已取消',
-};
-const en: Text = {
-  locale: 'en',
-  detect: 'Fingerprint',
-  lines: 'Lines',
-  history: 'History',
-  about: 'About',
-  settings: 'Run settings',
-  ready: 'Service connected',
-  offline: 'Service offline',
-  start: 'Start detection',
-  cancel: 'Cancel job',
-  search: 'Search models',
-  selected: 'selected',
-  noModels: 'No models available',
-  provider: 'Provider',
-  model: 'Model',
-  account: 'Account',
-  protocol: 'Protocol',
-  effort: 'Reasoning effort',
-  tier: 'Service tier',
-  strict: 'Complete samples',
-  targetParallel: 'Model parallelism',
-  sampleParallel: 'Sample parallelism',
-  deadline: 'Deadline (sec)',
-  estimated: 'Estimated requests',
-  live: 'Live progress',
-  results: 'Results',
-  candidates: 'Candidate ranking',
-  details: 'Sample details',
-  export: 'Export JSON',
-  demo: 'Demo data',
-  clear: 'Clear selection',
-  completed: 'Completed',
-  running: 'Running',
-  failed: 'Failed',
-  queued: 'Queued',
-  cancelled: 'Cancelled',
+
+let language: Locale = 'zh-Hans';
+/** Chinese for zh-Hans and zh-Hant alike; English otherwise. */
+const tr = (zh: string, en: string) => (language === 'en' ? en : zh);
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const normalize = (id: string) =>
+  id.trim().toLowerCase().replace(/[._]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
+
+function ago(value: string | null | undefined) {
+  if (!value) return '';
+  const at = Date.parse(value);
+  if (!Number.isFinite(at)) return '';
+  const seconds = Math.round((Date.now() - at) / 1000);
+  const future = seconds < 0;
+  const span = Math.abs(seconds);
+  const [count, zh, en] =
+    span < 60
+      ? [span, '秒', 's']
+      : span < 3600
+        ? [Math.round(span / 60), '分钟', 'm']
+        : span < 86400
+          ? [Math.round(span / 3600), '小时', 'h']
+          : [Math.round(span / 86400), '天', 'd'];
+  if (span < 10) return tr('刚刚', 'just now');
+  return future
+    ? tr(`${count} ${zh}后`, `in ${count}${en}`)
+    : tr(`${count} ${zh}前`, `${count}${en} ago`);
+}
+
+const clock = (value: string | null | undefined) =>
+  value && Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString() : '';
+
+function decisionLabel(check: Pick<LineCheck, 'decision' | 'ok'>) {
+  if (check.ok) return tr('指纹相符', 'Matches');
+  switch (check.decision) {
+    case 'scored':
+      return tr('指纹不符', 'Mismatch');
+    case 'partial':
+      return tr('样本不完整', 'Incomplete samples');
+    case 'unscorable':
+      return tr('无法评分', 'Unscorable');
+    case 'not_model':
+      return tr('不像任何参考模型', 'Not a known model');
+    case 'route_mismatch':
+      return tr('路由不符', 'Route mismatch');
+    case 'unknown_model':
+      return tr('参考库无此模型', 'Not in the reference');
+    case 'busy':
+      return tr('正在检测', 'Checking');
+    default:
+      return tr('检测出错', 'Check failed');
+  }
+}
+
+type Tone = 'green' | 'amber' | 'red' | 'blue' | 'muted';
+
+function rowStatus(row: ModelView): { tone: Tone; label: string } {
+  if (row.checking) return { tone: 'blue', label: tr('检测中', 'Checking') };
+  if (row.queued) return { tone: 'blue', label: tr('排队中', 'Queued') };
+  if (row.incident) return { tone: 'red', label: tr('已隔离', 'Quarantined') };
+  if (!row.judgeable) return { tone: 'muted', label: tr('无对应指纹', 'No reference') };
+  const check = row.check;
+  if (!check) return { tone: 'muted', label: tr('未检测', 'Not checked') };
+  if (check.ok) return { tone: 'green', label: tr('指纹相符', 'Matches') };
+  if (check.decision === 'error' || check.decision === 'busy')
+    return { tone: 'amber', label: tr('检测出错', 'Check failed') };
+  return { tone: 'amber', label: tr('不符（未隔离）', 'Mismatch (kept on)') };
+}
+
+function Badge({ tone, children }: { tone: Tone; children: React.ReactNode }) {
+  return <span className={`badge ${tone}`}>{children}</span>;
+}
+
+const slotLabel = (state: SlotState) =>
+  state === 'up'
+    ? tr('正常', 'Up')
+    : state === 'degraded'
+      ? tr('有异常', 'Degraded')
+      : state === 'down'
+        ? tr('已隔离', 'Quarantined')
+        : tr('无数据', 'No data');
+
+function slotTitle(slot: UptimeSlot) {
+  const from = new Date(slot.from);
+  const to = new Date(slot.to);
+  const day = from.toLocaleDateString(undefined, { month: 'numeric', day: 'numeric' });
+  const time = (value: Date) =>
+    value.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
+  const checks = slot.checks
+    ? tr(` · ${slot.checks} 次检测`, ` · ${slot.checks} check${slot.checks === 1 ? '' : 's'}`)
+    : '';
+  return `${day} ${time(from)}–${time(to)} · ${slotLabel(slot.state)}${checks}`;
+}
+
+function Uptime({
+  value,
+  slots,
+  since,
+}: {
+  value: number | null;
+  slots: UptimeSlot[];
+  since?: string | null;
+}) {
+  const percent = value === null ? null : value * 100;
+  const tone: Tone =
+    percent === null ? 'muted' : percent >= 99.5 ? 'green' : percent >= 95 ? 'amber' : 'red';
+  const title =
+    percent === null
+      ? tr('还没有真正判定过的检测', 'No verdict yet')
+      : since
+        ? tr(
+            `近 7 天（自 ${clock(since)} 首次检测起）未被隔离的时间占比`,
+            `Share of the last 7 days (since the first check, ${clock(since)}) not quarantined`,
+          )
+        : tr('近 7 天未被隔离的时间占比', 'Share of the last 7 days not quarantined');
+  return (
+    <div className="uptime">
+      <div className="uptime-bars" role="img" aria-label={tr('近 7 天状态', 'Last 7 days')}>
+        {slots.map((slot) => (
+          <i key={slot.from} className={slot.state} title={slotTitle(slot)} />
+        ))}
+      </div>
+      <b className={tone} title={title}>
+        {percent === null
+          ? '—'
+          : `${percent >= 100 ? '100' : percent <= 0 ? '0' : percent.toFixed(2)}%`}
+      </b>
+    </div>
+  );
+}
+
+function Switch({
+  on,
+  label,
+  disabled,
+  onChange,
+}: {
+  on: boolean;
+  label: string;
+  disabled?: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <label className="switch-field">
+      <button
+        type="button"
+        className={`lib-switch ${on ? 'on' : ''}`}
+        role="switch"
+        aria-checked={on}
+        aria-label={label}
+        disabled={disabled}
+        onClick={() => onChange(!on)}
+      >
+        <i />
+      </button>
+      <span>{label}</span>
+    </label>
+  );
+}
+
+type Row = ModelView & { providerName: string; providerOff: boolean };
+type View = 'provider' | 'claimed' | 'fingerprint';
+interface Group {
+  key: string;
+  title: string;
+  sub: string;
+  off: boolean;
+  missing: boolean;
+  uptime: number | null;
+  slots: UptimeSlot[];
+  rows: Row[];
+}
+
+const average = (values: (number | null)[]) => {
+  const known = values.filter((value): value is number => value !== null);
+  return known.length ? known.reduce((sum, value) => sum + value, 0) / known.length : null;
 };
 
-const terminal = (state: string) => !['queued', 'running'].includes(state);
-const integerInRange = (value: unknown, min: number, max: number) =>
-  Number.isInteger(Number(value)) && Number(value) >= min && Number(value) <= max;
-const stateLabel = (t: Text, state: string) =>
-  ({
-    completed: t.completed,
-    running: t.running,
-    failed: t.failed,
-    queued: t.queued,
-    cancelled: t.cancelled,
-    interrupted: t.locale === 'en' ? 'Interrupted' : t.locale === 'zh-Hant' ? '已中斷' : '已中断',
-    scored: t.locale === 'en' ? 'Scored' : t.locale === 'zh-Hant' ? '已評分' : '已评分',
-    partial: t.locale === 'en' ? 'Partial' : t.locale === 'zh-Hant' ? '部分樣本' : '部分样本',
-    unscorable: t.locale === 'en' ? 'Unscorable' : t.locale === 'zh-Hant' ? '不可評分' : '不可评分',
-    not_model:
-      t.locale === 'en'
-        ? 'Unexpected sequence'
-        : t.locale === 'zh-Hant'
-          ? '序列不符合檢測假設'
-          : '序列不符合检测假设',
-    route_mismatch:
-      t.locale === 'en' ? 'Route mismatch' : t.locale === 'zh-Hant' ? '路由不符' : '路由不符',
-    unknown_model:
-      t.locale === 'en'
-        ? 'Not in reference bank'
-        : t.locale === 'zh-Hant'
-          ? '參考庫沒有此模型'
-          : '参考库没有此模型',
-    error: t.locale === 'en' ? 'Probe failed' : t.locale === 'zh-Hant' ? '檢測失敗' : '检测失败',
-    busy: t.locale === 'en' ? 'Busy' : t.locale === 'zh-Hant' ? '偵測中' : '检测中',
-    complete: t.locale === 'en' ? 'Complete' : t.locale === 'zh-Hant' ? '完成' : '完成',
-    truncated: t.locale === 'en' ? 'Truncated' : t.locale === 'zh-Hant' ? '已截斷' : '已截断',
-    waiting: t.locale === 'en' ? 'Waiting' : t.locale === 'zh-Hant' ? '等待回應' : '等待响应',
-    streaming: t.locale === 'en' ? 'Streaming' : t.locale === 'zh-Hant' ? '接收中' : '接收中',
-  })[state] || state;
-const localize = (t: Text, hans: string, hant: string, english: string) =>
-  t.locale === 'en' ? english : t.locale === 'zh-Hant' ? hant : hans;
+function groupsOf(state: PageState, view: View, query: string, showOff: boolean) {
+  const needle = query.trim().toLowerCase();
+  const matches = (row: Row) =>
+    !needle ||
+    [row.provider, row.providerName, row.model, row.claims || '', row.autoClaims || '']
+      .join(' ')
+      .toLowerCase()
+      .includes(needle);
+  const rows: Row[] = state.providers.flatMap((provider) =>
+    provider.models.map((model) => ({
+      ...model,
+      providerName: provider.name,
+      providerOff: provider.off,
+    })),
+  );
+  let hidden = 0;
+  const visible = rows.filter((row) => {
+    if (!matches(row)) return false;
+    if (row.providerOff && !showOff && !row.incident) {
+      hidden++;
+      return false;
+    }
+    return true;
+  });
+  const groups = new Map<string, Group>();
+  const names = new Map(state.references.map((reference) => [reference.id, reference.name]));
+  for (const row of visible) {
+    const key =
+      view === 'provider'
+        ? `provider:${row.provider}`
+        : view === 'claimed'
+          ? `claimed:${normalize(row.model)}`
+          : `fingerprint:${row.claims || ''}`;
+    let group = groups.get(key);
+    if (!group) {
+      const provider = state.providers.find((item) => item.id === row.provider);
+      group =
+        view === 'provider'
+          ? {
+              key,
+              title: row.providerName,
+              sub: row.providerName !== row.provider ? row.provider : '',
+              off: Boolean(provider?.off),
+              missing: Boolean(provider?.missing),
+              uptime: provider?.uptime ?? null,
+              slots: provider?.slots ?? [],
+              rows: [],
+            }
+          : view === 'claimed'
+            ? {
+                key,
+                title: row.model,
+                sub: '',
+                off: false,
+                missing: false,
+                uptime: null,
+                slots: [],
+                rows: [],
+              }
+            : {
+                key,
+                title: row.claims || tr('没有对应的指纹', 'No matching reference'),
+                sub:
+                  row.claims && names.get(row.claims) !== row.claims
+                    ? names.get(row.claims) || ''
+                    : '',
+                off: false,
+                missing: false,
+                uptime: null,
+                slots: [],
+                rows: [],
+              };
+      groups.set(key, group);
+    }
+    group.rows.push(row);
+  }
+  const list = [...groups.values()];
+  for (const group of list)
+    if (view !== 'provider') {
+      group.uptime = average(group.rows.map((row) => row.uptime));
+      group.slots = mergeSlots(group.rows.map((row) => row.slots));
+    }
+  const rank = (group: Group) =>
+    group.rows.some((row) => row.incident)
+      ? 0
+      : group.rows.some((row) => row.active)
+        ? 1
+        : group.off || group.missing
+          ? 3
+          : 2;
+  list.sort((a, b) => rank(a) - rank(b) || a.title.localeCompare(b.title));
+  return { groups: list, hidden };
+}
+
 function App() {
   const [lang, setLang] = useState<Locale>(() => {
     try {
-      const saved = !embedded ? localStorage.getItem('fp-lang') : null;
-      return localeFor(saved || window.__FINGERPRINT__?.lang);
+      return localeFor((!embedded && localStorage.getItem('mc-lang')) || boot().lang);
     } catch {
-      return localeFor(window.__FINGERPRINT__?.lang);
+      return localeFor(boot().lang);
     }
   });
-  const t = lang === 'en' ? en : lang === 'zh-Hant' ? zhHant : zh;
+  language = lang;
   const [theme, setTheme] = useState<'light' | 'dark' | 'system'>(() => {
     try {
-      return (
-        (!embedded && (localStorage.getItem('fp-theme') as any)) ||
-        window.__FINGERPRINT__?.theme ||
-        'system'
-      );
+      return ((!embedded && localStorage.getItem('mc-theme')) || boot().theme || 'system') as
+        'light' | 'dark' | 'system';
     } catch {
-      return (window.__FINGERPRINT__?.theme as 'light' | 'dark') || 'system';
+      return (boot().theme as 'light' | 'dark') || 'system';
     }
   });
-  const [boot, setBoot] = useState<Bootstrap | null>(null);
+  const [state, setState] = useState<PageState | null>(null);
   const [error, setError] = useState('');
-  const [section, setSection] = useState<'detect' | 'lines' | 'history' | 'about'>('detect');
-  const [job, setJob] = useState<Job | null>(null);
-  const [history, setHistory] = useState<Job[]>([]);
-  const [query, setQuery] = useState('');
-  const [provider, setProvider] = useState('all');
-  const [selected, setSelected] = useState<string[]>([]);
-  const [account, setAccount] = useState('');
-  const [headerText, setHeaderText] = useState('');
-  const [headerPresetId, setHeaderPresetId] = useState('');
-  const headerPreset = headerPresets.find((preset) => preset.id === headerPresetId);
-  const headerConfig = useMemo(() => {
+  const [view, setView] = useState<View>(() => {
     try {
-      return { headers: parseRequestHeaders(headerText), error: '' };
-    } catch (error) {
-      return { headers: {}, error: error instanceof Error ? error.message : String(error) };
+      const saved = localStorage.getItem('mc-view');
+      return saved === 'claimed' || saved === 'fingerprint' ? saved : 'provider';
+    } catch {
+      return 'provider';
     }
-  }, [headerText]);
-  const [config, setConfig] = useState({
-    api: 'auto',
-    effort: '',
-    serviceTier: 'default',
-    strict: false,
-    targetParallel: 2,
-    sampleParallel: 3,
-    deadlineSeconds: 300,
-  } as any);
-  const [showAdvanced, setShowAdvanced] = useState(false);
-  const [expanded, setExpanded] = useState<string | null>(null);
-  const [starting, setStarting] = useState(false);
-  const [checkingBank, setCheckingBank] = useState(false);
-  const bankCheckInFlight = useRef(false);
-  const bankCheckTimer = useRef<number>(undefined);
-  const pageMounted = useRef(false);
-  const configValid =
-    integerInRange(config.targetParallel, 1, 3) &&
-    integerInRange(config.sampleParallel, 1, 3) &&
-    integerInRange(config.deadlineSeconds, 10, 900);
+  });
+  const [open, setOpen] = useState<Set<string>>(
+    () => new Set(boot().initialProvider ? [`provider:${boot().initialProvider}`] : []),
+  );
+  const [query, setQuery] = useState('');
+  const [showOff, setShowOff] = useState(false);
+  const [dialog, setDialog] = useState<'settings' | 'about' | null>(null);
+  const [pending, setPending] = useState<Set<string>>(new Set());
+  const focus = useRef(boot().initialProvider || '');
+
   useEffect(() => {
     const media = matchMedia('(prefers-color-scheme: dark)');
     const paint = () => {
@@ -318,343 +378,195 @@ function App() {
     paint();
     media.addEventListener('change', paint);
     try {
-      if (!embedded) localStorage.setItem('fp-theme', theme);
+      if (!embedded) localStorage.setItem('mc-theme', theme);
     } catch {}
     return () => media.removeEventListener('change', paint);
   }, [theme]);
   useEffect(() => {
     document.documentElement.lang = lang;
+    document.title = tr('模型线路检查', 'Model Checker');
     try {
-      if (!embedded) localStorage.setItem('fp-lang', lang);
+      if (!embedded) localStorage.setItem('mc-lang', lang);
     } catch {}
   }, [lang]);
   useEffect(() => {
-    const onMessage = (e: MessageEvent) => {
-      if (e.source !== window.parent) return;
-      const m = e.data;
-      if (m?.magpie === 1 && m.event === 'action' && m.data?.provider?.id) {
-        setProvider(m.data.provider.id);
-        setSection('detect');
-      }
-    };
-    window.addEventListener('message', onMessage);
-    return () => window.removeEventListener('message', onMessage);
-  }, []);
+    try {
+      localStorage.setItem('mc-view', view);
+    } catch {}
+  }, [view]);
   useEffect(
     () =>
       subscribeTheme((next) => {
         setTheme(next.dark ? 'dark' : 'light');
-        const locale = localeFor(next.lang);
-        document.documentElement.lang = locale;
-        setLang(locale);
+        setLang(localeFor(next.lang));
       }),
     [],
   );
-  const checkBank = async (force = false) => {
-    if (!pageMounted.current || bankCheckInFlight.current) return;
-    window.clearTimeout(bankCheckTimer.current);
-    bankCheckInFlight.current = true;
-    setCheckingBank(true);
-    let checkAgainInMs: number | null = 15 * 60 * 1000;
-    try {
-      const result = await api<BankCheckResponse>(`api/bank/check${force ? '?force=1' : ''}`, {
-        method: 'POST',
-      });
-      const { checkAgainInMs: delay, ...bank } = result;
-      checkAgainInMs = delay;
-      setBoot((current) => current && { ...current, ...bank, bankError: undefined });
-    } catch (e) {
-      setBoot(
-        (current) =>
-          current && {
-            ...current,
-            bankUpdate: { state: 'failed', error: String(e) },
-          },
-      );
-    } finally {
-      bankCheckInFlight.current = false;
-      setCheckingBank(false);
-      if (pageMounted.current && checkAgainInMs !== null)
-        bankCheckTimer.current = window.setTimeout(() => void checkBank(), checkAgainInMs + 100);
-    }
-  };
-  const load = async () => {
-    setError('');
-    try {
-      const b = await api<Bootstrap>('api/bootstrap');
-      setBoot(b);
-      setHistory(b.jobs || []);
-      setJob((current) => current || b.jobs.find((j) => !terminal(j.state)) || null);
-      if (window.__FINGERPRINT__?.initialProvider)
-        setProvider(window.__FINGERPRINT__.initialProvider);
-      setError(b.gateway.error || '');
-      if (!b.demo) void checkBank();
-    } catch (e) {
-      setError(String(e));
-    }
-  };
   useEffect(() => {
-    pageMounted.current = true;
-    void load();
-    return () => {
-      pageMounted.current = false;
-      window.clearTimeout(bankCheckTimer.current);
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== window.parent) return;
+      const message = event.data;
+      const id = message?.magpie === 1 && message.event === 'action' && message.data?.provider?.id;
+      if (typeof id !== 'string') return;
+      setView('provider');
+      setOpen((current) => new Set([...current, `provider:${id}`]));
+      focus.current = id;
     };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
+
+  const load = useCallback(async () => {
+    try {
+      const next = await api<PageState>('api/overview');
+      setState(next);
+      setError('');
+      return next;
+    } catch (e) {
+      setError(errorText(e));
+      return null;
+    }
   }, []);
   useEffect(() => {
-    if (!job || terminal(job.state)) return;
-    const controller = new AbortController();
-    const id = job.id;
-    const watch = async () => {
-      let done = false;
-      while (!controller.signal.aborted && !done) {
-        try {
-          const response = await fetch(apiUrl(`api/jobs/${id}/events`), {
-            headers: { Authorization: `Bearer ${token()}` },
-            signal: controller.signal,
-          });
-          if (response.status === 401) location.reload();
-          if (!response.ok || !response.body)
-            throw new Error(`Progress connection: HTTP ${response.status}`);
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = '';
-          try {
-            while (!controller.signal.aborted) {
-              const part = await reader.read();
-              if (part.done) break;
-              buffer += decoder.decode(part.value, { stream: true });
-              let split: number;
-              while ((split = buffer.indexOf('\n\n')) >= 0) {
-                const event = buffer.slice(0, split);
-                buffer = buffer.slice(split + 2);
-                const data = event.split('\n').find((line) => line.startsWith('data: '));
-                if (!data) continue;
-                const next = JSON.parse(data.slice(6)) as Job;
-                setJob((current) => (current?.id === id ? next : current));
-                setHistory((list) => [next, ...list.filter((j) => j.id !== id)]);
-                done = terminal(next.state);
-              }
-            }
-          } finally {
-            await reader.cancel().catch(() => {});
-          }
-        } catch (e) {
-          if (!controller.signal.aborted) setError(String(e));
-        }
-        if (!done && !controller.signal.aborted)
-          await new Promise((resolve) => setTimeout(resolve, 1500));
-      }
+    let alive = true;
+    let timer = 0;
+    const tick = async () => {
+      const next = await load();
+      if (!alive) return;
+      const busy =
+        next?.bank.checking ||
+        next?.providers.some((provider) => provider.models.some((m) => m.checking || m.queued));
+      timer = window.setTimeout(tick, busy ? 3000 : 15000);
     };
-    void watch();
-    return () => controller.abort();
-  }, [job?.id]);
-  const models = boot?.models || [];
-  const providers = useMemo(
-    () => ['all', ...Array.from(new Set(models.map((m) => m.provider)))],
-    [models],
-  );
-  const filtered = models.filter(
-    (m) =>
-      (provider === 'all' || m.provider === provider) &&
-      `${m.name} ${m.id}`.toLowerCase().includes(query.toLowerCase()),
-  );
-  const selectedModels = models.filter((m) => selected.includes(m.id));
-  const effortChoices =
-    selectedModels[0]?.efforts.filter((effort) =>
-      selectedModels.every((model) => model.efforts.includes(effort)),
-    ) || [];
-  const effort = effortChoices.includes(config.effort) ? config.effort : '';
-  const estimate = selected.length * 3;
-  const toggle = (id: string) =>
-    setSelected((s) =>
-      s.includes(id) ? s.filter((x) => x !== id) : s.length < 24 ? [...s, id] : s,
-    );
-  const setField = (k: string, v: any) => setConfig((c: any) => ({ ...c, [k]: v }));
-  const start = async () => {
-    if (!selected.length || starting || headerConfig.error) return;
-    if (account && new Set(selectedModels.map((m) => m.provider)).size > 1) {
-      setError(
-        localize(
-          t,
-          '固定账号时请只选择同一提供商的模型。',
-          '固定帳號時請只選擇同一提供者的模型。',
-          'Select models from one provider when pinning an account.',
-        ),
-      );
-      return;
+    void tick();
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [load]);
+  useEffect(() => {
+    if (!state || !focus.current) return;
+    const target = document.getElementById(`group-provider:${focus.current}`);
+    if (target) {
+      target.scrollIntoView({ block: 'start' });
+      focus.current = '';
     }
-    setStarting(true);
-    setError('');
-    const cfg: RunRequest = {
-      targets: selected.map((model) => ({ model, ...(account ? { account } : {}) })),
-      api: config.api,
-      effort,
-      serviceTier: config.serviceTier,
-      strict: config.strict,
-      targetParallel: Number(config.targetParallel),
-      sampleParallel: Number(config.sampleParallel),
-      deadlineSeconds: Number(config.deadlineSeconds),
-      ...(Object.keys(headerConfig.headers).length ? { headers: headerConfig.headers } : {}),
-    };
+  }, [state, view]);
+
+  const act = async (key: string, path: string, body: unknown) => {
+    setPending((current) => new Set([...current, key]));
     try {
-      const j = await api<Job>('api/jobs', { method: 'POST', body: JSON.stringify(cfg) });
-      setHeaderText('');
-      setHeaderPresetId('');
-      setJob(j);
-      setHistory((h) => [j, ...h.filter((x) => x.id !== j.id)]);
-      setExpanded(j.results[0]?.id || null);
+      await api(path, body);
+      setError('');
     } catch (e) {
-      setError(String(e));
+      setError(errorText(e));
     } finally {
-      setStarting(false);
-    }
-  };
-  const cancel = async (id: string) => {
-    try {
-      const x = await api<Job>(`api/jobs/${id}/cancel`, { method: 'POST' });
-      setJob((current) => (current?.id === id ? x : current));
-      setHistory((list) => list.map((item) => (item.id === id ? x : item)));
-    } catch (e) {
-      setError(String(e));
-    }
-  };
-  const download = async (id: string) => {
-    try {
-      const r = await fetch(apiUrl(`api/jobs/${id}/export`), {
-        headers: token() ? { Authorization: `Bearer ${token()}` } : {},
+      await load();
+      setPending((current) => {
+        const next = new Set(current);
+        next.delete(key);
+        return next;
       });
-      if (!r.ok) throw new Error('Export failed');
-      const blob = await r.blob();
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = `fingerprint-${id}.json`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-    } catch (e) {
-      setError(String(e));
     }
   };
-  const deleteJob = async (id: string) => {
-    try {
-      await api(`api/jobs/${id}`, { method: 'DELETE' });
-      setHistory((h) => h.filter((x) => x.id !== id));
-      if (job?.id === id) setJob(null);
-    } catch (e) {
-      setError(String(e));
-    }
-  };
+  const check = (lines: string[], key = lines[0]) =>
+    act(`check:${key}`, 'api/lines/check', { lines });
+  const configure = (line: string, patch: Record<string, unknown>) =>
+    act(`config:${line}`, 'api/lines/config', { line, ...patch });
+  const release = (line: string) => act(`release:${line}`, 'api/lines/unquarantine', { line });
+  const checkBank = () => act('bank', 'api/bank/check', {});
+
+  const { groups, hidden } = useMemo(
+    () => (state ? groupsOf(state, view, query, showOff) : { groups: [], hidden: 0 }),
+    [state, view, query, showOff, lang],
+  );
+  const totals = useMemo(() => {
+    const rows = state?.providers.flatMap((provider) => provider.models) || [];
+    return {
+      providers: state?.providers.length || 0,
+      lines: rows.length,
+      active: rows.filter((row) => row.active).length,
+      quarantined: rows.filter((row) => row.incident).length,
+    };
+  }, [state]);
+  const referenceOptions = useMemo(
+    () =>
+      (state?.references || []).map((reference) => ({ value: reference.id, label: reference.id })),
+    [state?.references],
+  );
+  const toggle = (key: string) =>
+    setOpen((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+
   return (
     <div className={`app-shell ${embedded ? 'embedded' : 'standalone'}`}>
-      {!embedded && <h1 className="standalone-title">Model Checker</h1>}
+      {!embedded && <h1 className="standalone-title">{tr('模型线路检查', 'Model Checker')}</h1>}
       <div className="page-tools">
-        <nav
-          className="segs"
-          aria-label={localize(t, '指纹检测视图', '指紋檢測檢視', 'Fingerprint views')}
-          role="tablist"
-          onKeyDown={(e) => {
-            if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
-              e.preventDefault();
-              const tabs = ['detect', 'lines', 'history', 'about'] as const;
-              const index = tabs.indexOf(section);
-              const next =
-                e.key === 'Home'
-                  ? tabs[0]
-                  : e.key === 'End'
-                    ? tabs[3]
-                    : tabs[(index + (e.key === 'ArrowRight' ? 1 : 2)) % tabs.length];
-              setSection(next);
-              document.getElementById(`tab-${next}`)?.focus();
-            }
-          }}
-        >
-          <button
-            className={`opt ${section === 'detect' ? 'on' : ''}`}
-            id="tab-detect"
-            role="tab"
-            aria-selected={section === 'detect'}
-            aria-controls="fingerprint-panel"
-            tabIndex={section === 'detect' ? 0 : -1}
-            onClick={() => setSection('detect')}
-          >
-            {t.detect}
-          </button>
-          <button
-            className={`opt ${section === 'lines' ? 'on' : ''}`}
-            id="tab-lines"
-            role="tab"
-            aria-selected={section === 'lines'}
-            aria-controls="fingerprint-panel"
-            tabIndex={section === 'lines' ? 0 : -1}
-            onClick={() => setSection('lines')}
-          >
-            {t.lines}
-          </button>
-          <button
-            className={`opt ${section === 'history' ? 'on' : ''}`}
-            id="tab-history"
-            role="tab"
-            aria-selected={section === 'history'}
-            aria-controls="fingerprint-panel"
-            tabIndex={section === 'history' ? 0 : -1}
-            onClick={() => setSection('history')}
-          >
-            {t.history}
-            {history.length > 0 && <span className="tab-count">{history.length}</span>}
-          </button>
-          <button
-            className={`opt ${section === 'about' ? 'on' : ''}`}
-            id="tab-about"
-            role="tab"
-            aria-selected={section === 'about'}
-            aria-controls="fingerprint-panel"
-            tabIndex={section === 'about' ? 0 : -1}
-            onClick={() => setSection('about')}
-          >
-            {t.about}
-          </button>
+        <nav className="segs" aria-label={tr('分组方式', 'Group by')}>
+          {(
+            [
+              ['provider', tr('按 Provider', 'By provider')],
+              ['claimed', tr('按宣称模型', 'By claimed model')],
+              ['fingerprint', tr('按指纹', 'By fingerprint')],
+            ] as const
+          ).map(([value, label]) => (
+            <button
+              key={value}
+              className={`opt ${view === value ? 'on' : ''}`}
+              aria-pressed={view === value}
+              onClick={() => setView(value)}
+            >
+              {label}
+            </button>
+          ))}
         </nav>
         <div className="page-status">
-          {boot?.demo ? (
-            <span className="badge">{t.demo}</span>
-          ) : (
-            <span className="service-dot" role="status">
-              <i className={boot?.gateway.reachable ? '' : 'bad'} />
-              {!boot
-                ? error
-                  ? t.offline
-                  : localize(t, '正在连接…', '正在連線…', 'Connecting…')
-                : boot.gateway.reachable
-                  ? t.ready
-                  : t.offline}
-            </span>
-          )}
+          <span className="service-dot" role="status">
+            <i className={state?.enabled && !error ? '' : 'bad'} />
+            {!state
+              ? error
+                ? tr('服务离线', 'Offline')
+                : tr('正在连接…', 'Connecting…')
+              : state.enabled
+                ? tr('监控运行中', 'Monitoring')
+                : tr('监控未启动', 'Monitoring off')}
+          </span>
           <button
             className="icon icon-button"
-            onClick={load}
-            aria-label={localize(
-              t,
-              '刷新模型与检测历史',
-              '重新整理模型與檢測歷史',
-              'Refresh models and history',
-            )}
-            title={localize(t, '刷新', '重新整理', 'Refresh')}
+            onClick={() => void load()}
+            aria-label={tr('刷新', 'Refresh')}
+            title={tr('刷新', 'Refresh')}
           >
             <ArrowClockwise size={15} />
           </button>
+          <button
+            className="icon icon-button"
+            onClick={() => setDialog('settings')}
+            aria-label={tr('设置', 'Settings')}
+            title={tr('设置', 'Settings')}
+          >
+            <Gear size={15} />
+          </button>
+          <button
+            className="icon icon-button"
+            onClick={() => setDialog('about')}
+            aria-label={tr('关于与致谢', 'About')}
+            title={tr('关于与致谢', 'About')}
+          >
+            <Info size={15} />
+          </button>
           {!embedded && (
             <>
-              <button
-                className="text"
-                onClick={() =>
-                  setLang(lang === 'en' ? 'zh-Hans' : lang === 'zh-Hans' ? 'zh-Hant' : 'en')
-                }
-              >
-                {lang === 'en' ? '简体中文' : lang === 'zh-Hans' ? '繁體中文' : 'English'}
+              <button className="text" onClick={() => setLang(lang === 'en' ? 'zh-Hans' : 'en')}>
+                {lang === 'en' ? '中文' : 'English'}
               </button>
               <button
                 className="icon icon-button"
-                aria-label={localize(t, `主题：${theme}`, `主題：${theme}`, `Theme: ${theme}`)}
+                aria-label={tr('主题', 'Theme')}
                 onClick={() =>
                   setTheme(theme === 'light' ? 'dark' : theme === 'dark' ? 'system' : 'light')
                 }
@@ -671,1258 +583,752 @@ function App() {
           )}
         </div>
       </div>
-      <main
-        className="main"
-        id="fingerprint-panel"
-        role="tabpanel"
-        aria-labelledby={`tab-${section}`}
-      >
+      <main className="main">
         {error && (
           <div className="notice error" role="alert">
-            <WarningCircle size={18} />
+            <WarningCircle size={16} />
             <span>{error}</span>
-            <button onClick={load} aria-label={localize(t, '重新连接', '重新連線', 'Reconnect')}>
-              <ArrowClockwise size={16} />
+          </div>
+        )}
+        {state && !state.enabled && (
+          <div className="notice warn">
+            <WarningCircle size={16} />
+            <span>{state.reason}</span>
+            <button className="text primary" onClick={() => setDialog('settings')}>
+              {tr('打开设置', 'Open settings')}
             </button>
           </div>
         )}
-        {section === 'lines' ? (
-          <Lines t={t} />
-        ) : section === 'history' ? (
-          <History
-            history={history}
-            t={t}
-            onCancel={cancel}
-            onDownload={download}
-            onDelete={deleteJob}
-          />
-        ) : section === 'about' ? (
-          <About t={t} />
-        ) : (
-          <>
-            <div className="intro">
-              <p>
-                {localize(
-                  t,
-                  '选择模型，用同一组挑战比较响应指纹。',
-                  '選擇模型，用同一組挑戰比較回應指紋。',
-                  'Select models to compare their fingerprints with shared challenges.',
-                )}
-              </p>
-              <div className="bank-tools">
-                {boot?.bank ? (
-                  <span title={boot.bank.builtAt}>
-                    {localize(t, '参考库', '參考庫', 'Reference bank')} ·{' '}
-                    {boot.bank.modelCount ?? '—'} {localize(t, '个模型', '個模型', 'models')}
-                  </span>
-                ) : (
-                  <span>
-                    {boot?.bankStatus.state === 'cached'
-                      ? localize(t, '参考库已缓存', '參考庫已快取', 'Reference data cached')
-                      : localize(t, '参考库未加载', '參考庫尚未載入', 'Reference data not loaded')}
-                  </span>
-                )}
-                {boot && !boot.demo && (
-                  <button
-                    className="ghost-button bank-download"
-                    type="button"
-                    onClick={() => void checkBank(true)}
-                    disabled={checkingBank || starting}
-                  >
-                    {checkingBank ? (
-                      <CircleNotch size={14} className="spin" />
-                    ) : (
-                      <ArrowClockwise size={14} />
-                    )}
-                    {boot.localBank
-                      ? checkingBank
-                        ? localize(t, '正在读取…', '正在讀取…', 'Loading…')
-                        : localize(t, '重新读取参考库', '重新讀取參考庫', 'Reload reference data')
-                      : checkingBank
-                        ? localize(t, '正在检查…', '正在檢查…', 'Checking…')
-                        : localize(t, '检查更新', '檢查更新', 'Check for updates')}
-                  </button>
-                )}
-                {!checkingBank && boot?.bankUpdate?.state === 'updated' && (
-                  <span role="status">
-                    {localize(t, '参考库已更新', '參考庫已更新', 'Reference data updated')}
-                  </span>
-                )}
-                {!checkingBank && boot?.bankUpdate?.state === 'current' && (
-                  <span role="status">
-                    {localize(t, '参考库已是最新', '參考庫已是最新', 'Reference data is current')}
-                  </span>
-                )}
-                {!checkingBank && boot?.bankUpdate?.state === 'failed' && (
-                  <span className="bank-error" role="status" title={boot.bankUpdate.error}>
-                    {localize(
-                      t,
-                      boot.bank
-                        ? '检查失败，继续使用当前参考库。'
-                        : '参考库检查或下载失败，请重试。',
-                      boot.bank
-                        ? '檢查失敗，繼續使用目前參考庫。'
-                        : '參考庫檢查或下載失敗，請重試。',
-                      boot.bank
-                        ? 'Update check failed. The current reference data remains active.'
-                        : 'Reference data check or download failed. Please retry.',
-                    )}
-                  </span>
-                )}
-                {boot?.bankError && (
-                  <span className="bank-error" role="alert">
-                    {boot.bankError}
-                  </span>
-                )}
-              </div>
-            </div>
-            {boot && !boot.demo && !boot.localBank && (
-              <p className="source-note">
-                {localize(
-                  t,
-                  '默认参考源：lm.ikale.io，备用 cdn.jsdmirror.com。打开插件后会自动检查更新，发现新版本会后台更新；来源站点会看到 IP，不接收凭证、提示词或模型回答。',
-                  '預設參考來源：lm.ikale.io，備用 cdn.jsdmirror.com。打開插件後會自動檢查更新，發現新版本會在背景更新；來源網站會看到 IP，不接收憑證、提示詞或模型回答。',
-                  'Default reference sources: lm.ikale.io, with cdn.jsdmirror.com as fallback. The plugin checks for updates when opened and updates the cache when a new snapshot is available; these hosts see your IP, but receive no credentials, prompts or replies.',
-                )}
-              </p>
-            )}
-            {boot?.demo && (
-              <div className="notice demo">
-                <Lightning size={15} />
-                <span>
-                  {localize(
-                    t,
-                    '示例数据，可直接试用检测流程。',
-                    '示例資料，可直接試用檢測流程。',
-                    'Demo data. Try the detection workflow.',
-                  )}
+        {state?.providersError && (
+          <div className="notice warn">
+            <WarningCircle size={16} />
+            <span>
+              {tr('读取 Magpie provider 失败：', 'Could not read Magpie providers: ')}
+              {state.providersError}
+            </span>
+          </div>
+        )}
+        {state?.lastTailError && (
+          <div className="notice warn">
+            <WarningCircle size={16} />
+            <span>
+              {tr('读取用量日志失败：', 'Could not read the usage log: ')}
+              {state.lastTailError}
+            </span>
+          </div>
+        )}
+        {state && (
+          <div className="summary">
+            <span>
+              {tr(
+                `${totals.providers} 个 provider · ${totals.lines} 条线路 · ${totals.active} 在用`,
+                `${totals.providers} providers · ${totals.lines} lines · ${totals.active} in use`,
+              )}
+              {totals.quarantined > 0 && (
+                <b className="red">
+                  {tr(` · ${totals.quarantined} 已隔离`, ` · ${totals.quarantined} quarantined`)}
+                </b>
+              )}
+            </span>
+            <span className="bank">
+              {state.bank.state === 'ready'
+                ? tr(
+                    `参考库 ${state.references.length} 个模型 · ${state.bank.builtAt ? clock(state.bank.builtAt) : ''}`,
+                    `Reference: ${state.references.length} models · ${state.bank.builtAt ? clock(state.bank.builtAt) : ''}`,
+                  )
+                : tr('参考库未加载', 'Reference data not loaded')}
+              {state.bank.update.state === 'failed' && (
+                <span className="amber" title={state.bank.update.error}>
+                  {tr(' · 更新失败', ' · update failed')}
                 </span>
-              </div>
-            )}
-            <div className="workspace-grid">
-              <section className="list panel models-panel">
-                <div className="panel-title">
-                  <div>
-                    <h2>
-                      {localize(t, '选择模型', '選擇模型', 'Models')}{' '}
-                      <span className="section-count">{models.length}</span>
-                    </h2>
-                  </div>
-                  <span className="selection-count">
-                    {selected.length} {t.selected}
-                  </span>
-                  <button
-                    className="text ghost-button"
-                    onClick={() => setSelected([])}
-                    disabled={!selected.length}
-                  >
-                    {t.clear}
-                  </button>
-                </div>
-                <div className="filter-row">
-                  <div className="search">
-                    <MagnifyingGlass size={17} />
-                    <input
-                      placeholder={t.search}
-                      aria-label={t.search}
-                      value={query}
-                      onChange={(e) => setQuery(e.target.value)}
-                    />
-                  </div>
-                  <AppMenu
-                    label={t.provider}
-                    value={provider}
-                    options={providers.map((p) => ({
-                      value: p,
-                      label: p === 'all' ? t.provider : p,
-                    }))}
-                    onChange={setProvider}
-                  />
-                </div>
-                <div className="model-list">
-                  {filtered.length ? (
-                    filtered.map((m) => (
-                      <label
-                        className={`row model model-row ${selected.includes(m.id) ? 'selected' : ''}`}
-                        key={m.id}
-                      >
-                        <input
-                          type="checkbox"
-                          aria-label={`${m.name} · ${m.id}`}
-                          checked={selected.includes(m.id)}
-                          onChange={() => toggle(m.id)}
-                        />
-                        <span className="who model-name">
-                          <strong className="name">{m.name}</strong>
-                          <small className="sub">{m.id}</small>
-                        </span>
-                        <span className="model-endpoint">
-                          {m.nativeEndpoints?.[0]?.replace('/v1/', '') || 'chat'}
-                        </span>
-                      </label>
-                    ))
-                  ) : (
-                    <div className="empty-state">
-                      <List size={26} />
-                      <p>
-                        {boot
-                          ? t.noModels
-                          : localize(
-                              t,
-                              '正在加载模型与参考库…',
-                              '正在載入模型與參考庫…',
-                              'Loading models and reference data…',
-                            )}
-                      </p>
-                    </div>
-                  )}
-                </div>
-              </section>
-              <section className="list panel config-panel">
-                <div className="panel-title">
-                  <div>
-                    <h2>{t.settings}</h2>
-                  </div>
-                </div>
-                <label>
-                  {t.account}
-                  <input
-                    value={account}
-                    list="account-options"
-                    onChange={(e) => setAccount(e.target.value)}
-                    placeholder={localize(
-                      t,
-                      '可选：账号 ID 或名称',
-                      '可選：帳號 ID 或名稱',
-                      'Optional account ID or name',
-                    )}
-                  />
-                  <datalist id="account-options">
-                    {(boot?.accounts || [])
-                      .filter(
-                        (a) =>
-                          !selectedModels.length ||
-                          selectedModels.some((m) => m.provider === a.provider),
-                      )
-                      .map((a) => (
-                        <option key={`${a.provider}/${a.id}`} value={a.id}>
-                          {a.name} · {a.provider}
-                        </option>
-                      ))}
-                  </datalist>
-                </label>
-                <div className="two-col">
-                  <label>
-                    {t.protocol}
-                    <AppMenu
-                      label={t.protocol}
-                      value={config.api}
-                      options={[
-                        { value: 'auto', label: 'Auto' },
-                        { value: 'chat_completions', label: 'chat_completions' },
-                        { value: 'responses', label: 'responses' },
-                        { value: 'messages', label: 'messages' },
-                      ]}
-                      onChange={(value) => setField('api', value)}
-                    />
-                  </label>
-                  <label>
-                    {t.effort}
-                    <AppMenu
-                      label={t.effort}
-                      value={effort}
-                      options={[
-                        { value: '', label: 'Default' },
-                        ...effortChoices.map((value) => ({ value, label: value })),
-                      ]}
-                      onChange={(value) => setField('effort', value)}
-                    />
-                  </label>
-                </div>
-                <div className="switch-row">
-                  <div>
-                    <strong>{localize(t, '完整样本', '完整樣本', 'Complete samples')}</strong>
-                    <small>
-                      {localize(
-                        t,
-                        '仅接受完整的 3 条采样',
-                        '僅接受完整的 3 條取樣',
-                        'Require all three samples',
-                      )}
-                    </small>
-                  </div>
-                  <button
-                    className={`lib-switch switch ${config.strict ? 'on' : ''}`}
-                    role="switch"
-                    aria-label={t.strict}
-                    aria-checked={config.strict}
-                    onClick={() => setField('strict', !config.strict)}
-                  >
-                    <i />
-                  </button>
-                </div>
-                <button
-                  className="advanced-toggle"
-                  aria-expanded={showAdvanced}
-                  aria-controls="run-advanced"
-                  onClick={() => setShowAdvanced(!showAdvanced)}
-                >
-                  {showAdvanced ? '−' : '+'}{' '}
-                  {localize(t, '高级设置', '進階設定', 'Advanced settings')}
-                </button>
-                {showAdvanced && (
-                  <div className="advanced" id="run-advanced">
-                    <label>
-                      {localize(t, '客户端标识预设', '用戶端識別預設', 'Client identity preset')}
-                      <AppMenu
-                        label={localize(t, '请求头预设', '請求標頭預設', 'Request header preset')}
-                        value={headerPresetId}
-                        disabled={starting}
-                        options={[
-                          { value: '', label: localize(t, '自定义', '自訂', 'Custom') },
-                          ...headerPresets.map((preset) => ({
-                            value: preset.id,
-                            label: preset.name,
-                          })),
-                        ]}
-                        onChange={(id) => {
-                          setHeaderPresetId(id);
-                          const preset = headerPresets.find((candidate) => candidate.id === id);
-                          if (preset) setHeaderText(presetHeaderText(preset));
-                        }}
-                      />
-                    </label>
-                    <p className="muted-line">
-                      {headerPreset && `${headerPreset.name} ${headerPreset.version} · `}
-                      {localize(
-                        t,
-                        '选择预设会替换下方内容，填入后仍可编辑。预设只设置客户端标识，不改变 API 协议。',
-                        '選擇預設會取代下方內容，填入後仍可編輯。預設只設定用戶端識別，不變更 API 協定。',
-                        'Selecting a preset replaces the text below; you can then edit it. Presets set client identity, not the API protocol.',
-                      )}
-                    </p>
-                    {headerPreset?.scope === 'openai' && (
-                      <p className="muted-line">
-                        {localize(
-                          t,
-                          '此预设来自 OpenCode 的 OpenAI 连接；User-Agent 使用产品与版本前缀。',
-                          '此預設來自 OpenCode 的 OpenAI 連線；User-Agent 使用產品與版本前綴。',
-                          'This preset is from OpenCode’s OpenAI integration; its User-Agent uses the product/version prefix.',
-                        )}
-                      </p>
-                    )}
-                    {headerPreset?.scope === 'openrouter' && (
-                      <p className="muted-line">
-                        {localize(
-                          t,
-                          '此预设来自该客户端的 OpenRouter 连接。',
-                          '此預設來自該用戶端的 OpenRouter 連線。',
-                          'This preset comes from the client’s OpenRouter integration.',
-                        )}
-                      </p>
-                    )}
-                    {headerPreset?.scope === 'cline' && (
-                      <p className="muted-line">
-                        {localize(
-                          t,
-                          '此预设来自 Cline 自营 API 连接，不是其直连 OpenRouter 的默认请求头。',
-                          '此預設來自 Cline 自營 API 連線，不是其直連 OpenRouter 的預設標頭。',
-                          'This preset is from Cline’s first-party API, not its direct OpenRouter connection.',
-                        )}
-                      </p>
-                    )}
-                    <label htmlFor="request-headers">
-                      {localize(t, '自定义请求头', '自訂請求標頭', 'Custom request headers')}
-                      <textarea
-                        id="request-headers"
-                        rows={3}
-                        disabled={starting}
-                        spellCheck={false}
-                        autoComplete="off"
-                        placeholder={'User-Agent: my-client/1.0\nX-Client-Name: fingerprint'}
-                        value={headerText}
-                        aria-invalid={!!headerConfig.error}
-                        aria-describedby="request-headers-help request-headers-error"
-                        onChange={(event) => {
-                          setHeaderText(event.target.value);
-                          setHeaderPresetId('');
-                        }}
-                      />
-                    </label>
-                    <p className="muted-line" id="request-headers-help">
-                      {localize(
-                        t,
-                        '每行一个 Name: value，仅用于本批采样。请求头的值不写入历史或导出；认证与路由沿用 Magpie 配置。',
-                        '每行一個 Name: value，僅用於本批取樣。標頭值不寫入歷史或匯出；驗證與路由沿用 Magpie 設定。',
-                        'One Name: value per line, for this batch only. Values are not saved in history or exports; Magpie manages authentication and routing.',
-                      )}
-                    </p>
-                    <p className="muted-line">
-                      {localize(
-                        t,
-                        '普通 API 供应商通常会转发 User-Agent；其他头名需加入该供应商的 passHeaders 列表。订阅账号可能使用固定请求头。',
-                        '一般 API 供應商通常會轉送 User-Agent；其他標頭名稱需加入該供應商的 passHeaders 清單。訂閱帳號可能使用固定標頭。',
-                        'API providers normally forward User-Agent. Add other header names to the provider’s passHeaders list. Subscription accounts may use fixed headers.',
-                      )}
-                      {!headerConfig.error && Object.keys(headerConfig.headers).length > 0 && (
-                        <code className="header-forwarding-names">
-                          passHeaders: {Object.keys(headerConfig.headers).join(', ')}
-                        </code>
-                      )}
-                    </p>
-                    {headerConfig.error && (
-                      <p className="muted-line" id="request-headers-error" role="alert">
-                        {headerConfig.error}
-                      </p>
-                    )}
-                    <label>
-                      {t.tier}
-                      <AppMenu
-                        label={t.tier}
-                        value={config.serviceTier}
-                        options={[
-                          { value: 'default', label: 'Default' },
-                          { value: 'flex', label: 'Flex' },
-                          { value: 'fast', label: 'Fast' },
-                          { value: 'ultrafast', label: 'Ultra-fast' },
-                        ]}
-                        onChange={(value) => setField('serviceTier', value)}
-                      />
-                    </label>
-                    <div className="three-col">
-                      <label>
-                        {t.targetParallel}
-                        <input
-                          type="number"
-                          min="1"
-                          max="3"
-                          aria-invalid={!integerInRange(config.targetParallel, 1, 3)}
-                          value={config.targetParallel}
-                          onChange={(e) => setField('targetParallel', e.target.value)}
-                        />
-                      </label>
-                      <label>
-                        {t.sampleParallel}
-                        <input
-                          type="number"
-                          min="1"
-                          max="3"
-                          aria-invalid={!integerInRange(config.sampleParallel, 1, 3)}
-                          value={config.sampleParallel}
-                          onChange={(e) => setField('sampleParallel', e.target.value)}
-                        />
-                      </label>
-                      <label>
-                        {t.deadline}
-                        <input
-                          type="number"
-                          min="10"
-                          max="900"
-                          aria-invalid={!integerInRange(config.deadlineSeconds, 10, 900)}
-                          value={config.deadlineSeconds}
-                          onChange={(e) => setField('deadlineSeconds', e.target.value)}
-                        />
-                      </label>
-                    </div>
-                    {!configValid && (
-                      <p className="muted-line" role="alert">
-                        {localize(
-                          t,
-                          '并行数须为 1–3 的整数，超时须为 10–900 的整数秒。',
-                          '並行數須為 1–3 的整數，逾時須為 10–900 的整數秒。',
-                          'Parallelism must be an integer from 1–3; deadline must be 10–900 whole seconds.',
-                        )}
-                      </p>
-                    )}
-                  </div>
-                )}
-                <div className="run-footer">
-                  <div>
-                    <span>{t.estimated}</span>
-                    <strong>{estimate}</strong>
-                    <small>3 × {selected.length || 0}</small>
-                  </div>
-                  <button
-                    className="text primary primary-button"
-                    disabled={
-                      !selected.length ||
-                      !configValid ||
-                      !!headerConfig.error ||
-                      starting ||
-                      history.some((j) => !terminal(j.state))
-                    }
-                    onClick={start}
-                  >
-                    <Play size={17} weight="fill" />
-                    {t.start}
-                  </button>
-                </div>
-              </section>
-            </div>
-            {job && (
-              <JobView
-                job={job}
-                t={t}
-                expanded={expanded}
-                setExpanded={setExpanded}
-                onCancel={() => cancel(job.id)}
-                onDownload={() => download(job.id)}
+              )}
+              <button
+                className="text"
+                disabled={state.bank.checking || pending.has('bank')}
+                onClick={() => void checkBank()}
+              >
+                {state.bank.checking || pending.has('bank')
+                  ? tr('检查中…', 'Checking…')
+                  : tr('检查更新', 'Check for updates')}
+              </button>
+            </span>
+          </div>
+        )}
+        {state && (
+          <div className="filters">
+            <input
+              type="search"
+              value={query}
+              placeholder={tr('搜索 provider 或模型', 'Search providers or models')}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={showOff}
+                onChange={(event) => setShowOff(event.target.checked)}
               />
-            )}
-          </>
+              {tr('显示已关闭的 provider', 'Show providers that are off')}
+              {hidden > 0 && !showOff && <small>({hidden})</small>}
+            </label>
+            <span className="filters-actions">
+              <button className="text" onClick={() => setOpen(new Set(groups.map((g) => g.key)))}>
+                {tr('全部展开', 'Expand all')}
+              </button>
+              <button className="text" onClick={() => setOpen(new Set())}>
+                {tr('全部折叠', 'Collapse all')}
+              </button>
+            </span>
+          </div>
+        )}
+        {state && !groups.length && (
+          <div className="empty">
+            {query
+              ? tr('没有匹配的线路。', 'No lines match.')
+              : tr(
+                  '还没有线路：provider 列表里勾选的模型、用量日志里出现过的线路都会显示在这里。',
+                  'No lines yet: models ticked in a provider and lines seen in the usage log appear here.',
+                )}
+          </div>
+        )}
+        <div className="groups">
+          {state &&
+            groups.map((group) => (
+              <GroupCard
+                key={group.key}
+                group={group}
+                view={view}
+                open={open.has(group.key)}
+                onToggle={() => toggle(group.key)}
+                enabled={state.enabled}
+                pending={pending}
+                references={referenceOptions}
+                onCheck={check}
+                onConfigure={configure}
+                onRelease={release}
+              />
+            ))}
+        </div>
+        {state && state.recent.length > 0 && (
+          <details className="recent">
+            <summary>
+              <ClockCounterClockwise size={14} />
+              {tr(`最近检测（${state.recent.length}）`, `Recent checks (${state.recent.length})`)}
+            </summary>
+            <CheckList checks={state.recent} showLine />
+          </details>
         )}
       </main>
+      {dialog === 'settings' && state && (
+        <SettingsDialog state={state} onClose={() => setDialog(null)} />
+      )}
+      {dialog === 'about' && (
+        <AboutDialog version={state?.version} onClose={() => setDialog(null)} />
+      )}
     </div>
   );
 }
 
-function JobView({
-  job,
-  t,
-  expanded,
-  setExpanded,
-  onCancel,
-  onDownload,
+function GroupCard({
+  group,
+  view,
+  open,
+  onToggle,
+  enabled,
+  pending,
+  references,
+  onCheck,
+  onConfigure,
+  onRelease,
 }: {
-  job: Job;
-  t: Text;
-  expanded: string | null;
-  setExpanded: (x: string | null) => void;
-  onCancel: () => void;
-  onDownload: () => void;
+  group: Group;
+  view: View;
+  open: boolean;
+  onToggle: () => void;
+  enabled: boolean;
+  pending: Set<string>;
+  references: { value: string; label: string }[];
+  onCheck: (lines: string[], key?: string) => void;
+  onConfigure: (line: string, patch: Record<string, unknown>) => void;
+  onRelease: (line: string) => void;
 }) {
-  const [showExport, setShowExport] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const exportArea = useRef<HTMLTextAreaElement>(null);
-  const total = job.results.length || job.config.targets.length;
-  const done = job.results.filter((r) => r.state === 'completed').length;
-  const finishedSamples = job.results
-    .flatMap((r) => r.samples)
-    .filter((s) => !['queued', 'waiting', 'streaming'].includes(s.state)).length;
-  const json = JSON.stringify({ schema: 'magpie-fingerprint/v1', ...job }, null, 2);
-  const copy = async () => {
-    try {
-      if (!navigator.clipboard) throw new Error('Clipboard unavailable');
-      await navigator.clipboard.writeText(json);
-      setCopied(true);
-    } catch {
-      exportArea.current?.focus();
-      exportArea.current?.select();
-      setCopied(document.execCommand('copy'));
-    }
-  };
+  const quarantined = group.rows.filter((row) => row.incident).length;
+  const active = group.rows.filter((row) => row.active).length;
+  const checkable = group.rows.filter((row) => row.judgeable && !row.checking && !row.queued);
   return (
-    <section className="results">
-      <div className="results-head">
-        <div>
-          <h2>{terminal(job.state) ? t.results : t.live}</h2>
-        </div>
-        <div className="result-actions">
-          <span className={`status ${job.state}`}>
-            {job.state === 'running' && <CircleNotch className="spin" size={14} />}{' '}
-            {stateLabel(t, job.state)}
+    <section
+      id={`group-${group.key}`}
+      className={`group ${open ? 'open' : ''} ${group.off || group.missing ? 'off' : ''}`}
+    >
+      <div className="group-head">
+        <button className="group-toggle" aria-expanded={open} onClick={onToggle}>
+          <CaretRight size={12} className="chevron" />
+          <span className="group-title">
+            <strong>{group.title}</strong>
+            {group.sub && <small>{group.sub}</small>}
           </span>
-          {['queued', 'running'].includes(job.state) ? (
-            <button className="danger-button" onClick={onCancel}>
-              <Stop size={16} />
-              {t.cancel}
-            </button>
-          ) : (
-            <button className="ghost-button" onClick={() => setShowExport(true)}>
-              <DownloadSimple size={16} />
-              {t.export}
-            </button>
+          <span className="group-badges">
+            {group.off && <Badge tone="muted">{tr('已关闭', 'Off')}</Badge>}
+            {group.missing && (
+              <Badge tone="muted">{tr('Magpie 中已不存在', 'Gone from Magpie')}</Badge>
+            )}
+            {quarantined > 0 && (
+              <Badge tone="red">{tr(`${quarantined} 已隔离`, `${quarantined} quarantined`)}</Badge>
+            )}
+            {active > 0 && <Badge tone="green">{tr(`${active} 在用`, `${active} in use`)}</Badge>}
+          </span>
+          <span className="group-count">
+            {view === 'provider'
+              ? tr(
+                  `${group.rows.length} 个模型`,
+                  `${group.rows.length} model${group.rows.length === 1 ? '' : 's'}`,
+                )
+              : tr(
+                  `${group.rows.length} 个 provider`,
+                  `${group.rows.length} provider${group.rows.length === 1 ? '' : 's'}`,
+                )}
+          </span>
+        </button>
+        <button
+          className="text group-check"
+          disabled={!enabled || !checkable.length || pending.has(`check:${group.key}`)}
+          title={tr(
+            '检测这一组里所有能判定的线路',
+            'Check every line in this group that has a reference',
           )}
-        </div>
+          onClick={() =>
+            onCheck(
+              checkable.map((row) => row.line),
+              group.key,
+            )
+          }
+        >
+          <Play size={12} />
+          {tr('全部检测', 'Check all')}
+        </button>
       </div>
-      <div className="progress-track">
-        <i
-          style={{
-            width: `${total ? Math.round((finishedSamples / (total * 3)) * 100) : 0}%`,
-          }}
-        />
-      </div>
-      <div className="result-meta">
-        <span>
-          {finishedSamples}/{total * 3}{' '}
-          {localize(t, '条采样已结束', '條取樣已結束', 'samples finished')} · {done}/{total}{' '}
-          {localize(t, '个模型完成', '個模型完成', 'models completed')}
-        </span>
-        <span>
-          {job.demo && <b className="demo-chip">{t.demo}</b>}
-          {new Date(job.createdAt).toLocaleString()}
-        </span>
-      </div>
-      <div className="run-context">
-        <span title={job.bank.builtAt}>
-          {localize(t, '参考库', '參考庫', 'Reference')}: {job.bank.builtAt.slice(0, 19)}
-        </span>
-        <span>SDK {job.bank.sdk}</span>
-        <span>
-          {job.config.effort || 'default'} · {job.config.serviceTier}
-        </span>
-      </div>
-      {job.error && (
-        <div className="notice error" role="alert">
-          {job.error}
+      {group.slots.length > 0 && (
+        <div className="group-uptime">
+          <Uptime value={group.uptime} slots={group.slots} />
         </div>
       )}
-      <details className="challenge-details">
-        <summary>
-          {localize(
-            t,
-            '本批次共享的 3 个挑战',
-            '本批次共用的 3 個挑戰',
-            'Three challenges shared across this batch',
-          )}
-        </summary>
-        {job.challenges.map((c, i) => (
-          <div key={c.id}>
-            <b>
-              {i + 1} · {c.expected_count} {localize(t, '个数字', '個數字', 'numbers')}
-            </b>
-            <p>{c.prompt}</p>
-          </div>
-        ))}
-      </details>
-      {job.results.map((r: TargetResult) => (
-        <ResultRow
-          key={r.id}
-          r={r}
-          demo={job.demo}
-          t={t}
-          expanded={expanded === r.id}
-          toggle={() => setExpanded(expanded === r.id ? null : r.id)}
-        />
-      ))}
-      {showExport && (
-        <div
-          className="export-sheet"
-          role="dialog"
-          aria-modal="true"
-          aria-label={t.export}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') setShowExport(false);
-          }}
-        >
-          <div className="export-head">
-            <strong>{t.export}</strong>
-            <button
-              className="icon icon-button"
-              aria-label={localize(t, '关闭导出', '關閉匯出', 'Close export')}
-              onClick={() => setShowExport(false)}
-            >
-              ×
-            </button>
-          </div>
-          <textarea ref={exportArea} aria-label="JSON" autoFocus readOnly value={json} />
-          <div>
-            <button className="text primary primary-button" onClick={copy}>
-              <Clipboard size={16} />{' '}
-              {copied
-                ? localize(t, '已复制', '已複製', 'Copied')
-                : localize(t, '复制 JSON', '複製 JSON', 'Copy JSON')}
-            </button>
-            {window.self === window.top && (
-              <button className="ghost-button" onClick={onDownload}>
-                <DownloadSimple size={16} />
-                {localize(t, '下载文件', '下載檔案', 'Download file')}
-              </button>
-            )}
-            <small>
-              {localize(
-                t,
-                '也可选中文本后手动复制保存。',
-                '也可選取文字後手動複製儲存。',
-                'You can also select and copy the text manually.',
-              )}
-            </small>
-          </div>
+      {open && (
+        <div className="group-rows">
+          {group.rows.map((row) => (
+            <ModelRow
+              key={row.line}
+              row={row}
+              view={view}
+              enabled={enabled}
+              pending={pending}
+              references={references}
+              onCheck={onCheck}
+              onConfigure={onConfigure}
+              onRelease={onRelease}
+            />
+          ))}
         </div>
       )}
     </section>
   );
 }
-function ResultRow({
-  r,
-  demo,
-  t,
-  expanded,
-  toggle,
+
+function ModelRow({
+  row,
+  view,
+  enabled,
+  pending,
+  references,
+  onCheck,
+  onConfigure,
+  onRelease,
 }: {
-  r: TargetResult;
-  demo?: boolean;
-  t: Text;
-  expanded: boolean;
-  toggle: () => void;
+  row: Row;
+  view: View;
+  enabled: boolean;
+  pending: Set<string>;
+  references: { value: string; label: string }[];
+  onCheck: (lines: string[], key?: string) => void;
+  onConfigure: (line: string, patch: Record<string, unknown>) => void;
+  onRelease: (line: string) => void;
 }) {
-  const analysis = r.analysis;
-  const candidates = analysis?.results || [];
-  const decision = analysis?.decision;
+  const [history, setHistory] = useState(false);
+  const status = rowStatus(row);
+  const check = row.check;
+  const title = view === 'provider' ? row.model : row.providerName;
+  const sub = view === 'provider' ? '' : row.model;
+  const configuring = pending.has(`config:${row.line}`);
+  const fingerprintOptions = useMemo(
+    () => [
+      {
+        value: '',
+        label: row.autoClaims
+          ? tr(`自动：${row.autoClaims}`, `Auto: ${row.autoClaims}`)
+          : tr('自动：无匹配', 'Auto: no match'),
+      },
+      ...references,
+    ],
+    [references, row.autoClaims, language],
+  );
+  const metrics = [
+    row.ttftMs !== null ? `TTFT ${Math.round(row.ttftMs)} ms` : '',
+    row.speed !== null ? `${row.speed.toFixed(1)} tok/s` : '',
+    row.samples > 0
+      ? tr(
+          `失败 ${(row.failureRate * 100).toFixed(0)}%`,
+          `${(row.failureRate * 100).toFixed(0)}% failed`,
+        )
+      : '',
+    row.cacheHitRate !== null
+      ? tr(
+          `缓存 ${(row.cacheHitRate * 100).toFixed(0)}%`,
+          `cache ${(row.cacheHitRate * 100).toFixed(0)}%`,
+        )
+      : '',
+  ].filter(Boolean);
   return (
-    <div className={`result-card ${r.state}`}>
-      <button
-        className="result-summary"
-        aria-expanded={expanded}
-        aria-controls={`result-${r.id}`}
-        onClick={toggle}
-      >
-        <span className="result-icon">
-          {r.state === 'completed' ? (
-            <CheckCircle size={20} />
-          ) : r.state === 'failed' ? (
-            <WarningCircle size={20} />
-          ) : (
-            <CircleNotch size={20} className={r.state === 'running' ? 'spin' : ''} />
+    <div className={`model-row ${row.incident ? 'quarantined' : ''}`}>
+      <div className="model-main">
+        <div className="model-title">
+          {row.active && (
+            <i className="live" title={tr('最近 10 分钟有请求', 'Used in the last 10 minutes')} />
           )}
-        </span>
-        <span className="result-model">
-          <strong>{r.target.model}</strong>
-          <small>
-            {r.target.account ? `${r.target.accountName || r.target.account} · ` : ''}
-            {r.api} · {stateLabel(t, r.state)}
-          </small>
-        </span>
-        <span className="result-label">
-          {analysis?.prediction_name || (decision ? stateLabel(t, decision) : '—')}
-          <small>{demo ? t.demo : decision ? stateLabel(t, decision) : ''}</small>
-        </span>
-        <span className="evidence-caveat">
-          {localize(t, '证据，不是证明', '證據，不是證明', 'Evidence, not proof')}
-        </span>
-        <CaretDown size={17} className={expanded ? 'rotate' : ''} />
-      </button>
-      {expanded && (
-        <div className="result-body" id={`result-${r.id}`}>
-          <div className="candidate-head">
-            <h3>{t.candidates}</h3>
-            <span>
-              {analysis?.probability_status === 'reference_calibrated'
-                ? localize(t, '参考库内概率', '參考庫內機率', 'Within-bank probability')
-                : localize(
-                    t,
-                    '排名分数（非概率）',
-                    '排名分數（非機率）',
-                    'Ranking score (not probability)',
-                  )}
+          <strong>{title}</strong>
+          {sub && <small>{sub}</small>}
+          <Badge tone={status.tone}>
+            {(row.checking || row.queued) && <CircleNotch size={11} className="spin" />}
+            {status.label}
+          </Badge>
+          {!row.picked && !row.incident && (
+            <Badge tone="muted">{tr('未在 provider 中勾选', 'Not ticked in the provider')}</Badge>
+          )}
+        </div>
+        <div className="model-meta">
+          {metrics.length > 0 && <span>{metrics.join(' · ')}</span>}
+          {row.lastSeen && (
+            <span>{tr(`最近使用 ${ago(row.lastSeen)}`, `used ${ago(row.lastSeen)}`)}</span>
+          )}
+          {check && (
+            <span title={clock(check.at)}>
+              {tr(`上次检测 ${ago(check.at)}`, `checked ${ago(check.at)}`)}：{decisionLabel(check)}
+              {check.prediction && !check.ok
+                ? tr(`，指向 ${check.prediction}`, `, looks like ${check.prediction}`)
+                : ''}
             </span>
+          )}
+        </div>
+        <Uptime value={row.uptime} slots={row.slots} since={row.since} />
+        {row.incident && (
+          <div className="model-note red">
+            {row.incident.reason}
+            {' · '}
+            {tr(
+              `隔离于 ${ago(row.incident.createdAt)}`,
+              `quarantined ${ago(row.incident.createdAt)}`,
+            )}
+            {' · '}
+            {tr(`${ago(row.incident.retryAt)}自动复测`, `retest ${ago(row.incident.retryAt)}`)}
+            {row.incident.kind === 'provider' &&
+              tr('（已关闭整个 provider）', ' (the whole provider is off)')}
           </div>
-          {candidates.length ? (
-            candidates.slice(0, 5).map((c, i) => (
-              <div className="candidate" key={i}>
-                <span>{i + 1}</span>
-                <div>
-                  <div className="candidate-label">
-                    <strong>{c.display_name || c.model || 'Unknown'}</strong>
-                    <em>
-                      {c.probability == null
-                        ? c.score.toFixed(3)
-                        : `${(c.probability * 100).toFixed(1)}%`}
-                    </em>
-                  </div>
-                  <div className="bar">
-                    <i
-                      style={{
-                        width: `${c.probability == null ? Math.max(6, 100 - i * 18) : Math.max(1, Math.min(100, c.probability * 100))}%`,
-                      }}
-                    />
-                  </div>
-                </div>
-              </div>
-            ))
+        )}
+        {row.anomaly && !row.incident && <div className="model-note amber">{row.anomaly}</div>}
+        {check?.error && !check.ok && <div className="model-note muted">{check.error}</div>}
+        {!row.judgeable && (
+          <div className="model-note muted">
+            {tr(
+              '参考库里没有和这个名字对应的指纹，在右侧手动指定后才能检测。',
+              'No reference matches this name; pick one on the right to check it.',
+            )}
+          </div>
+        )}
+      </div>
+      <div className="model-controls">
+        <div className="fingerprint-pick">
+          <span>{tr('匹配指纹', 'Fingerprint')}</span>
+          <AppMenu
+            label={tr('匹配指纹', 'Fingerprint')}
+            value={row.settings.expected || ''}
+            options={fingerprintOptions}
+            disabled={!enabled || configuring || !references.length}
+            onChange={(value) => onConfigure(row.line, { expected: value || null })}
+          />
+        </div>
+        <Switch
+          on={row.settings.always}
+          label={tr('常态监测', 'Always watch')}
+          disabled={!enabled || configuring}
+          onChange={(always) => onConfigure(row.line, { always })}
+        />
+        <Switch
+          on={row.settings.enforce}
+          label={tr('不符即隔离', 'Quarantine on mismatch')}
+          disabled={!enabled || configuring}
+          onChange={(enforce) => onConfigure(row.line, { enforce })}
+        />
+        <div className="model-actions">
+          <button
+            className="text primary"
+            disabled={
+              !enabled ||
+              !row.judgeable ||
+              row.checking ||
+              row.queued ||
+              pending.has(`check:${row.line}`)
+            }
+            onClick={() => onCheck([row.line])}
+          >
+            {row.checking
+              ? tr('检测中…', 'Checking…')
+              : row.queued
+                ? tr('排队中', 'Queued')
+                : tr('检测', 'Check')}
+          </button>
+          {row.incident && (
+            <button
+              className="text"
+              disabled={pending.has(`release:${row.line}`)}
+              onClick={() => onRelease(row.line)}
+            >
+              {tr('解除隔离', 'Release')}
+            </button>
+          )}
+          <button
+            className={`icon icon-button ${history ? 'on' : ''}`}
+            aria-expanded={history}
+            aria-label={tr('检测历史', 'Check history')}
+            title={tr('检测历史', 'Check history')}
+            onClick={() => setHistory(!history)}
+          >
+            <ClockCounterClockwise size={14} />
+          </button>
+        </div>
+      </div>
+      {history && (
+        <div className="model-history">
+          {row.checks.length ? (
+            <CheckList checks={row.checks} />
           ) : (
-            <div className="muted-line">
-              {r.error ||
-                (decision === 'partial'
-                  ? 'Partial result'
-                  : decision === 'unscorable'
-                    ? 'Unscorable'
-                    : decision === 'not_model'
-                      ? 'Not a model reply'
-                      : localize(
-                          t,
-                          '暂未产生可评分候选。',
-                          '暫未產生可評分候選。',
-                          'No scored candidates yet.',
-                        ))}
-            </div>
+            <p>{tr('这条线路还没有检测记录。', 'No checks for this line yet.')}</p>
           )}
-          {analysis && (
-            <p className="evidence-note">
-              {localize(
-                t,
-                `有效样本 ${analysis.used_outputs}/3 · 家族 ${analysis.family_prediction_name || '—'}。概率仅在参考库候选之间分配，库外模型也可能得到相近候选。`,
-                `有效樣本 ${analysis.used_outputs}/3 · 家族 ${analysis.family_prediction_name || '—'}。機率僅在參考庫候選之間分配，庫外模型也可能得到相近候選。`,
-                `${analysis.used_outputs}/3 usable samples · Family ${analysis.family_prediction_name || '—'}. Probabilities cover reference-bank candidates only; an unseen model can still rank close.`,
-              )}
-            </p>
-          )}
-          {r.error && <p className="notice error">{r.error}</p>}
-          <div className="sample-grid">
-            {r.samples.map((sample, i) => (
-              <div className="sample-tile" key={i}>
-                <header>
-                  <b>
-                    {localize(t, '采样', '取樣', 'Sample')} {i + 1}
-                  </b>
-                  <span className={`status ${sample.state}`}>{stateLabel(t, sample.state)}</span>
-                </header>
-                <strong>
-                  {sample.count}
-                  <small> / {sample.expected_count}</small>
-                </strong>
-                <code>
-                  {r.provenance[i]?.model ||
-                    localize(t, '路由待确认', '路由待確認', 'Route unverified')}
-                </code>
-                {r.provenance[i]?.mismatch && (
-                  <em>{localize(t, '实际路由已变化', '實際路由已變更', 'Route changed')}</em>
-                )}
-                {sample.error && <small>{sample.error}</small>}
-              </div>
-            ))}
-          </div>
-          <details>
-            <summary>{t.details}</summary>
-            <pre>{JSON.stringify({ samples: r.samples, provenance: r.provenance }, null, 2)}</pre>
-          </details>
         </div>
       )}
     </div>
   );
 }
-function Lines({ t }: { t: Text }) {
-  const [data, setData] = useState<MonitorSnapshot | null>(null);
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState('');
+
+function CheckList({ checks, showLine }: { checks: LineCheck[]; showLine?: boolean }) {
+  return (
+    <table className="checks">
+      <tbody>
+        {checks.map((check) => (
+          <tr key={`${check.line}@${check.at}`}>
+            <td title={clock(check.at)}>{ago(check.at)}</td>
+            {showLine && <td className="line">{check.line}</td>}
+            <td>
+              <Badge
+                tone={
+                  check.ok
+                    ? 'green'
+                    : check.decision === 'error' || check.decision === 'busy'
+                      ? 'amber'
+                      : 'red'
+                }
+              >
+                {decisionLabel(check)}
+              </Badge>
+            </td>
+            <td>{check.prediction || '—'}</td>
+            <td>
+              {tr(`${check.samples} 个样本`, `${check.samples} samples`)}
+              {check.durationMs ? ` · ${(check.durationMs / 1000).toFixed(1)}s` : ''}
+            </td>
+            <td className="error">{check.error || ''}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function Dialog({
+  title,
+  onClose,
+  children,
+}: {
+  title: string;
+  onClose: () => void;
+  children: React.ReactNode;
+}) {
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => event.key === 'Escape' && onClose();
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+  return (
+    <div className="dialog-backdrop" onClick={onClose}>
+      <div
+        className="dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="dialog-head">
+          <h2>{title}</h2>
+          <button className="icon icon-button" aria-label={tr('关闭', 'Close')} onClick={onClose}>
+            <X size={15} />
+          </button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+const text = (value: unknown) => (typeof value === 'string' ? value : '');
+
+function SettingsDialog({ state, onClose }: { state: PageState; onClose: () => void }) {
+  const [values, setValues] = useState({ apiKey: '', adminKey: '', port: '' });
+  const [phase, setPhase] = useState<'loading' | 'ready' | 'unavailable' | 'saving' | 'saved'>(
+    'loading',
+  );
+  const [reveal, setReveal] = useState(false);
+  const [problem, setProblem] = useState('');
   useEffect(() => {
     let alive = true;
-    const load = async () => {
-      try {
-        const next = await api<MonitorSnapshot>('api/lines');
-        if (alive) {
-          setData(next);
-          setError('');
-        }
-      } catch (e) {
-        if (alive) setError(String(e));
-      }
-    };
-    void load();
-    const timer = window.setInterval(() => void load(), 10000);
+    pluginOptions()
+      .then(async (bridge) => {
+        if (!bridge) return alive && setPhase('unavailable');
+        const current = await bridge.get();
+        if (!alive) return;
+        setValues({
+          apiKey: text(current.apiKey),
+          adminKey: text(current.adminKey),
+          port: current.port === undefined || current.port === null ? '' : String(current.port),
+        });
+        setPhase('ready');
+      })
+      .catch(() => alive && setPhase('unavailable'));
     return () => {
       alive = false;
-      window.clearInterval(timer);
     };
   }, []);
-  const act = async (path: string, line: string) => {
-    setBusy(line);
-    setError('');
+  const save = async () => {
+    setProblem('');
+    const port = values.port.trim();
+    if (port && (!/^\d+$/.test(port) || Number(port) < 1024 || Number(port) > 65535)) {
+      setProblem(
+        tr(
+          '端口需要是 1024–65535 之间的整数。',
+          'The port must be a whole number from 1024 to 65535.',
+        ),
+      );
+      return;
+    }
+    setPhase('saving');
     try {
-      await api(path, { method: 'POST', body: JSON.stringify({ line }) });
-      setData(await api<MonitorSnapshot>('api/lines'));
+      const bridge = await pluginOptions();
+      if (!bridge)
+        throw new Error(tr('Magpie 页面桥不可用', 'The Magpie page bridge is unavailable'));
+      const next: Record<string, unknown> = { ...(await bridge.get()) };
+      for (const key of ['apiKey', 'adminKey'] as const) {
+        const value = values[key].trim();
+        if (value) next[key] = value;
+        else delete next[key];
+      }
+      if (port) next.port = Number(port);
+      else delete next.port;
+      await bridge.set(next);
+      setPhase('saved');
+      // Magpie restarts its plugin host for the new options; loading the
+      // launcher page starts it again and follows the port it now has.
+      const launcher = boot().launcher;
+      window.setTimeout(() => {
+        if (launcher) location.replace(launcher);
+        else location.reload();
+      }, 1500);
     } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy('');
+      setProblem(errorText(e));
+      setPhase('ready');
     }
   };
-  const rows = (data?.lines || []).filter(
-    (line) => line.active || line.incident || line.samples > 0,
-  );
+  const editable = phase === 'ready' || phase === 'saving';
   return (
-    <div className="lines-page">
-      <div className="intro">
-        <p>
-          {localize(
-            t,
-            '只监控最近在用的线路。指标异动会触发复查，指纹是唯一判定标准；不符即隔离并通知，冷却后自动复测。',
-            '只監控最近在用的線路。指標異動會觸發複查，指紋是唯一判定標準；不符即隔離並通知，冷卻後自動複測。',
-            'Only recently used lines are watched. A metric anomaly triggers a recheck; the fingerprint is the only verdict. A mismatch quarantines the line and notifies, then retries after a cooldown.',
+    <Dialog title={tr('设置', 'Settings')} onClose={onClose}>
+      <div className="settings">
+        <p className="hint">
+          {tr(
+            '这里的输入框写回 Magpie 插件选项（和插件页的 JSON 是同一份）。保存后 Magpie 会重启插件服务，页面随后自动重新连接。',
+            'These fields write the plugin options Magpie keeps (the same as the JSON on the Plugins page). Saving restarts the plugin service, and this page reconnects.',
           )}
         </p>
-        {data && (
-          <div className="line-meta">
-            <span>
-              {data.enabled
-                ? localize(t, '监控运行中', '監控執行中', 'Monitoring')
-                : localize(t, '监控未启动', '監控未啟動', 'Monitoring is off')}
-            </span>
-            <span>
-              {localize(t, '用量日志', '用量日誌', 'Usage log')}: {data.usagePath}
-            </span>
-            <span>
-              {localize(t, '参考库', '參考庫', 'Reference')}:{' '}
-              {data.bankReady
-                ? localize(t, '已加载', '已載入', 'ready')
-                : localize(t, '未加载', '未載入', 'missing')}
-            </span>
-            {data.lastTailAt && (
-              <span>
-                {localize(t, '最后读取', '最後讀取', 'Last read')}:{' '}
-                {new Date(data.lastTailAt).toLocaleTimeString()}
-              </span>
+        <label>
+          <span>API Key</span>
+          <input
+            type={reveal ? 'text' : 'password'}
+            value={values.apiKey}
+            disabled={!editable}
+            autoComplete="off"
+            placeholder={tr(
+              '能请求目标 provider/模型的网关密钥',
+              'A gateway key that can reach the providers',
             )}
+            onChange={(event) => setValues({ ...values, apiKey: event.target.value })}
+          />
+          <small>
+            {tr('用于发指纹探针请求。', 'Sends the fingerprint probes.')}
+            {state.config.apiKey
+              ? tr('当前服务：已设置', ' Service: set')
+              : tr('当前服务：未设置', ' Service: not set')}
+          </small>
+        </label>
+        <label>
+          <span>Admin Key</span>
+          <input
+            type={reveal ? 'text' : 'password'}
+            value={values.adminKey}
+            disabled={!editable}
+            autoComplete="off"
+            placeholder={tr('带 Admin 权限的网关密钥', 'A gateway key with Admin')}
+            onChange={(event) => setValues({ ...values, adminKey: event.target.value })}
+          />
+          <small>
+            {tr(
+              '用于读取 provider、隔离和恢复模型；不设置则监控不启动。',
+              'Reads providers and quarantines or restores models; monitoring stays off without it.',
+            )}
+            {state.config.adminKey
+              ? tr('当前服务：已设置', ' Service: set')
+              : tr('当前服务：未设置', ' Service: not set')}
+          </small>
+        </label>
+        <label>
+          <span>{tr('端口', 'Port')}</span>
+          <input
+            inputMode="numeric"
+            value={values.port}
+            disabled={!editable}
+            placeholder={String(DEFAULT_PORT)}
+            onChange={(event) => setValues({ ...values, port: event.target.value })}
+          />
+          <small>
+            {tr(
+              `插件本地服务的端口，留空用默认 ${DEFAULT_PORT}。当前服务：${state.config.port}`,
+              `The plugin service's local port; empty uses ${DEFAULT_PORT}. Service: ${state.config.port}`,
+            )}
+          </small>
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={reveal}
+            onChange={(event) => setReveal(event.target.checked)}
+          />
+          {tr('显示密钥', 'Show keys')}
+        </label>
+        {phase === 'unavailable' && (
+          <div className="notice warn">
+            <WarningCircle size={16} />
+            <span>
+              {tr(
+                '只有在 Magpie 窗口里打开本页时才能修改设置；也可以在 Magpie 插件页编辑 JSON：{"apiKey":"…","adminKey":"…","port":47388}。',
+                'Settings can be changed only with this page open in Magpie, or in the JSON on the Plugins page: {"apiKey":"…","adminKey":"…","port":47388}.',
+              )}
+            </span>
           </div>
         )}
+        {problem && (
+          <div className="notice error">
+            <WarningCircle size={16} />
+            <span>{problem}</span>
+          </div>
+        )}
+        {phase === 'saved' && (
+          <div className="notice ok">
+            <CircleNotch size={16} className="spin" />
+            <span>
+              {tr('已保存，插件服务正在重启…', 'Saved; the plugin service is restarting…')}
+            </span>
+          </div>
+        )}
+        <div className="dialog-actions">
+          <button className="text" onClick={onClose}>
+            {tr('取消', 'Cancel')}
+          </button>
+          <button className="text primary" disabled={phase !== 'ready'} onClick={() => void save()}>
+            {phase === 'saving' ? tr('保存中…', 'Saving…') : tr('保存', 'Save')}
+          </button>
+        </div>
       </div>
-      {error && (
-        <div className="notice error" role="alert">
-          <WarningCircle size={18} />
-          <span>{error}</span>
-        </div>
-      )}
-      {data?.reason && (
-        <div className="notice" role="status">
-          <WarningCircle size={18} />
-          <span>{data.reason}</span>
-        </div>
-      )}
-      {data?.lastTailError && (
-        <div className="notice error" role="status">
-          <span>{data.lastTailError}</span>
-        </div>
-      )}
-      {!data ? (
-        <div className="muted-line">
-          {localize(t, '正在读取线路状态…', '正在讀取線路狀態…', 'Loading lines…')}
-        </div>
-      ) : !rows.length ? (
-        <div className="muted-line">
-          {localize(
-            t,
-            '还没有近期请求。发起一次对话后，这里会出现线路。',
-            '還沒有近期請求。發起一次對話後，這裡會出現線路。',
-            'No recent requests yet. Lines appear after the next conversation turn.',
-          )}
-        </div>
-      ) : (
-        <section className="list panel lines-panel">
-          {rows.map((line: LineView) => {
-            const quarantined = Boolean(line.incident);
-            const failed = line.check && !line.check.ok && line.check.decision !== 'scored';
-            return (
-              <article className={`line-row ${quarantined ? 'bad' : ''}`} key={line.line}>
-                <header>
-                  <div className="line-name">
-                    <b>{line.model}</b>
-                    <code>{line.provider}</code>
-                    {line.claims && line.claims !== line.model && (
-                      <small>
-                        {localize(t, '按', '按', 'as')} {line.claims}{' '}
-                        {localize(t, '判定', '判定', '')}
-                      </small>
-                    )}
-                  </div>
-                  <div className="line-tags">
-                    {line.incident ? (
-                      <span className="badge bad">
-                        {localize(t, '已隔离', '已隔離', 'Quarantined')}
-                      </span>
-                    ) : line.active ? (
-                      <span className="badge good">
-                        {localize(t, '使用中', '使用中', 'Active')}
-                      </span>
-                    ) : (
-                      <span className="badge">{localize(t, '空闲', '空閒', 'Idle')}</span>
-                    )}
-                    {!line.judgeable && (
-                      <span
-                        className="badge"
-                        title={localize(
-                          t,
-                          '参考库没有这个模型',
-                          '參考庫沒有這個模型',
-                          'Not in the reference bank',
-                        )}
-                      >
-                        {localize(t, '不可判定', '不可判定', 'Unjudgeable')}
-                      </span>
-                    )}
-                  </div>
-                </header>
-                <div className="line-metrics">
-                  <span>TTFT {line.ttftMs === null ? '—' : `${Math.round(line.ttftMs)}ms`}</span>
-                  <span>{line.speed === null ? '—' : `${line.speed.toFixed(1)} tok/s`}</span>
-                  {line.cacheHitRate !== null && (
-                    <span>
-                      {localize(t, '缓存', '快取', 'Cache')} {Math.round(line.cacheHitRate * 100)}%
-                    </span>
-                  )}
-                  <span>
-                    {localize(t, '失败率', '失敗率', 'Failures')}{' '}
-                    {Math.round(line.failureRate * 100)}%
-                  </span>
-                  <span>
-                    {localize(t, '样本', '樣本', 'Samples')} {line.samples}
-                  </span>
-                  {line.lastStatus !== null && <span>HTTP {line.lastStatus}</span>}
-                </div>
-                {line.anomaly && (
-                  <p className="line-anomaly">
-                    <WarningCircle size={15} /> {line.anomaly}
-                  </p>
-                )}
-                {line.check && (
-                  <p className={`line-check ${line.check.ok ? 'good' : failed ? 'bad' : ''}`}>
-                    {localize(t, '最近检测', '最近檢測', 'Last check')}:{' '}
-                    {stateLabel(t, line.check.decision)} · {line.check.prediction || '—'} ·{' '}
-                    {line.check.samples} {localize(t, '个样本', '個樣本', 'samples')} ·{' '}
-                    {new Date(line.check.at).toLocaleTimeString()}
-                    {line.check.error ? ` · ${line.check.error}` : ''}
-                  </p>
-                )}
-                {line.incident && (
-                  <p className="line-incident">
-                    {line.incident.reason}
-                    {line.incident.prediction
-                      ? ` · ${localize(t, '指纹', '指紋', 'prediction')} ${line.incident.prediction}`
-                      : ''}
-                    {' · '}
-                    {localize(t, '重试', '重試', 'retry')}{' '}
-                    {new Date(line.incident.retryAt).toLocaleTimeString()}
-                    {' · '}
-                    {localize(t, '第', '第', 'attempt')} {line.incident.attempts}{' '}
-                    {localize(t, '次', '次', '')}
-                    {line.incident.owned
-                      ? ''
-                      : ` · ${localize(t, '仅标记，未改动', '僅標記，未改動', 'observed only')}`}
-                  </p>
-                )}
-                <div className="line-actions">
-                  <button
-                    className="ghost-button"
-                    disabled={busy === line.line || !line.judgeable}
-                    onClick={() => void act('api/lines/check', line.line)}
-                  >
-                    {busy === line.line ? (
-                      <CircleNotch size={14} className="spin" />
-                    ) : (
-                      <MagnifyingGlass size={14} />
-                    )}
-                    {localize(t, '立即检测', '立即檢測', 'Check now')}
-                  </button>
-                  {quarantined && (
-                    <button
-                      className="ghost-button"
-                      disabled={busy === line.line}
-                      onClick={() => void act('api/lines/unquarantine', line.line)}
-                    >
-                      <CheckCircle size={14} />
-                      {localize(t, '解除隔离', '解除隔離', 'Release')}
-                    </button>
-                  )}
-                </div>
-              </article>
-            );
-          })}
-        </section>
-      )}
-    </div>
+    </Dialog>
   );
 }
 
-function History({
-  history,
-  t,
-  onCancel,
-  onDownload,
-  onDelete,
-}: {
-  history: Job[];
-  t: Text;
-  onCancel: (id: string) => void;
-  onDownload: (id: string) => void;
-  onDelete: (id: string) => void;
-}) {
-  const [open, setOpen] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState<string | null>(null);
+const CREDITS = [
+  {
+    name: 'KaranocaVe/magpie-fingerprint',
+    url: 'https://github.com/KaranocaVe/magpie-fingerprint',
+    zh: '本项目 fork 自它：指纹探针、判定逻辑、页面骨架和图标都来自这里。',
+    en: 'This project is forked from it: the fingerprint probe, verdict, page scaffolding and icon come from it.',
+  },
+  {
+    name: 'Ikaleio/lm-detector（lmfpd-sdk）',
+    url: 'https://github.com/Ikaleio/lm-detector',
+    zh: '指纹检测算法与参考数据。',
+    en: 'The fingerprint detector and its reference data.',
+  },
+  {
+    name: 'mu-zi-lee/magpie-intelligence-check',
+    url: 'https://github.com/mu-zi-lee/magpie-intelligence-check',
+    zh: '持续监测线路的思路参考。',
+    en: 'Inspiration for watching lines continuously.',
+  },
+  {
+    name: 'yetone/magpie',
+    url: 'https://github.com/yetone/magpie',
+    zh: '网关、管理 API、插件运行时与页面桥。',
+    en: 'The gateway, management API, plugin runtime and page bridge.',
+  },
+];
+
+function AboutDialog({ version, onClose }: { version?: string; onClose: () => void }) {
   return (
-    <div className="history-page">
-      <div className="history-tools">
+    <Dialog title={tr('关于与致谢', 'About')} onClose={onClose}>
+      <div className="about">
         <p>
-          {localize(
-            t,
-            `本地保存了 ${history.length} 次检测`,
-            `本機儲存了 ${history.length} 次檢測`,
-            `${history.length} runs saved locally`,
+          <strong>{tr('模型线路检查', 'Model Checker')}</strong>
+          {version ? ` v${version}` : ''}
+        </p>
+        <p className="hint">
+          {tr(
+            '监控实际在用的 provider/模型；指标异动只触发复测，指纹是唯一判定标准，不符即通过管理 API 隔离该模型，冷却后自动复测。',
+            'Watches the provider/models in use; a metric anomaly only triggers a recheck, the fingerprint is the only verdict, and a mismatch quarantines the model through the management API until a retest passes.',
           )}
         </p>
+        <p>
+          <a
+            href="https://github.com/AIchanKimi/magpie-model-checker"
+            target="_blank"
+            rel="noreferrer"
+          >
+            github.com/AIchanKimi/magpie-model-checker
+          </a>
+        </p>
+        <h3>{tr('致谢与参考项目', 'Thanks and references')}</h3>
+        <ul>
+          {CREDITS.map((credit) => (
+            <li key={credit.url}>
+              <a href={credit.url} target="_blank" rel="noreferrer">
+                {credit.name}
+              </a>
+              <span>{tr(credit.zh, credit.en)}</span>
+            </li>
+          ))}
+        </ul>
       </div>
-      <div className="list history-list">
-        {history.length ? (
-          history.map((j) => (
-            <div className="history-item" key={j.id}>
-              <div className="history-row">
-                <button
-                  aria-expanded={open === j.id}
-                  aria-controls={`history-${j.id}`}
-                  onClick={() => {
-                    setOpen(open === j.id ? null : j.id);
-                    setExpanded(j.results[0]?.id || null);
-                  }}
-                >
-                  <span className={`history-state ${j.state}`} />
-                  <span>
-                    <strong>
-                      {j.config.targets[0]?.model || j.id.slice(0, 12)}
-                      {j.config.targets.length > 1 ? ` +${j.config.targets.length - 1}` : ''}
-                    </strong>
-                    <small>
-                      {new Date(j.createdAt).toLocaleString()} · {j.config.targets.length}{' '}
-                      {localize(t, '个模型', '個模型', 'models')} · {j.id.slice(0, 8)}
-                    </small>
-                  </span>
-                  <CaretDown
-                    className={open === j.id ? 'history-caret open' : 'history-caret'}
-                    size={15}
-                  />
-                </button>
-                <span className={`status ${j.state}`}>
-                  {j.demo ? t.demo : stateLabel(t, j.state)}
-                </span>
-                <button
-                  className="icon icon-button danger-icon"
-                  title={localize(t, '删除', '刪除', 'Delete')}
-                  aria-label={`${localize(t, '删除检测记录', '刪除檢測紀錄', 'Delete run')} ${j.id.slice(0, 8)}`}
-                  onClick={() => {
-                    if (open === j.id) setOpen(null);
-                    onDelete(j.id);
-                  }}
-                >
-                  <Trash size={17} />
-                </button>
-              </div>
-              {open === j.id && (
-                <div className="history-detail" id={`history-${j.id}`}>
-                  <JobView
-                    job={j}
-                    t={t}
-                    expanded={expanded}
-                    setExpanded={setExpanded}
-                    onCancel={() => onCancel(j.id)}
-                    onDownload={() => onDownload(j.id)}
-                  />
-                </div>
-              )}
-            </div>
-          ))
-        ) : (
-          <div className="empty-history">
-            <ClockCounterClockwise size={32} />
-            <p>{localize(t, '还没有检测记录', '還沒有檢測紀錄', 'No detection history yet')}</p>
-          </div>
-        )}
-      </div>
-    </div>
+    </Dialog>
   );
 }
 
-function About({ t }: { t: Text }) {
-  const [copied, setCopied] = useState('');
-  const [copyFailed, setCopyFailed] = useState('');
-  const links = [
-    {
-      label: localize(t, '项目仓库', '專案儲存庫', 'Project repository'),
-      url: 'https://github.com/KaranocaVe/magpie-fingerprint',
-    },
-    {
-      label: localize(t, '上游指纹项目', '上游指紋專案', 'Upstream fingerprint project'),
-      url: 'https://github.com/Ikaleio/lm-detector',
-    },
-  ];
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(''), 2500);
-    return () => clearTimeout(timer);
-  }, [copied]);
-  const copy = async (url: string, index: number) => {
-    setCopyFailed('');
-    try {
-      await navigator.clipboard.writeText(url);
-      setCopied(url);
-    } catch {
-      const address = document.getElementById(`about-address-${index}`);
-      const selection = window.getSelection();
-      if (address && selection) {
-        const range = document.createRange();
-        range.selectNodeContents(address);
-        selection.removeAllRanges();
-        selection.addRange(range);
-      }
-      let success = false;
-      try {
-        success = document.execCommand('copy');
-      } catch {
-        // Leave the address selected so it can be copied manually.
-      }
-      if (success) {
-        selection?.removeAllRanges();
-        setCopied(url);
-      } else {
-        setCopied('');
-        setCopyFailed(url);
-      }
-    }
-  };
-  return (
-    <div className="about-page">
-      <header className="about-heading">
-        <h2>Fingerprint</h2>
-        <p>
-          {localize(t, '模型响应指纹检测', '模型回應指紋檢測', 'Model response fingerprinting')}
-        </p>
-      </header>
-      <ul className="about-links">
-        {links.map((link, index) => (
-          <li className="about-link" key={link.url}>
-            <GithubLogo className="about-github" size={20} aria-hidden="true" />
-            <div className="about-link-content">
-              <strong>{link.label}</strong>
-              {embedded ? (
-                <span className="about-url" id={`about-address-${index}`}>
-                  {link.url}
-                </span>
-              ) : (
-                <a className="about-url" href={link.url} target="_blank" rel="noopener noreferrer">
-                  {link.url}
-                  <ArrowSquareOut size={14} aria-hidden="true" />
-                </a>
-              )}
-              {embedded && copyFailed === link.url && (
-                <span className="about-copy-error" role="status">
-                  {localize(t, '请复制选中的地址', '請複製選取的網址', 'Copy the selected address')}
-                </span>
-              )}
-            </div>
-            {embedded && (
-              <div className="about-copy">
-                <button
-                  className="icon icon-button"
-                  onClick={() => void copy(link.url, index)}
-                  aria-label={localize(
-                    t,
-                    `复制${link.label}地址`,
-                    `複製${link.label}網址`,
-                    `Copy ${link.label} URL`,
-                  )}
-                  title={
-                    copied === link.url
-                      ? localize(t, '已复制', '已複製', 'Copied')
-                      : localize(t, '复制地址', '複製網址', 'Copy URL')
-                  }
-                >
-                  {copied === link.url ? <Check size={16} /> : <Clipboard size={16} />}
-                </button>
-                <span className="about-copy-status" role="status">
-                  {copied === link.url && localize(t, '已复制', '已複製', 'Copied')}
-                </span>
-              </div>
-            )}
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
 createRoot(document.getElementById('root')!).render(<App />);

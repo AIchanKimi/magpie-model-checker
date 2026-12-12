@@ -1,5 +1,8 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+/** Out of the way of the ports dev servers and other Magpie pages take. */
+export const DEFAULT_PORT = 47388;
+
 export interface Options {
   port?: number;
   gateway?: string;
@@ -8,7 +11,8 @@ export interface Options {
   dataDir?: string;
   usagePath?: string;
   bankSource?: string;
-  demo?: boolean;
+  /** Check the reference data for updates on a timer (off in tests). */
+  bankCheck?: boolean;
   uiDir?: string;
   notify?: boolean;
   periodicMinutes?: number;
@@ -35,7 +39,11 @@ export function options(
     throw new Error(
       'Gateway must be an HTTP(S) origin without credentials, path, query or fragment.',
     );
-  const port = input.port ?? Number(process.env.MAGPIE_FINGERPRINT_PORT || 4388);
+  const port = Number(
+    input.port === undefined || (input.port as unknown) === ''
+      ? process.env.MAGPIE_FINGERPRINT_PORT || DEFAULT_PORT
+      : input.port,
+  );
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid service port.');
   const positive = (value: number | undefined, fallback: number) =>
     Number.isFinite(value) && Number(value) > 0 ? Number(value) : fallback;
@@ -53,7 +61,7 @@ export function options(
       process.env.MAGPIE_FINGERPRINT_USAGE ||
       join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'magpie', 'usage.jsonl'),
     bankSource: input.bankSource || process.env.MAGPIE_FINGERPRINT_BANK_SOURCE,
-    demo: input.demo ?? false,
+    bankCheck: input.bankCheck ?? true,
     uiDir: input.uiDir,
     notify: input.notify ?? process.env.MAGPIE_FINGERPRINT_NOTIFY !== 'off',
     periodicMinutes: positive(

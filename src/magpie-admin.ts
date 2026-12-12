@@ -16,6 +16,8 @@ export interface AdminProviderModel {
   id: string;
   name?: string;
   hidden?: boolean;
+  /** Ticked in the provider's model list. */
+  on?: boolean;
 }
 
 export interface AdminProvider {

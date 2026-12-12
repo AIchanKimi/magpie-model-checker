@@ -5,17 +5,6 @@ import { join } from 'node:path';
 import { startServer } from '../src/server';
 import { cacheFixture } from './bank-fixture';
 
-const config = {
-  targets: [{ model: 'vendor/model' }],
-  api: 'auto',
-  effort: '',
-  serviceTier: 'default',
-  strict: false,
-  targetParallel: 1,
-  sampleParallel: 3,
-  deadlineSeconds: 10,
-};
-
 async function fixture(cached = false, downloadable = false, builtAt = 'test-snapshot') {
   const dir = await mkdtemp(join(tmpdir(), 'fingerprint-bank-test-'));
   const downloads: Request[] = [];
@@ -70,7 +59,7 @@ async function fixture(cached = false, downloadable = false, builtAt = 'test-sna
       gateway: `http://127.0.0.1:${gateway.port}`,
       apiKey: 'gateway-secret',
       bankSource: `http://127.0.0.1:${source.port}/`,
-      demo: false,
+      bankCheck: false,
     });
     const base = `http://127.0.0.1:${service.port}`;
     const html = await (await fetch(base)).text();
@@ -108,116 +97,63 @@ async function fixture(cached = false, downloadable = false, builtAt = 'test-sna
   }
 }
 
-test('bootstrap and invalid jobs do not fetch reference data', async () => {
+test('opening the page never fetches reference data', async () => {
   const f = await fixture();
   try {
     for (let i = 0; i < 2; i++) {
-      const boot = await (await f.api('bootstrap')).json();
-      expect(boot.bank).toBeNull();
-      expect(boot.bankStatus.state).toBe('missing');
+      const state = await (await f.api('overview')).json();
+      expect(state.bank.builtAt).toBeNull();
+      expect(state.bank.state).toBe('missing');
     }
-    expect((await fetch(`${f.base}/api/bank/download`, { method: 'POST' })).status).toBe(401);
-    expect((await f.api('jobs', { method: 'POST', body: 'null' })).status).toBe(400);
+    expect((await fetch(`${f.base}/api/bank/check`, { method: 'POST' })).status).toBe(401);
     expect(f.downloads).toHaveLength(0);
-    expect(f.samples()).toBe(0);
-    expect((await f.api('bank/download', { method: 'POST' })).status).toBe(503);
-    expect(f.downloads).toHaveLength(1);
-    expect(f.downloads[0].headers.has('authorization')).toBe(false);
-    expect((await f.api('bootstrap')).status).toBe(200);
-    expect(f.downloads).toHaveLength(1);
-    expect((await f.api('jobs', { method: 'POST', body: JSON.stringify(config) })).status).toBe(
-      503,
-    );
-    expect(f.downloads).toHaveLength(2);
     expect(f.samples()).toBe(0);
   } finally {
     await f.close();
   }
 });
 
-test('a detection can reuse an old cache without fetching reference data', async () => {
+test('an old cache is reported as cached until something loads it', async () => {
   const f = await fixture(true);
   try {
-    expect((await (await f.api('bootstrap')).json()).bankStatus.state).toBe('cached');
-    const created = await f.api('jobs', {
-      method: 'POST',
-      body: JSON.stringify(config),
-    });
-    expect(created.status).toBe(202);
-    const job = await created.json();
-    expect(job.bank.builtAt).toBe('test-snapshot');
-    for (let i = 0; i < 100; i++) {
-      const current = await (await f.api(`jobs/${job.id}`)).json();
-      if (!['queued', 'running'].includes(current.state)) break;
-      await Bun.sleep(10);
-    }
+    expect((await (await f.api('overview')).json()).bank.state).toBe('cached');
     expect(f.downloads).toHaveLength(0);
-    expect((await (await f.api('bootstrap')).json()).bankStatus.state).toBe('ready');
-    expect((await f.api('bank/download', { method: 'POST' })).status).toBe(503);
-    expect(f.downloads).toHaveLength(1);
-    expect((await (await f.api('bootstrap')).json()).bank.builtAt).toBe('test-snapshot');
-    expect(f.downloads).toHaveLength(1);
   } finally {
     await f.close();
   }
 });
 
-test('an explicit download installs a usable snapshot without sending model requests', async () => {
-  const f = await fixture(false, true);
-  try {
-    expect((await (await f.api('bootstrap')).json()).bankStatus.state).toBe('missing');
-    const response = await f.api('bank/download', { method: 'POST' });
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({
-      bank: { builtAt: 'test-snapshot', modelCount: 0 },
-      bankStatus: { state: 'ready' },
-    });
-    expect(Buffer.from(await f.cachedBytes())).toEqual(cacheFixture());
-    expect(f.downloads.map((req) => new URL(req.url).pathname)).toEqual([
-      '/bundle.json',
-      '/chunks/fixture.zst',
-    ]);
-    expect(f.samples()).toBe(0);
-    await f.api('bootstrap');
-    expect(f.downloads).toHaveLength(2);
-  } finally {
-    await f.close();
-  }
-});
-
-test('automatic checks compare manifests, coalesce, and install only newer usable snapshots', async () => {
+test('checks compare manifests, coalesce, and install only newer usable snapshots', async () => {
   const before = '2026-10-01T00:00:00Z';
   const after = '2026-11-01T00:00:00Z';
   const f = await fixture(true, true, before);
-  const check = async (force = false) => {
-    const result = await f.api(`bank/check${force ? '?force=1' : ''}`, { method: 'POST' });
+  const check = async () => {
+    const result = await f.api('bank/check', { method: 'POST' });
     expect(result.status).toBe(200);
     return result.json();
   };
   try {
     const same = await Promise.all([check(), check()]);
-    expect(same.map((r) => r.bankUpdate.state)).toEqual(['current', 'current']);
+    expect(same.map((r) => r.update.state)).toEqual(['current', 'current']);
     expect(f.downloads.map((r) => new URL(r.url).pathname)).toEqual(['/bundle.json']);
-    expect((await check()).checkAgainInMs).toBeGreaterThan(23 * 60 * 60 * 1000);
-    expect(f.downloads).toHaveLength(1);
 
     f.publish(after, true);
-    const failed = await check(true);
-    expect(failed.bankUpdate.state).toBe('failed');
-    expect(failed.checkAgainInMs).toBeLessThanOrEqual(15 * 60 * 1000);
-    expect(failed.bank.builtAt).toBe(before);
+    const failed = await check();
+    expect(failed.update.state).toBe('failed');
+    expect(failed.builtAt).toBe(before);
     expect(Buffer.from(await f.cachedBytes())).toEqual(cacheFixture(before));
 
     f.publish(after);
-    const updated = await check(true);
-    expect(updated.bankUpdate.state).toBe('updated');
-    expect(updated.bank.builtAt).toBe(after);
+    const updated = await check();
+    expect(updated.update.state).toBe('updated');
+    expect(updated.builtAt).toBe(after);
+    expect(updated.state).toBe('ready');
     expect(Buffer.from(await f.cachedBytes())).toEqual(cacheFixture(after));
 
     f.publish(before);
-    const stale = await check(true);
-    expect(stale.bankUpdate.state).toBe('failed');
-    expect(stale.bank.builtAt).toBe(after);
+    const stale = await check();
+    expect(stale.update.state).toBe('failed');
+    expect(stale.builtAt).toBe(after);
     expect(Buffer.from(await f.cachedBytes())).toEqual(cacheFixture(after));
     expect(f.downloads.every((req) => !req.headers.has('authorization'))).toBe(true);
     expect(f.samples()).toBe(0);
@@ -226,13 +162,18 @@ test('automatic checks compare manifests, coalesce, and install only newer usabl
   }
 });
 
-test('automatic check initializes an empty cache without sending model requests', async () => {
+test('a check initializes an empty cache without sending model requests', async () => {
   const f = await fixture(false, true);
   try {
     const response = await f.api('bank/check', { method: 'POST' });
     expect(response.status).toBe(200);
-    expect((await response.json()).bankUpdate.state).toBe('updated');
+    expect((await response.json()).update.state).toBe('updated');
     expect(Buffer.from(await f.cachedBytes())).toEqual(cacheFixture());
+    expect(f.downloads.map((req) => new URL(req.url).pathname)).toEqual([
+      '/bundle.json',
+      '/bundle.json',
+      '/chunks/fixture.zst',
+    ]);
     expect(f.samples()).toBe(0);
   } finally {
     await f.close();
