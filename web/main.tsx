@@ -31,6 +31,7 @@ import type {
   Target,
   TargetResult,
 } from '../src/types';
+import type { LineView, MonitorSnapshot } from '../src/monitor-types';
 import { parseRequestHeaders } from '../src/request-headers';
 import { headerPresets, presetHeaderText } from '../src/header-presets';
 import { embedded, subscribeTheme } from './magpie';
@@ -61,6 +62,7 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
 type Text = {
   locale: Locale;
   detect: string;
+  lines: string;
   history: string;
   about: string;
   settings: string;
@@ -98,6 +100,7 @@ type Text = {
 const zh: Text = {
   locale: 'zh-Hans',
   detect: '指纹检测',
+  lines: '线路',
   history: '检测历史',
   about: '关于',
   settings: '运行设置',
@@ -135,6 +138,7 @@ const zh: Text = {
 const zhHant: Text = {
   locale: 'zh-Hant',
   detect: '指紋檢測',
+  lines: '線路',
   history: '檢測歷史',
   about: '關於',
   settings: '執行設定',
@@ -172,6 +176,7 @@ const zhHant: Text = {
 const en: Text = {
   locale: 'en',
   detect: 'Fingerprint',
+  lines: 'Lines',
   history: 'History',
   about: 'About',
   settings: 'Run settings',
@@ -227,6 +232,16 @@ const stateLabel = (t: Text, state: string) =>
         : t.locale === 'zh-Hant'
           ? '序列不符合檢測假設'
           : '序列不符合检测假设',
+    route_mismatch:
+      t.locale === 'en' ? 'Route mismatch' : t.locale === 'zh-Hant' ? '路由不符' : '路由不符',
+    unknown_model:
+      t.locale === 'en'
+        ? 'Not in reference bank'
+        : t.locale === 'zh-Hant'
+          ? '參考庫沒有此模型'
+          : '参考库没有此模型',
+    error: t.locale === 'en' ? 'Probe failed' : t.locale === 'zh-Hant' ? '檢測失敗' : '检测失败',
+    busy: t.locale === 'en' ? 'Busy' : t.locale === 'zh-Hant' ? '偵測中' : '检测中',
     complete: t.locale === 'en' ? 'Complete' : t.locale === 'zh-Hant' ? '完成' : '完成',
     truncated: t.locale === 'en' ? 'Truncated' : t.locale === 'zh-Hant' ? '已截斷' : '已截断',
     waiting: t.locale === 'en' ? 'Waiting' : t.locale === 'zh-Hant' ? '等待回應' : '等待响应',
@@ -257,7 +272,7 @@ function App() {
   });
   const [boot, setBoot] = useState<Bootstrap | null>(null);
   const [error, setError] = useState('');
-  const [section, setSection] = useState<'detect' | 'history' | 'about'>('detect');
+  const [section, setSection] = useState<'detect' | 'lines' | 'history' | 'about'>('detect');
   const [job, setJob] = useState<Job | null>(null);
   const [history, setHistory] = useState<Job[]>([]);
   const [query, setQuery] = useState('');
@@ -531,7 +546,7 @@ function App() {
   };
   return (
     <div className={`app-shell ${embedded ? 'embedded' : 'standalone'}`}>
-      {!embedded && <h1 className="standalone-title">Fingerprint</h1>}
+      {!embedded && <h1 className="standalone-title">Model Checker</h1>}
       <div className="page-tools">
         <nav
           className="segs"
@@ -540,13 +555,13 @@ function App() {
           onKeyDown={(e) => {
             if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
               e.preventDefault();
-              const tabs = ['detect', 'history', 'about'] as const;
+              const tabs = ['detect', 'lines', 'history', 'about'] as const;
               const index = tabs.indexOf(section);
               const next =
                 e.key === 'Home'
                   ? tabs[0]
                   : e.key === 'End'
-                    ? tabs[2]
+                    ? tabs[3]
                     : tabs[(index + (e.key === 'ArrowRight' ? 1 : 2)) % tabs.length];
               setSection(next);
               document.getElementById(`tab-${next}`)?.focus();
@@ -563,6 +578,17 @@ function App() {
             onClick={() => setSection('detect')}
           >
             {t.detect}
+          </button>
+          <button
+            className={`opt ${section === 'lines' ? 'on' : ''}`}
+            id="tab-lines"
+            role="tab"
+            aria-selected={section === 'lines'}
+            aria-controls="fingerprint-panel"
+            tabIndex={section === 'lines' ? 0 : -1}
+            onClick={() => setSection('lines')}
+          >
+            {t.lines}
           </button>
           <button
             className={`opt ${section === 'history' ? 'on' : ''}`}
@@ -660,7 +686,9 @@ function App() {
             </button>
           </div>
         )}
-        {section === 'history' ? (
+        {section === 'lines' ? (
+          <Lines t={t} />
+        ) : section === 'history' ? (
           <History
             history={history}
             t={t}
@@ -1463,6 +1491,237 @@ function ResultRow({
     </div>
   );
 }
+function Lines({ t }: { t: Text }) {
+  const [data, setData] = useState<MonitorSnapshot | null>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState('');
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        const next = await api<MonitorSnapshot>('api/lines');
+        if (alive) {
+          setData(next);
+          setError('');
+        }
+      } catch (e) {
+        if (alive) setError(String(e));
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), 10000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+  const act = async (path: string, line: string) => {
+    setBusy(line);
+    setError('');
+    try {
+      await api(path, { method: 'POST', body: JSON.stringify({ line }) });
+      setData(await api<MonitorSnapshot>('api/lines'));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy('');
+    }
+  };
+  const rows = (data?.lines || []).filter(
+    (line) => line.active || line.incident || line.samples > 0,
+  );
+  return (
+    <div className="lines-page">
+      <div className="intro">
+        <p>
+          {localize(
+            t,
+            '只监控最近在用的线路。指标异动会触发复查，指纹是唯一判定标准；不符即隔离并通知，冷却后自动复测。',
+            '只監控最近在用的線路。指標異動會觸發複查，指紋是唯一判定標準；不符即隔離並通知，冷卻後自動複測。',
+            'Only recently used lines are watched. A metric anomaly triggers a recheck; the fingerprint is the only verdict. A mismatch quarantines the line and notifies, then retries after a cooldown.',
+          )}
+        </p>
+        {data && (
+          <div className="line-meta">
+            <span>
+              {data.enabled
+                ? localize(t, '监控运行中', '監控執行中', 'Monitoring')
+                : localize(t, '监控未启动', '監控未啟動', 'Monitoring is off')}
+            </span>
+            <span>
+              {localize(t, '用量日志', '用量日誌', 'Usage log')}: {data.usagePath}
+            </span>
+            <span>
+              {localize(t, '参考库', '參考庫', 'Reference')}:{' '}
+              {data.bankReady
+                ? localize(t, '已加载', '已載入', 'ready')
+                : localize(t, '未加载', '未載入', 'missing')}
+            </span>
+            {data.lastTailAt && (
+              <span>
+                {localize(t, '最后读取', '最後讀取', 'Last read')}:{' '}
+                {new Date(data.lastTailAt).toLocaleTimeString()}
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+      {error && (
+        <div className="notice error" role="alert">
+          <WarningCircle size={18} />
+          <span>{error}</span>
+        </div>
+      )}
+      {data?.reason && (
+        <div className="notice" role="status">
+          <WarningCircle size={18} />
+          <span>{data.reason}</span>
+        </div>
+      )}
+      {data?.lastTailError && (
+        <div className="notice error" role="status">
+          <span>{data.lastTailError}</span>
+        </div>
+      )}
+      {!data ? (
+        <div className="muted-line">
+          {localize(t, '正在读取线路状态…', '正在讀取線路狀態…', 'Loading lines…')}
+        </div>
+      ) : !rows.length ? (
+        <div className="muted-line">
+          {localize(
+            t,
+            '还没有近期请求。发起一次对话后，这里会出现线路。',
+            '還沒有近期請求。發起一次對話後，這裡會出現線路。',
+            'No recent requests yet. Lines appear after the next conversation turn.',
+          )}
+        </div>
+      ) : (
+        <section className="list panel lines-panel">
+          {rows.map((line: LineView) => {
+            const quarantined = Boolean(line.incident);
+            const failed = line.check && !line.check.ok && line.check.decision !== 'scored';
+            return (
+              <article className={`line-row ${quarantined ? 'bad' : ''}`} key={line.line}>
+                <header>
+                  <div className="line-name">
+                    <b>{line.model}</b>
+                    <code>{line.provider}</code>
+                    {line.claims && line.claims !== line.model && (
+                      <small>
+                        {localize(t, '按', '按', 'as')} {line.claims}{' '}
+                        {localize(t, '判定', '判定', '')}
+                      </small>
+                    )}
+                  </div>
+                  <div className="line-tags">
+                    {line.incident ? (
+                      <span className="badge bad">
+                        {localize(t, '已隔离', '已隔離', 'Quarantined')}
+                      </span>
+                    ) : line.active ? (
+                      <span className="badge good">
+                        {localize(t, '使用中', '使用中', 'Active')}
+                      </span>
+                    ) : (
+                      <span className="badge">{localize(t, '空闲', '空閒', 'Idle')}</span>
+                    )}
+                    {!line.judgeable && (
+                      <span
+                        className="badge"
+                        title={localize(
+                          t,
+                          '参考库没有这个模型',
+                          '參考庫沒有這個模型',
+                          'Not in the reference bank',
+                        )}
+                      >
+                        {localize(t, '不可判定', '不可判定', 'Unjudgeable')}
+                      </span>
+                    )}
+                  </div>
+                </header>
+                <div className="line-metrics">
+                  <span>TTFT {line.ttftMs === null ? '—' : `${Math.round(line.ttftMs)}ms`}</span>
+                  <span>{line.speed === null ? '—' : `${line.speed.toFixed(1)} tok/s`}</span>
+                  {line.cacheHitRate !== null && (
+                    <span>
+                      {localize(t, '缓存', '快取', 'Cache')} {Math.round(line.cacheHitRate * 100)}%
+                    </span>
+                  )}
+                  <span>
+                    {localize(t, '失败率', '失敗率', 'Failures')}{' '}
+                    {Math.round(line.failureRate * 100)}%
+                  </span>
+                  <span>
+                    {localize(t, '样本', '樣本', 'Samples')} {line.samples}
+                  </span>
+                  {line.lastStatus !== null && <span>HTTP {line.lastStatus}</span>}
+                </div>
+                {line.anomaly && (
+                  <p className="line-anomaly">
+                    <WarningCircle size={15} /> {line.anomaly}
+                  </p>
+                )}
+                {line.check && (
+                  <p className={`line-check ${line.check.ok ? 'good' : failed ? 'bad' : ''}`}>
+                    {localize(t, '最近检测', '最近檢測', 'Last check')}:{' '}
+                    {stateLabel(t, line.check.decision)} · {line.check.prediction || '—'} ·{' '}
+                    {line.check.samples} {localize(t, '个样本', '個樣本', 'samples')} ·{' '}
+                    {new Date(line.check.at).toLocaleTimeString()}
+                    {line.check.error ? ` · ${line.check.error}` : ''}
+                  </p>
+                )}
+                {line.incident && (
+                  <p className="line-incident">
+                    {line.incident.reason}
+                    {line.incident.prediction
+                      ? ` · ${localize(t, '指纹', '指紋', 'prediction')} ${line.incident.prediction}`
+                      : ''}
+                    {' · '}
+                    {localize(t, '重试', '重試', 'retry')}{' '}
+                    {new Date(line.incident.retryAt).toLocaleTimeString()}
+                    {' · '}
+                    {localize(t, '第', '第', 'attempt')} {line.incident.attempts}{' '}
+                    {localize(t, '次', '次', '')}
+                    {line.incident.owned
+                      ? ''
+                      : ` · ${localize(t, '仅标记，未改动', '僅標記，未改動', 'observed only')}`}
+                  </p>
+                )}
+                <div className="line-actions">
+                  <button
+                    className="ghost-button"
+                    disabled={busy === line.line || !line.judgeable}
+                    onClick={() => void act('api/lines/check', line.line)}
+                  >
+                    {busy === line.line ? (
+                      <CircleNotch size={14} className="spin" />
+                    ) : (
+                      <MagnifyingGlass size={14} />
+                    )}
+                    {localize(t, '立即检测', '立即檢測', 'Check now')}
+                  </button>
+                  {quarantined && (
+                    <button
+                      className="ghost-button"
+                      disabled={busy === line.line}
+                      onClick={() => void act('api/lines/unquarantine', line.line)}
+                    >
+                      <CheckCircle size={14} />
+                      {localize(t, '解除隔离', '解除隔離', 'Release')}
+                    </button>
+                  )}
+                </div>
+              </article>
+            );
+          })}
+        </section>
+      )}
+    </div>
+  );
+}
+
 function History({
   history,
   t,
