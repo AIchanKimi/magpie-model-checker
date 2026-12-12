@@ -26,7 +26,7 @@ import {
   unpackPageState,
   type CheckPage,
   type CheckTrigger,
-  type HiddenReason,
+  type ArchiveReason,
   type LineCheck,
   type LineMetrics,
   type ReferenceView,
@@ -156,7 +156,16 @@ const triggerLabel = (trigger: CheckTrigger | undefined) =>
             ? tr('改了指纹', 'Fingerprint changed')
             : '—';
 
-const hiddenLabel = (reason: HiddenReason) =>
+/** Whether a probe can reach an archived line at all. */
+const unreachable = (reason: ArchiveReason | null) =>
+  reason === 'missing' || reason === 'undetectable';
+
+const unreachableText = (reason: ArchiveReason | null) =>
+  reason === 'missing'
+    ? tr('Magpie 中已不存在，无法检测', 'Gone from Magpie; it cannot be checked')
+    : tr('Magpie 的内部决策模型，无法检测', 'Magpie’s decision model; it cannot be checked');
+
+const archiveLabel = (reason: ArchiveReason) =>
   reason === 'manual'
     ? tr('手动归档', 'Archived by hand')
     : reason === 'provider'
@@ -305,16 +314,16 @@ function Uptime({ value, slots }: { value: number | null; slots: UptimeSlot[] })
 }
 
 /** Archives on a second click: the first asks, and the question lapses after a few seconds. */
-function HideButton({
+function ArchiveButton({
   label,
   confirm,
   disabled,
-  onHide,
+  onArchive,
 }: {
   label: string;
   confirm: string;
   disabled: boolean;
-  onHide: () => void;
+  onArchive: () => void;
 }) {
   const [armed, setArmed] = useState(false);
   useEffect(() => {
@@ -329,14 +338,14 @@ function HideButton({
   }, [armed]);
   if (armed && !disabled)
     return (
-      <span className="confirm-hide" role="group" aria-label={label}>
+      <span className="confirm-archive" role="group" aria-label={label}>
         <button
           type="button"
           className="ctl danger"
           autoFocus
           onClick={() => {
             setArmed(false);
-            onHide();
+            onArchive();
           }}
         >
           <Archive size={13} />
@@ -367,14 +376,14 @@ function HideButton({
   );
 }
 
-function ShowButton({
+function UnarchiveButton({
   label,
   disabled,
-  onShow,
+  onUnarchive,
 }: {
   label: string;
   disabled: boolean;
-  onShow: () => void;
+  onUnarchive: () => void;
 }) {
   return (
     <button
@@ -383,7 +392,7 @@ function ShowButton({
       title={label}
       aria-label={label}
       disabled={disabled}
-      onClick={onShow}
+      onClick={onUnarchive}
     >
       <TrayArrowUp size={14} />
     </button>
@@ -467,10 +476,10 @@ function metricsText(label: string, metrics: LineMetrics) {
     .join(' · ');
 }
 
-type Row = ModelView & { providerName: string; providerOff: boolean; providerHidden: boolean };
-/** How the lines are grouped; the hidden lines and the check log are tabs of their own. */
+type Row = ModelView & { providerName: string; providerOff: boolean; providerArchived: boolean };
+/** How the lines are grouped; the archive and the check log are tabs of their own. */
 type View = 'provider' | 'fingerprint';
-type Tab = View | 'hidden' | 'history';
+type Tab = View | 'archive' | 'history';
 interface Group {
   key: string;
   /** The provider's id, in the provider view. */
@@ -479,7 +488,7 @@ interface Group {
   sub: string;
   off: boolean;
   missing: boolean;
-  hidden: boolean;
+  archived: boolean;
   uptime: number | null;
   slots: UptimeSlot[];
   rows: Row[];
@@ -490,7 +499,7 @@ const average = (values: (number | null)[]) => {
   return known.length ? known.reduce((sum, value) => sum + value, 0) / known.length : null;
 };
 
-function groupsOf(state: PageState, view: View, query: string, hidden: boolean) {
+function groupsOf(state: PageState, view: View, query: string, archived: boolean) {
   const needle = query.trim().toLowerCase();
   const matches = (row: Row) =>
     !needle ||
@@ -503,10 +512,10 @@ function groupsOf(state: PageState, view: View, query: string, hidden: boolean) 
       ...model,
       providerName: provider.name,
       providerOff: provider.off,
-      providerHidden: provider.hidden,
+      providerArchived: provider.archived,
     })),
   );
-  const picked = rows.filter((row) => Boolean(row.hidden) === hidden && matches(row));
+  const picked = rows.filter((row) => Boolean(row.archived) === archived && matches(row));
   const groups = new Map<string, Group>();
   const blank = (key: string, title: string, sub = ''): Group => ({
     key,
@@ -514,14 +523,14 @@ function groupsOf(state: PageState, view: View, query: string, hidden: boolean) 
     sub,
     off: false,
     missing: false,
-    hidden: false,
+    archived: false,
     uptime: null,
     slots: [],
     rows: [],
   });
   for (const row of picked) {
     const keys: [string, () => Group][] =
-      view === 'provider' || hidden
+      view === 'provider' || archived
         ? [
             [
               `provider:${row.provider}`,
@@ -536,7 +545,7 @@ function groupsOf(state: PageState, view: View, query: string, hidden: boolean) 
                   provider: row.provider,
                   off: Boolean(provider?.off),
                   missing: Boolean(provider?.missing),
-                  hidden: Boolean(provider?.hidden),
+                  archived: Boolean(provider?.archived),
                   uptime: provider?.uptime ?? null,
                   slots: provider?.slots ?? [],
                 };
@@ -562,7 +571,7 @@ function groupsOf(state: PageState, view: View, query: string, hidden: boolean) 
   }
   const list = [...groups.values()];
   for (const group of list)
-    if (view !== 'provider' && !hidden) {
+    if (view !== 'provider' && !archived) {
       group.uptime = average(group.rows.map((row) => row.uptime));
       group.slots = mergeSlots(group.rows.map((row) => row.slots));
     }
@@ -600,7 +609,7 @@ function App() {
   const [tab, setTab] = useState<Tab>(() => {
     try {
       const saved = localStorage.getItem('mc-view');
-      return saved === 'fingerprint' || saved === 'hidden' || saved === 'history'
+      return saved === 'fingerprint' || saved === 'archive' || saved === 'history'
         ? saved
         : 'provider';
     } catch {
@@ -663,7 +672,7 @@ function App() {
     return () => window.removeEventListener('message', onMessage);
   }, []);
 
-  const scope: OverviewScope = tab === 'hidden' ? 'archive' : tab === 'history' ? 'none' : 'main';
+  const scope: OverviewScope = tab === 'archive' ? 'archive' : tab === 'history' ? 'none' : 'main';
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
   const load = useCallback(async () => {
@@ -725,8 +734,8 @@ function App() {
     check: (lines, key = lines[0]) => act(`check:${key}`, 'api/lines/check', { lines }),
     configure: (line, patch) => act(`config:${line}`, 'api/lines/config', { line, ...patch }),
     release: (line) => act(`release:${line}`, 'api/lines/unquarantine', { line }),
-    hideProvider: (id, hidden, all = false) =>
-      act(`provider:${id}`, 'api/providers/config', { id, hidden, all }),
+    archiveProvider: (id, archived, all = false) =>
+      act(`provider:${id}`, 'api/providers/config', { id, archived, all }),
   };
   const checkBank = () => act('bank', 'api/bank/check', {});
 
@@ -735,11 +744,12 @@ function App() {
     () => (state?.scope === 'main' ? groupsOf(state, view, query, false) : []),
     [state, view, query, lang],
   );
-  const hiddenGroups = useMemo(
+  const archiveGroups = useMemo(
     () => (state?.scope === 'archive' ? groupsOf(state, 'provider', query, true) : []),
     [state, query, lang],
   );
-  const hiddenCount = state?.summary.archived ?? 0;
+  const archivedCount = state?.summary.archived ?? 0;
+  const setup = state?.setup ?? null;
   const totals = state?.summary ?? {
     providers: 0,
     lines: 0,
@@ -759,14 +769,14 @@ function App() {
       else next.add(key);
       return next;
     });
-  const card = (group: Group, hiddenList: boolean) => (
+  const card = (group: Group, archiveList: boolean) => (
     <GroupCard
       key={group.key}
       group={group}
-      view={hiddenList ? 'provider' : view}
-      hiddenList={hiddenList}
-      open={open.has(`${hiddenList ? 'hidden:' : ''}${group.key}`)}
-      onToggle={() => toggle(`${hiddenList ? 'hidden:' : ''}${group.key}`)}
+      view={archiveList ? 'provider' : view}
+      archiveList={archiveList}
+      open={open.has(`${archiveList ? 'archive:' : ''}${group.key}`)}
+      onToggle={() => toggle(`${archiveList ? 'archive:' : ''}${group.key}`)}
       enabled={Boolean(state?.enabled)}
       pending={pending}
       references={referenceOptions}
@@ -778,15 +788,15 @@ function App() {
     <div className={`app-shell ${embedded ? 'embedded' : 'standalone'}`}>
       {!embedded && <h1 className="standalone-title">{tr('模型线路检查', 'Model Checker')}</h1>}
       <div className="page-tools">
-        <nav className="segs" aria-label={tr('视图', 'View')}>
+        <nav className="segs" aria-label={tr('视图', 'View')} hidden={Boolean(setup)}>
           {(
             [
               ['provider', tr('按 Provider', 'By provider')],
               ['fingerprint', tr('按目标指纹', 'By target fingerprint')],
               [
-                'hidden',
+                'archive',
                 state
-                  ? tr(`归档（${hiddenCount}）`, `Archive (${hiddenCount})`)
+                  ? tr(`归档（${archivedCount}）`, `Archive (${archivedCount})`)
                   : tr('归档', 'Archive'),
               ],
               ['history', tr('检测记录', 'Checks')],
@@ -865,16 +875,8 @@ function App() {
             <span>{error}</span>
           </div>
         )}
-        {state && !state.enabled && (
-          <div className="notice warn">
-            <WarningCircle size={16} />
-            <span>{state.reason}</span>
-            <button className="text primary" onClick={() => setDialog('settings')}>
-              {tr('打开设置', 'Open settings')}
-            </button>
-          </div>
-        )}
-        {state?.providersError && (
+        {setup && <SetupGuide state={state!} />}
+        {state && !setup && state.providersError && (
           <div className="notice warn">
             <WarningCircle size={16} />
             <span>
@@ -883,7 +885,7 @@ function App() {
             </span>
           </div>
         )}
-        {state?.lastTailError && (
+        {state && !setup && state.lastTailError && (
           <div className="notice warn">
             <WarningCircle size={16} />
             <span>
@@ -892,7 +894,7 @@ function App() {
             </span>
           </div>
         )}
-        {state && (
+        {state && !setup && (
           <div className="summary">
             <span>
               {tr(
@@ -927,7 +929,7 @@ function App() {
             </span>
           </div>
         )}
-        {state && tab !== 'history' && (
+        {state && !setup && tab !== 'history' && (
           <div className="filters">
             <input
               type="search"
@@ -945,8 +947,8 @@ function App() {
                 onClick={() =>
                   setOpen(
                     new Set(
-                      tab === 'hidden'
-                        ? hiddenGroups.map((group) => `hidden:${group.key}`)
+                      tab === 'archive'
+                        ? archiveGroups.map((group) => `archive:${group.key}`)
                         : groups.map((group) => group.key),
                     ),
                   )
@@ -960,8 +962,8 @@ function App() {
             </span>
           </div>
         )}
-        {state && !loaded && <div className="empty">{tr('加载中…', 'Loading…')}</div>}
-        {state && loaded && (tab === 'provider' || tab === 'fingerprint') && (
+        {state && !setup && !loaded && <div className="empty">{tr('加载中…', 'Loading…')}</div>}
+        {state && !setup && loaded && (tab === 'provider' || tab === 'fingerprint') && (
           <>
             {!groups.length && (
               <div className="empty">
@@ -976,7 +978,7 @@ function App() {
             <div className="groups">{groups.map((group) => card(group, false))}</div>
           </>
         )}
-        {state && loaded && tab === 'hidden' && (
+        {state && !setup && loaded && tab === 'archive' && (
           <>
             <p className="hint tab-hint">
               {tr(
@@ -984,18 +986,18 @@ function App() {
                 'Lines archived by hand, of a provider that is off or gone, that cannot be checked, or unused for 7 days. An archived line gets no check of its own accord, and a reply naming another model neither quarantines it nor notifies; its usage is still read, and a check by hand still runs. A line archived by itself comes back once it is used again or its provider is on again.',
               )}
             </p>
-            {!hiddenGroups.length ? (
+            {!archiveGroups.length ? (
               <div className="empty">
                 {query
                   ? tr('没有匹配的线路。', 'No lines match.')
                   : tr('没有归档的线路。', 'No archived lines.')}
               </div>
             ) : (
-              <div className="groups">{hiddenGroups.map((group) => card(group, true))}</div>
+              <div className="groups">{archiveGroups.map((group) => card(group, true))}</div>
             )}
           </>
         )}
-        {state && tab === 'history' && (
+        {state && !setup && tab === 'history' && (
           <section className="history-tab">
             <CheckHistory showLine stamp={state.lastTailAt || ''} />
           </section>
@@ -1035,13 +1037,13 @@ interface Actions {
   check: (lines: string[], key?: string) => void;
   configure: (line: string, patch: Record<string, unknown>) => void;
   release: (line: string) => void;
-  hideProvider: (id: string, hidden: boolean, all?: boolean) => void;
+  archiveProvider: (id: string, archived: boolean, all?: boolean) => void;
 }
 
 function GroupCard({
   group,
   view,
-  hiddenList,
+  archiveList,
   open,
   onToggle,
   enabled,
@@ -1051,7 +1053,7 @@ function GroupCard({
 }: {
   group: Group;
   view: View;
-  hiddenList: boolean;
+  archiveList: boolean;
   open: boolean;
   onToggle: () => void;
   enabled: boolean;
@@ -1061,7 +1063,9 @@ function GroupCard({
 }) {
   const quarantined = group.rows.filter((row) => row.incident).length;
   const active = group.rows.filter((row) => row.active).length;
-  const checkable = group.rows.filter((row) => row.judgeable && !row.checking && !row.queued);
+  const checkable = group.rows.filter(
+    (row) => row.judgeable && !unreachable(row.archived) && !row.checking && !row.queued,
+  );
   return (
     <section
       id={`group-${group.key}`}
@@ -1079,7 +1083,7 @@ function GroupCard({
             {group.missing && (
               <Badge tone="muted">{tr('Magpie 中已不存在', 'Gone from Magpie')}</Badge>
             )}
-            {group.hidden && <Badge tone="muted">{tr('已归档', 'Archived')}</Badge>}
+            {group.archived && <Badge tone="muted">{tr('已归档', 'Archived')}</Badge>}
             {quarantined > 0 && (
               <Badge tone="black">
                 {tr(`${quarantined} 已隔离`, `${quarantined} quarantined`)}
@@ -1099,40 +1103,45 @@ function GroupCard({
                 )}
           </span>
         </button>
-        {!hiddenList && (
-          <button
-            type="button"
-            className="ctl group-check"
-            disabled={!enabled || !checkable.length || pending.has(`check:${group.key}`)}
-            onClick={() =>
-              actions.check(
-                checkable.map((row) => row.line),
-                group.key,
-              )
-            }
-          >
-            <Play size={12} />
-            {tr('全部检测', 'Check all')}
-          </button>
-        )}
+        <button
+          type="button"
+          className="ctl group-check"
+          title={
+            checkable.length || !group.rows.length
+              ? undefined
+              : tr('组内线路都无法检测', 'Nothing in this group can be checked')
+          }
+          disabled={!enabled || !checkable.length || pending.has(`check:${group.key}`)}
+          onClick={() =>
+            actions.check(
+              checkable.map((row) => row.line),
+              group.key,
+            )
+          }
+        >
+          <Play size={12} />
+          {tr('全部检测', 'Check all')}
+        </button>
         {group.provider &&
-          (hiddenList ? (
-            <ShowButton
-              label={tr(
-                '取消归档这个 provider 及其全部线路',
-                'Unarchive this provider and all its lines',
-              )}
-              disabled={!enabled || pending.has(`provider:${group.provider}`)}
-              onShow={() => actions.hideProvider(group.provider!, false, true)}
-            />
+          (archiveList ? (
+            <>
+              <UnarchiveButton
+                label={tr(
+                  '取消归档这个 provider 及其全部线路',
+                  'Unarchive this provider and all its lines',
+                )}
+                disabled={!enabled || pending.has(`provider:${group.provider}`)}
+                onUnarchive={() => actions.archiveProvider(group.provider!, false, true)}
+              />
+            </>
           ) : (
             <>
               <span className="ctl-gap" aria-hidden="true" />
-              <HideButton
+              <ArchiveButton
                 label={tr('归档这个 provider', 'Archive this provider')}
                 confirm={tr('归档 provider', 'Archive provider')}
                 disabled={!enabled || pending.has(`provider:${group.provider}`)}
-                onHide={() => actions.hideProvider(group.provider!, true)}
+                onArchive={() => actions.archiveProvider(group.provider!, true)}
               />
             </>
           ))}
@@ -1149,7 +1158,7 @@ function GroupCard({
               key={row.line}
               row={row}
               view={view}
-              hiddenList={hiddenList}
+              archiveList={archiveList}
               enabled={enabled}
               pending={pending}
               references={references}
@@ -1165,7 +1174,7 @@ function GroupCard({
 function ModelRow({
   row,
   view,
-  hiddenList,
+  archiveList,
   enabled,
   pending,
   references,
@@ -1173,7 +1182,7 @@ function ModelRow({
 }: {
   row: Row;
   view: View;
-  hiddenList: boolean;
+  archiveList: boolean;
   enabled: boolean;
   pending: Set<string>;
   references: { value: string; label: string }[];
@@ -1212,7 +1221,7 @@ function ModelRow({
             {(row.checking || row.queued) && <CircleNotch size={11} className="spin" />}
             {status.label}
           </Badge>
-          {row.hidden && <Badge tone="muted">{hiddenLabel(row.hidden)}</Badge>}
+          {row.archived && <Badge tone="muted">{archiveLabel(row.archived)}</Badge>}
           {!row.picked && !row.incident && (
             <Badge tone="muted">{tr('未在 provider 中勾选', 'Not ticked in the provider')}</Badge>
           )}
@@ -1232,12 +1241,21 @@ function ModelRow({
           <Toggle
             on={row.settings.always}
             label={tr('常态监测', 'Always watch')}
-            hint={tr(
-              '没在使用时也每个时段检测一次',
-              'Check once a slot even when it is not in use',
-            )}
+            hint={
+              row.archived && !row.settings.always
+                ? tr(
+                    '打开会取消归档，并在每个时段检测一次',
+                    'Turns it on by unarchiving, and checks it once a slot',
+                  )
+                : tr('没在使用时也每个时段检测一次', 'Check once a slot even when it is not in use')
+            }
             disabled={!enabled || configuring}
-            onChange={(always) => actions.configure(row.line, { always })}
+            onChange={(always) =>
+              actions.configure(row.line, {
+                always,
+                ...(always && row.archived ? { archived: false } : {}),
+              })
+            }
           />
           <Toggle
             on={row.settings.enforce}
@@ -1262,9 +1280,17 @@ function ModelRow({
           <button
             type="button"
             className="ctl primary"
+            title={
+              !row.judgeable
+                ? tr('没有目标指纹，先在右侧选一个', 'No target fingerprint; pick one first')
+                : unreachable(row.archived)
+                  ? unreachableText(row.archived)
+                  : undefined
+            }
             disabled={
               !enabled ||
               !row.judgeable ||
+              unreachable(row.archived) ||
               row.checking ||
               row.queued ||
               pending.has(`check:${row.line}`)
@@ -1291,24 +1317,24 @@ function ModelRow({
           >
             <ClockCounterClockwise size={14} />
           </button>
-          {hiddenList ? (
-            row.hidden === 'provider' ? (
-              <ShowButton
+          {archiveList ? (
+            row.archived === 'provider' ? (
+              <UnarchiveButton
                 label={tr('取消归档所属的 provider', 'Unarchive its provider')}
                 disabled={!enabled || pending.has(`provider:${row.provider}`)}
-                onShow={() => actions.hideProvider(row.provider, false)}
+                onUnarchive={() => actions.archiveProvider(row.provider, false)}
               />
             ) : (
-              <ShowButton
+              <UnarchiveButton
                 label={tr('取消归档这条线路', 'Unarchive this line')}
                 disabled={!enabled || configuring}
-                onShow={() => actions.configure(row.line, { hidden: false })}
+                onUnarchive={() => actions.configure(row.line, { archived: false })}
               />
             )
           ) : (
             <>
               <span className="ctl-gap" aria-hidden="true" />
-              <HideButton
+              <ArchiveButton
                 label={
                   row.incident
                     ? tr('已隔离的线路不能归档', 'A quarantined line cannot be archived')
@@ -1316,7 +1342,7 @@ function ModelRow({
                 }
                 confirm={tr('归档线路', 'Archive line')}
                 disabled={!enabled || configuring || Boolean(row.incident)}
-                onHide={() => actions.configure(row.line, { hidden: true })}
+                onArchive={() => actions.configure(row.line, { archived: true })}
               />
             </>
           )}
@@ -1630,7 +1656,78 @@ function Dialog({
 
 const text = (value: unknown) => (typeof value === 'string' ? value : '');
 
+function SetupGuide({ state }: { state: PageState }) {
+  const rejected = state.setup === 'rejected';
+  return (
+    <section className="setup">
+      <h2>
+        {rejected
+          ? tr('Magpie 没有接受这个 Admin Key', 'Magpie refused the Admin Key')
+          : tr('先接上 Magpie 的管理 API', 'Connect Magpie’s management API first')}
+      </h2>
+      <p className="hint">
+        {rejected
+          ? tr(
+              `读取 provider 时被拒绝：${state.providersError || ''}。通常是这个密钥没开管理 API，或密钥已被删除。按下面的步骤检查后重新保存。`,
+              `Reading providers was refused: ${state.providersError || ''}. Usually the key does not have the management API on, or it was deleted. Check the steps below and save again.`,
+            )
+          : tr(
+              '本插件通过 Magpie 的管理 API 读取 provider、隔离和恢复模型。没有开了管理 API 的网关密钥时，监控不会启动，也不显示线路。',
+              'This plugin reads providers and quarantines or restores models through Magpie’s management API. Without a gateway key that has it on, monitoring stays off and no lines are shown.',
+            )}
+      </p>
+      <ol className="setup-steps">
+        {[
+          tr(
+            '在 Magpie 左侧点「网关」，把共享方式从「本机」切到「局域网」。',
+            'In Magpie, click 「Gateway」 on the left and switch sharing from 「This computer」 to 「Local network」.',
+          ),
+          tr(
+            '点「添加网关密钥」，起个名字（例如 model-checker）。共享用的默认密钥开不了管理 API，要用新加的这把。',
+            'Click 「Add gateway key」 and name it (for example model-checker). The default sharing key cannot get the management API; use the new one.',
+          ),
+          tr(
+            '在这把密钥那一行点「⋯」→「高级」→「管理 API」→「仅限本机」。这一行出现「可管理 magpie」就好了。',
+            'On that key’s row click 「…」 → 「Advanced」 → 「Management API」 → 「From this computer」. The row then shows 「Manages magpie」.',
+          ),
+          tr(
+            '复制这把密钥，粘到下面的「Admin Key」，点「保存」。插件服务会重启，页面随后自动重新连接。',
+            'Copy the key, paste it into 「Admin Key」 below and click 「Save」. The plugin service restarts and this page reconnects.',
+          ),
+        ].map((step, index) => (
+          <li key={index}>
+            {step.split(/「([^」]+)」/).map((part, at) =>
+              at % 2 ? (
+                <span key={at} className="ui-label">
+                  {part}
+                </span>
+              ) : (
+                part
+              ),
+            )}
+          </li>
+        ))}
+      </ol>
+      <p className="hint">
+        {tr(
+          'Magpie 没有给插件页面提供打开它其他页面的接口，「网关」页只能手动切过去。',
+          'Magpie gives plugin pages no way to open its other pages, so Gateway has to be opened by hand.',
+        )}
+      </p>
+      <SettingsForm state={state} />
+    </section>
+  );
+}
+
 function SettingsDialog({ state, onClose }: { state: PageState; onClose: () => void }) {
+  return (
+    <Dialog title={tr('设置', 'Settings')} onClose={onClose}>
+      <SettingsForm state={state} onCancel={onClose} />
+    </Dialog>
+  );
+}
+
+function SettingsForm({ state, onCancel }: { state: PageState; onCancel?: () => void }) {
   const [values, setValues] = useState({ apiKey: '', adminKey: '', port: '' });
   const [phase, setPhase] = useState<'loading' | 'ready' | 'unavailable' | 'saving' | 'saved'>(
     'loading',
@@ -1697,113 +1794,111 @@ function SettingsDialog({ state, onClose }: { state: PageState; onClose: () => v
   };
   const editable = phase === 'ready' || phase === 'saving';
   return (
-    <Dialog title={tr('设置', 'Settings')} onClose={onClose}>
-      <div className="settings">
-        <p className="hint">
+    <div className="settings">
+      <p className="hint">
+        {tr(
+          '这些设置保存在 Magpie 为本插件保存的选项里。保存后 Magpie 会重启插件服务，页面随后自动重新连接。',
+          'These settings are kept in the options Magpie stores for this plugin. Saving restarts the plugin service, and this page reconnects.',
+        )}
+      </p>
+      <label>
+        <span>Admin Key</span>
+        <input
+          type={reveal ? 'text' : 'password'}
+          value={values.adminKey}
+          disabled={!editable}
+          autoComplete="off"
+          placeholder={tr('开了管理 API 的网关密钥', 'A gateway key with the management API on')}
+          onChange={(event) => setValues({ ...values, adminKey: event.target.value })}
+        />
+        <small>
           {tr(
-            '这些设置保存在 Magpie 为本插件保存的选项里。保存后 Magpie 会重启插件服务，页面随后自动重新连接。',
-            'These settings are kept in the options Magpie stores for this plugin. Saving restarts the plugin service, and this page reconnects.',
+            '用于读取 provider、隔离和恢复模型；不设置则监控不启动。',
+            'Reads providers and quarantines or restores models; monitoring stays off without it.',
           )}
-        </p>
-        <label>
-          <span>API Key</span>
-          <input
-            type={reveal ? 'text' : 'password'}
-            value={values.apiKey}
-            disabled={!editable}
-            autoComplete="off"
-            placeholder={tr(
-              '能请求目标 provider/模型的网关密钥',
-              'A gateway key that can reach the providers',
-            )}
-            onChange={(event) => setValues({ ...values, apiKey: event.target.value })}
-          />
-          <small>
-            {tr('用于发指纹探针请求。', 'Sends the fingerprint probes.')}
-            {state.config.apiKey
-              ? tr('当前服务：已设置', ' Service: set')
-              : tr('当前服务：未设置', ' Service: not set')}
-          </small>
-        </label>
-        <label>
-          <span>Admin Key</span>
-          <input
-            type={reveal ? 'text' : 'password'}
-            value={values.adminKey}
-            disabled={!editable}
-            autoComplete="off"
-            placeholder={tr('带 Admin 权限的网关密钥', 'A gateway key with Admin')}
-            onChange={(event) => setValues({ ...values, adminKey: event.target.value })}
-          />
-          <small>
+          {state.config.adminKey
+            ? tr('当前服务：已设置', ' Service: set')
+            : tr('当前服务：未设置', ' Service: not set')}
+        </small>
+      </label>
+      <label>
+        <span>API Key</span>
+        <input
+          type={reveal ? 'text' : 'password'}
+          value={values.apiKey}
+          disabled={!editable}
+          autoComplete="off"
+          placeholder={tr('留空则用上面的 Admin Key', 'Empty: the Admin Key above')}
+          onChange={(event) => setValues({ ...values, apiKey: event.target.value })}
+        />
+        <small>
+          {tr(
+            '用于发指纹探针请求，要能请求被检测的 provider/模型；留空就用 Admin Key 发。',
+            'Sends the fingerprint probes and must reach the providers checked; empty uses the Admin Key.',
+          )}
+          {state.config.apiKey
+            ? tr('当前服务：已设置', ' Service: set')
+            : tr('当前服务：未设置', ' Service: not set')}
+        </small>
+      </label>
+      <label>
+        <span>{tr('端口', 'Port')}</span>
+        <input
+          inputMode="numeric"
+          value={values.port}
+          disabled={!editable}
+          placeholder={String(DEFAULT_PORT)}
+          onChange={(event) => setValues({ ...values, port: event.target.value })}
+        />
+        <small>
+          {tr(
+            `插件本地服务的端口，留空用默认 ${DEFAULT_PORT}。当前服务：${state.config.port}`,
+            `The plugin service's local port; empty uses ${DEFAULT_PORT}. Service: ${state.config.port}`,
+          )}
+        </small>
+      </label>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={reveal}
+          onChange={(event) => setReveal(event.target.checked)}
+        />
+        {tr('显示密钥', 'Show keys')}
+      </label>
+      {phase === 'unavailable' && (
+        <div className="notice warn">
+          <WarningCircle size={16} />
+          <span>
             {tr(
-              '用于读取 provider、隔离和恢复模型；不设置则监控不启动。',
-              'Reads providers and quarantines or restores models; monitoring stays off without it.',
+              '只有在 Magpie 窗口里打开本页时才能修改设置；单独运行服务时用环境变量 MAGPIE_FINGERPRINT_API_KEY、MAGPIE_FINGERPRINT_ADMIN_KEY、MAGPIE_FINGERPRINT_PORT。',
+              'Settings can be changed only with this page open in Magpie; a standalone service reads MAGPIE_FINGERPRINT_API_KEY, MAGPIE_FINGERPRINT_ADMIN_KEY and MAGPIE_FINGERPRINT_PORT.',
             )}
-            {state.config.adminKey
-              ? tr('当前服务：已设置', ' Service: set')
-              : tr('当前服务：未设置', ' Service: not set')}
-          </small>
-        </label>
-        <label>
-          <span>{tr('端口', 'Port')}</span>
-          <input
-            inputMode="numeric"
-            value={values.port}
-            disabled={!editable}
-            placeholder={String(DEFAULT_PORT)}
-            onChange={(event) => setValues({ ...values, port: event.target.value })}
-          />
-          <small>
-            {tr(
-              `插件本地服务的端口，留空用默认 ${DEFAULT_PORT}。当前服务：${state.config.port}`,
-              `The plugin service's local port; empty uses ${DEFAULT_PORT}. Service: ${state.config.port}`,
-            )}
-          </small>
-        </label>
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={reveal}
-            onChange={(event) => setReveal(event.target.checked)}
-          />
-          {tr('显示密钥', 'Show keys')}
-        </label>
-        {phase === 'unavailable' && (
-          <div className="notice warn">
-            <WarningCircle size={16} />
-            <span>
-              {tr(
-                '只有在 Magpie 窗口里打开本页时才能修改设置；单独运行服务时用环境变量 MAGPIE_FINGERPRINT_API_KEY、MAGPIE_FINGERPRINT_ADMIN_KEY、MAGPIE_FINGERPRINT_PORT。',
-                'Settings can be changed only with this page open in Magpie; a standalone service reads MAGPIE_FINGERPRINT_API_KEY, MAGPIE_FINGERPRINT_ADMIN_KEY and MAGPIE_FINGERPRINT_PORT.',
-              )}
-            </span>
-          </div>
-        )}
-        {problem && (
-          <div className="notice error">
-            <WarningCircle size={16} />
-            <span>{problem}</span>
-          </div>
-        )}
-        {phase === 'saved' && (
-          <div className="notice ok">
-            <CircleNotch size={16} className="spin" />
-            <span>
-              {tr('已保存，插件服务正在重启…', 'Saved; the plugin service is restarting…')}
-            </span>
-          </div>
-        )}
-        <div className="dialog-actions">
-          <button className="text" onClick={onClose}>
+          </span>
+        </div>
+      )}
+      {problem && (
+        <div className="notice error">
+          <WarningCircle size={16} />
+          <span>{problem}</span>
+        </div>
+      )}
+      {phase === 'saved' && (
+        <div className="notice ok">
+          <CircleNotch size={16} className="spin" />
+          <span>{tr('已保存，插件服务正在重启…', 'Saved; the plugin service is restarting…')}</span>
+        </div>
+      )}
+      <div className="dialog-actions">
+        {onCancel && (
+          <button className="text" onClick={onCancel}>
             {tr('取消', 'Cancel')}
           </button>
-          <button className="text primary" disabled={phase !== 'ready'} onClick={() => void save()}>
-            {phase === 'saving' ? tr('保存中…', 'Saving…') : tr('保存', 'Save')}
-          </button>
-        </div>
+        )}
+        <button className="text primary" disabled={phase !== 'ready'} onClick={() => void save()}>
+          {phase === 'saving' ? tr('保存中…', 'Saving…') : tr('保存', 'Save')}
+        </button>
       </div>
-    </Dialog>
+    </div>
   );
 }
 

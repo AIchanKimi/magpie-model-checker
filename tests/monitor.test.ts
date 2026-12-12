@@ -327,7 +327,7 @@ describe('line monitor', () => {
     expect((await monitor.overview()).providers[0].models[0].suggestion).toBeNull();
   });
 
-  test('hides, with a reason, lines it cannot or need not watch', async () => {
+  test('archives, with a reason, lines it cannot or need not watch', async () => {
     const clock = BASE + HOUR;
     const { monitor, use } = await fixture(
       [
@@ -356,11 +356,11 @@ describe('line monitor', () => {
       row(clock - 9 * 24 * HOUR, { model: 'm3' }),
       row(clock - 60_000, { provider: 'gone', model: 'm1' }),
     );
-    await monitor.configure('acme/m2', { hidden: true });
+    await monitor.configure('acme/m2', { archived: true });
     const overview = await monitor.overview();
     const reasons = Object.fromEntries(
       overview.providers.flatMap((provider) =>
-        provider.models.map((model) => [model.line, model.hidden]),
+        provider.models.map((model) => [model.line, model.archived]),
       ),
     );
     expect(reasons).toEqual({
@@ -396,40 +396,43 @@ describe('line monitor', () => {
       (item) => item.id === 'acme',
     )!;
     expect(archive.slots).toHaveLength(84);
-    await monitor.configureProvider('acme', { hidden: true });
-    const hidden = (await monitor.overview()).providers.find((item) => item.id === 'acme')!;
-    expect(hidden.hidden).toBe(true);
-    expect(hidden.models.find((model) => model.line === 'acme/m1')?.hidden).toBe('provider');
+    await monitor.configureProvider('acme', { archived: true });
+    const archived = (await monitor.overview()).providers.find((item) => item.id === 'acme')!;
+    expect(archived.archived).toBe(true);
+    expect(archived.models.find((model) => model.line === 'acme/m1')?.archived).toBe('provider');
 
-    // Shown by hand, a line stays in the list whatever would hide it by itself.
-    await monitor.configureProvider('acme', { hidden: false });
-    await monitor.configure('acme/m3', { hidden: false });
-    await monitor.configure('acme/m2', { hidden: false });
-    await monitor.configureProvider('sleepy', { hidden: false, all: true });
-    const shown = async () =>
+    // Kept by hand, a line stays in the list whatever would archive it by itself.
+    await monitor.configureProvider('acme', { archived: false });
+    await monitor.configure('acme/m3', { archived: false });
+    await monitor.configure('acme/m2', { archived: false });
+    await monitor.configureProvider('sleepy', { archived: false, all: true });
+    const kept = async () =>
       Object.fromEntries(
         (await monitor.overview()).providers.flatMap((provider) =>
-          provider.models.map((model) => [model.line, model.hidden]),
+          provider.models.map((model) => [model.line, model.archived]),
         ),
       );
-    expect(await shown()).toMatchObject({
+    expect(await kept()).toMatchObject({
       'acme/m2': null,
       'acme/m3': null,
       'sleepy/m1': null,
     });
-    // m2 was hidden by hand, and unused besides: showing it covers both.
-    expect(monitor.settingsOf('acme/m2')).toMatchObject({ shown: true });
-    expect(monitor.settingsOf('acme/m2').hidden).toBeUndefined();
-    expect(monitor.settingsOf('acme/m3')).toMatchObject({ shown: true });
-    await monitor.configure('acme/m3', { hidden: true });
-    expect(monitor.settingsOf('acme/m3')).toMatchObject({ hidden: true });
-    expect(monitor.settingsOf('acme/m3').shown).toBeUndefined();
-    // A line in use is shown without being pinned.
-    await monitor.configure('acme/m1', { hidden: true });
-    await monitor.configure('acme/m1', { hidden: false });
-    expect(monitor.settingsOf('acme/m1').shown).toBeUndefined();
-    await monitor.configureProvider('sleepy', { hidden: true });
-    expect((await shown())['sleepy/m1']).toBe('provider');
+    // m2 was archived by hand, and unused besides: keeping it covers both.
+    expect(monitor.settingsOf('acme/m2')).toMatchObject({ kept: true });
+    expect(monitor.settingsOf('acme/m2').archived).toBeUndefined();
+    expect(monitor.settingsOf('acme/m3')).toMatchObject({ kept: true });
+    await monitor.configure('acme/m3', { archived: true });
+    expect(monitor.settingsOf('acme/m3')).toMatchObject({ archived: true });
+    expect(monitor.settingsOf('acme/m3').kept).toBeUndefined();
+    // A line in use returns without being pinned.
+    await monitor.configure('acme/m1', { archived: true });
+    await monitor.configure('acme/m1', { archived: false });
+    expect(monitor.settingsOf('acme/m1').kept).toBeUndefined();
+    await monitor.configureProvider('sleepy', { archived: true });
+    expect((await kept())['sleepy/m1']).toBe('provider');
+    // Watching an archived line always brings it back to the main list.
+    await monitor.configure('acme/m2', { always: true, archived: false });
+    expect((await kept())['acme/m2']).toBeNull();
   });
 
   test('refuses a fingerprint the reference bank does not have', async () => {
@@ -644,7 +647,7 @@ describe('line monitor micro cycle', () => {
 
   test('an archived line is neither quarantined nor notified for a swap', async () => {
     const { monitor, use, notifications } = await fixture(acme());
-    await monitor.configure('acme/m1', { hidden: true });
+    await monitor.configure('acme/m1', { archived: true });
     await use(row(Date.now() - 1000, { served: 'm2' }));
     await inner(monitor).tick();
     await Bun.sleep(50);
@@ -753,7 +756,7 @@ describe('line monitor schedule', () => {
       [off, false],
     ] as const) {
       const { monitor, use } = await fixture(providers, { now: () => clock });
-      if (hide) await monitor.configure('acme/m1', { hidden: true });
+      if (hide) await monitor.configure('acme/m1', { archived: true });
       const count = () => monitor.checks({ limit: 200 }).checks.length;
       for (let minute = 0; minute < 45; minute += 5) {
         clock += 5 * 60_000;
@@ -823,7 +826,7 @@ describe('line monitor persistence', () => {
     expect(again.checks({ line: 'acme/m1' }).total).toBe(3);
   });
 
-  test('settings keep lists, hidden lines and providers, and drop empty entries', async () => {
+  test('settings keep lists, archived lines and providers, and drop empty entries', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'magpie-settings-'));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
     const settings = new LineSettings(dir);
@@ -834,14 +837,14 @@ describe('line monitor persistence', () => {
     });
     await settings.set('acme/m2', { always: true });
     await settings.set('acme/m2', { always: false });
-    await settings.set('acme/m3', { hidden: true, expected: [] });
-    await settings.setProvider('acme', { hidden: true });
+    await settings.set('acme/m3', { archived: true, expected: [] });
+    await settings.setProvider('acme', { archived: true });
     const again = new LineSettings(dir);
     await again.load();
     expect(again.get('acme/m1')).toEqual({ expected: ['m1', 'm1-1017'], always: true });
-    expect(again.get('acme/m3')).toEqual({ expected: [], hidden: true });
+    expect(again.get('acme/m3')).toEqual({ expected: [], archived: true });
     expect(again.entries().map(([line]) => line)).toEqual(['acme/m1', 'acme/m3']);
-    expect(again.provider('acme').hidden).toBe(true);
+    expect(again.provider('acme').archived).toBe(true);
   });
 });
 
@@ -956,4 +959,35 @@ describe('uptime strip', () => {
     expect(merged[0].tries).toBe(3);
     expect(mergeSlots([])).toEqual([]);
   });
+});
+
+test('the first-run guide shows while Magpie refuses the admin key', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'magpie-monitor-'));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    fetch: () =>
+      Response.json(
+        { error: { message: 'this gateway key may not manage magpie' } },
+        { status: 403 },
+      ),
+  });
+  cleanups.push(() => server.stop(true));
+  const options = {
+    gateway: `http://127.0.0.1:${server.port}`,
+    apiKey: 'api',
+    dataDir: dir,
+    usagePath: join(dir, 'usage.jsonl'),
+    notify: async () => true,
+  };
+  const off = new LineMonitor({ ...options, adminKey: '' }, { detector: async () => undefined });
+  expect((await off.overview('main')).setup).toBe('missing');
+  const refused = new LineMonitor(
+    { ...options, adminKey: 'plain' },
+    { detector: async () => undefined },
+  );
+  const view = await refused.overview('main');
+  expect(view.setup).toBe('rejected');
+  expect(view.providersError).toContain('HTTP 403');
 });

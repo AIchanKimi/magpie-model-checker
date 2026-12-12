@@ -64,6 +64,7 @@ test('serves the overview and refuses line actions while monitoring is off', asy
   const state = await (await api('overview')).json();
   expect(state.enabled).toBe(false);
   expect(state.reason).toContain('Admin Key');
+  expect(state.setup).toBe('missing');
   expect(state.providers).toEqual([]);
   expect(await (await api('lines/checks?line=acme/m1')).json()).toEqual({
     checks: [],
@@ -90,7 +91,7 @@ test('serves the overview and refuses line actions while monitoring is off', asy
     ['lines/check', { line: 'acme/m1' }],
     ['lines/check', { lines: ['acme/m1'] }],
     ['lines/config', { line: 'acme/m1', always: true }],
-    ['providers/config', { id: 'acme', hidden: true }],
+    ['providers/config', { id: 'acme', archived: true }],
   ] as const) {
     const response = await api(path, { method: 'POST', body: JSON.stringify(body) });
     expect(response.status).toBe(409);
@@ -217,4 +218,10 @@ test('a second service cannot take the port of the running one', async () => {
   await expect(
     startServer({ port: service.port, dataDir: dir, uiDir: join(dir, 'ui'), bankCheck: false }),
   ).rejects.toThrow();
+});
+
+test('one key with the management API on also sends the probes', async () => {
+  const { options } = await import('../src/config');
+  expect(options({ adminKey: 'admin' }).apiKey).toBe('admin');
+  expect(options({ adminKey: 'admin', apiKey: 'probe' }).apiKey).toBe('probe');
 });

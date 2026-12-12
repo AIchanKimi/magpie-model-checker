@@ -57,6 +57,11 @@ a write; the boot document passes its own URL to the service page as
 new port. Opened outside Magpie, the dialog shows the options but cannot save
 them.
 
+Until an admin key is set, or while Magpie refuses it (HTTP 401/403 from
+`/v1/magpie/admin/providers`), the overview carries `setup: "missing"` or
+`"rejected"` and the page shows the first-run guide with the same form in place
+of the tabs and lines.
+
 The iframe remains isolated: the bridge exchanges messages with its parent;
 it does not access the parent DOM or load private host scripts. The pinned
 upstream revision is documented in `THIRD_PARTY_NOTICES.md`.
@@ -66,7 +71,7 @@ upstream revision is documented in `THIRD_PARTY_NOTICES.md`.
 The service reads `GET /v1/models` to learn each line's native endpoints, so a
 probe uses Responses, Chat Completions or Messages as the line supports.
 Gateway authentication uses `Authorization: Bearer <key>` with the `apiKey`
-option. Loopback Magpie normally needs no key; a remote gateway must be shared
+option, or the `adminKey` when `apiKey` is empty. Loopback Magpie normally needs no key; a remote gateway must be shared
 and requires its enabled gateway key.
 
 ## Line monitoring and the management API
@@ -182,7 +187,7 @@ atomically with owner-only permissions and never pruned:
 | File                   | Contents                                                                                                                                                 |
 | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `incidents.json`       | Active quarantines with the allow lists to restore, and every released one                                                                               |
-| `settings.json`        | Per line: fingerprints, always watch, quarantine on mismatch, archived (`hidden`) or kept by hand; per provider: archived                                |
+| `settings.json`        | Per line: fingerprints, always watch, quarantine on mismatch, archived (`archived`) or kept by hand (`kept`); per provider: archived                     |
 | `checks/YYYY-MM.jsonl` | Every check with its trigger, the fingerprints it was judged against and the top candidates. A legacy `checks.jsonl` is migrated and renamed `.migrated` |
 | `slots/YYYY-MM.json`   | Per line and two-hour slot (even Shanghai hours): tries, failures, probe tries, median TTFT and speed, cache tokens, self-named swaps, anomalies         |
 
@@ -199,8 +204,8 @@ document:
 | `GET /api/overview`                               | `?scope=main\|archive\|none` (default all): the lines not archived, the archived ones, or none; with `summary` counts over all lines, states, settings, status strips, archive reasons and bank state. A slot with nothing in it is sent as its span alone, `from/to` (`unpackPageState` rebuilds it) |
 | `GET /api/lines/checks?line=&page=&limit=&until=` | A numbered page of check records, newest first; `until` pins the list, `newer` counts the checks after it                                                                                                                                                                                             |
 | `POST /api/lines/check`                           | Queue `{ line }` or `{ lines: [] }`; answers `{ queued }` at once                                                                                                                                                                                                                                     |
-| `POST /api/lines/config`                          | `{ line, expected?, always?, enforce?, hidden? }`; `expected` is up to 20 bank models, `null` re-matches; `hidden` archives; `hidden: false` also keeps a line archived by itself in the main list                                                                                                    |
-| `POST /api/providers/config`                      | `{ id, hidden, all? }`; `hidden` archives the provider; `all` with `hidden: false` also unarchives every line of it                                                                                                                                                                                   |
+| `POST /api/lines/config`                          | `{ line, expected?, always?, enforce?, archived? }`; `expected` is up to 20 bank models, `null` re-matches; `archived` archives; `archived: false` also keeps a line archived by itself in the main list                                                                                              |
+| `POST /api/providers/config`                      | `{ id, archived, all? }`; `archived` archives the provider; `all` with `archived: false` also unarchives every line of it                                                                                                                                                                             |
 | `POST /api/lines/unquarantine`                    | `{ line }`: restore the saved allow lists                                                                                                                                                                                                                                                             |
 | `POST /api/bank/check`                            | Check the reference bank for an update now                                                                                                                                                                                                                                                            |
 | `GET /api/lines`                                  | The monitor's raw snapshot                                                                                                                                                                                                                                                                            |
@@ -229,9 +234,21 @@ The page's relative asset/API URLs also work under Magpie's remote proxy prefix.
 ## Multiple Magpie hosts
 
 Desktop and `magpie web` can share a listener when their service protocol and
-configuration match. The remaining host takes over if the owner exits. Different
-configurations or unrelated applications on the port are rejected. The public
-health digest uses HMAC-SHA256 with an owner-only, random per-install key; the
-gateway API key still participates in matching. If the install cannot persist
-that key, processes refuse to share a listener. After upgrading, turn Model
-Checker off and back on once to release an older listener.
+configuration match. The remaining host takes over if the owner exits.
+
+Saving new options makes Magpie start a new host while the old one retires, and
+the old one still holds the port. The new host finds Model Checker there with
+another configuration or version and asks it to step down
+(`POST /_fingerprint/handover`). The request carries an HMAC of the word
+`handover` under the install's owner-only salt, so only a process that can read
+this install's data folder can make it; the old service answers 202, closes for
+good and does not take the port back. The new host waits up to fifteen seconds
+for the port, then binds it. A service that cannot be asked (another data folder,
+an older version without the endpoint) and is still there after the wait gets a
+clear error; an unrelated application on the port is reported as such, with the
+`lsof` command that names it. The port cannot hop elsewhere on its own, because
+Magpie's page proxy only reaches the port in the plugin's options.
+
+The public health digest uses HMAC-SHA256 with an owner-only, random per-install
+key; the gateway API key still participates in matching. If the install cannot
+persist that key, processes refuse to share a listener.

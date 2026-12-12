@@ -13,13 +13,13 @@ export interface LineSetting {
   always?: boolean;
   /** False: a mismatch only notifies, nothing is quarantined. */
   enforce?: boolean;
-  /** Hidden by hand from the main list. */
-  hidden?: boolean;
+  /** Archived by hand: out of the main list, no check of its own accord. */
+  archived?: boolean;
   /**
-   * Shown by hand: kept in the main list though it would be hidden by itself
+   * Kept by hand: stays in the main list though it would be archived by itself
    * (its provider off or gone, not used for a week, or not a chat model).
    */
-  shown?: boolean;
+  kept?: boolean;
   /**
    * Names a reply called itself by (squashed, served.ts) that a fingerprint
    * check passed after: the line's own way of naming its model, not a swap.
@@ -28,7 +28,7 @@ export interface LineSetting {
 }
 
 export interface ProviderSetting {
-  hidden?: boolean;
+  archived?: boolean;
 }
 
 interface Stored {
@@ -60,7 +60,7 @@ export class LineSettings {
           if (Object.keys(next).length) this.lines.set(line, next);
         }
       for (const [id, setting] of Object.entries(data.providers || {}))
-        if (setting?.hidden === true) this.providers.set(id, { hidden: true });
+        if (setting?.archived === true) this.providers.set(id, { archived: true });
     } catch {
       /* No settings yet. */
     }
@@ -98,7 +98,7 @@ export class LineSettings {
 
   async setProvider(id: string, patch: ProviderSetting) {
     const next = { ...this.provider(id), ...patch };
-    if (next.hidden) this.providers.set(id, { hidden: true });
+    if (next.archived) this.providers.set(id, { archived: true });
     else this.providers.delete(id);
     await this.save();
     return this.provider(id);
@@ -142,8 +142,8 @@ function clean(setting: LineSetting & { expected?: unknown }): LineSetting {
     ];
   if (setting.always === true) out.always = true;
   if (setting.enforce === false) out.enforce = false;
-  if (setting.hidden === true) out.hidden = true;
-  else if (setting.shown === true) out.shown = true;
+  if (setting.archived === true) out.archived = true;
+  else if (setting.kept === true) out.kept = true;
   if (Array.isArray(setting.served)) {
     const served = [
       ...new Set(

@@ -27,7 +27,7 @@ import {
   slotState,
   type CheckPage,
   type CheckTrigger,
-  type HiddenReason,
+  type ArchiveReason,
   type LineCheck,
   type LineMetrics,
   type LineView,
@@ -754,7 +754,7 @@ export class LineMonitor {
     const parts = splitLine(line);
     if (!parts) return true;
     const info = providers ? this.findProvider(providers, parts.provider) : undefined;
-    return this.hiddenReason(line, info, Boolean(providers) && !info, now) !== null;
+    return this.archiveReason(line, info, Boolean(providers) && !info, now) !== null;
   }
 
   private enqueue(line: string, trigger: CheckTrigger) {
@@ -1310,18 +1310,18 @@ export class LineMonitor {
     return expected.some((model) => squash(bareModel(model)) === base) ? reference.id : null;
   }
 
-  private hiddenReason(
+  private archiveReason(
     line: string,
     provider: AdminProvider | undefined,
     providerMissing: boolean,
     now: number,
     setting: LineSetting = this.settings.get(line),
-    providerHidden = this.settings.provider(splitLine(line)!.provider).hidden,
-  ): HiddenReason | null {
+    providerArchived = this.settings.provider(splitLine(line)!.provider).archived,
+  ): ArchiveReason | null {
     const incident = this.incidents.get(line);
-    if (setting.hidden) return 'manual';
-    if (providerHidden) return 'provider';
-    if (setting.shown) return null;
+    if (setting.archived) return 'manual';
+    if (providerArchived) return 'provider';
+    if (setting.kept) return null;
     if (provider && decideOnly(provider)) return 'undetectable';
     if (incident) return null;
     if (providerMissing) return 'missing';
@@ -1343,7 +1343,7 @@ export class LineMonitor {
     return value;
   }
 
-  /** Every provider with its models, each model's state, settings and strip; hidden ones say why. */
+  /** Every provider with its models, each model's state, settings and strip; archived ones say why. */
   async overview(scope: OverviewScope = 'all'): Promise<Overview> {
     const now = this.now();
     let admin: AdminProvider[] = [];
@@ -1380,10 +1380,10 @@ export class LineMonitor {
     }
     const listed = this.enabled && !providersError;
     const visible: string[] = [];
-    const reasons = new Map<string, HiddenReason | null>();
+    const reasons = new Map<string, ArchiveReason | null>();
     for (const item of found.values())
       for (const line of item.lines.keys()) {
-        const reason = this.hiddenReason(line, item.info, listed && !item.info, now);
+        const reason = this.archiveReason(line, item.info, listed && !item.info, now);
         reasons.set(line, reason);
         if (!reason) visible.push(line);
       }
@@ -1399,8 +1399,8 @@ export class LineMonitor {
           .filter(([line]) => inScope(line))
           .map(([line, picked]) => this.modelView(line, picked, reasons.get(line) ?? null, now))
           .sort((a, b) => rank(a) - rank(b) || a.model.localeCompare(b.model));
-        const shown = scope === 'archive' ? models : models.filter((model) => !model.hidden);
-        const percents = shown
+        const counted = scope === 'archive' ? models : models.filter((model) => !model.archived);
+        const percents = counted
           .map((model) => model.uptime)
           .filter((value): value is number => value !== null);
         return {
@@ -1408,11 +1408,11 @@ export class LineMonitor {
           name: item.info?.name || id,
           off: Boolean(item.info?.off),
           missing: Boolean(listed && !item.info),
-          hidden: Boolean(this.settings.provider(id).hidden),
+          archived: Boolean(this.settings.provider(id).archived),
           uptime: percents.length
             ? percents.reduce((sum, value) => sum + value, 0) / percents.length
             : null,
-          slots: mergeSlots(shown.map((model) => model.slots)),
+          slots: mergeSlots(counted.map((model) => model.slots)),
           models,
         };
       })
@@ -1430,6 +1430,11 @@ export class LineMonitor {
       enabled: this.enabled,
       ...(this.reason ? { reason: this.reason } : {}),
       adminReady: this.admin.enabled,
+      setup: !this.enabled
+        ? 'missing'
+        : providersError && /HTTP 40[13]\b/.test(providersError)
+          ? 'rejected'
+          : null,
       bankReady: this.bankReady,
       lastTailAt: this.lastTailAt,
       ...(this.lastTailError ? { lastTailError: this.lastTailError } : {}),
@@ -1442,7 +1447,7 @@ export class LineMonitor {
   private modelView(
     line: string,
     picked: boolean,
-    hidden: HiddenReason | null,
+    archived: ArchiveReason | null,
     now: number,
   ): ModelView {
     const setting = this.settings.get(line);
@@ -1460,9 +1465,9 @@ export class LineMonitor {
       settings: {
         always: Boolean(setting.always),
         enforce: setting.enforce !== false,
-        hidden: Boolean(setting.hidden),
+        archived: Boolean(setting.archived),
       },
-      hidden,
+      archived,
       uptime: slotPercent(slots),
       slots,
       queued: Boolean(trigger),
@@ -1477,7 +1482,7 @@ export class LineMonitor {
       expected?: string[] | string | null;
       always?: boolean;
       enforce?: boolean;
-      hidden?: boolean;
+      archived?: boolean;
     },
   ) {
     if (!splitLine(line)) throw new Error('线路格式无效');
@@ -1498,9 +1503,9 @@ export class LineMonitor {
     }
     if (patch.always !== undefined) next.always = Boolean(patch.always);
     if (patch.enforce !== undefined) next.enforce = Boolean(patch.enforce);
-    if (patch.hidden === true) Object.assign(next, { hidden: true, shown: false });
-    else if (patch.hidden === false)
-      Object.assign(next, { hidden: false, shown: await this.hiddenByItself(line) });
+    if (patch.archived === true) Object.assign(next, { archived: true, kept: false });
+    else if (patch.archived === false)
+      Object.assign(next, { archived: false, kept: await this.archivedByItself(line) });
     const before = this.expected(line).join('\n');
     const saved = await this.settings.set(line, next);
     if (patch.expected === null) await this.adopt([line]);
@@ -1511,13 +1516,13 @@ export class LineMonitor {
   }
 
   /**
-   * Hides or shows a provider. `all` with `hidden: false` shows every line of
-   * it too: the ones hidden by hand and the ones hidden by themselves.
+   * Archives or unarchives a provider. `all` with `archived: false` unarchives
+   * every line of it too: those archived by hand and those by themselves.
    */
-  async configureProvider(id: string, patch: { hidden?: boolean; all?: boolean }) {
+  async configureProvider(id: string, patch: { archived?: boolean; all?: boolean }) {
     if (!id || id.includes('/')) throw new Error('provider 无效');
-    const saved = await this.settings.setProvider(id, { hidden: Boolean(patch.hidden) });
-    if (!patch.hidden && patch.all) {
+    const saved = await this.settings.setProvider(id, { archived: Boolean(patch.archived) });
+    if (!patch.archived && patch.all) {
       const lines = new Set<string>();
       const admin = await this.cachedProviders().catch(() => [] as AdminProvider[]);
       for (const model of admin.find((item) => item.id === id)?.models || [])
@@ -1530,15 +1535,15 @@ export class LineMonitor {
         if (splitLine(line)?.provider === id) lines.add(line);
       const patches: [string, Partial<LineSetting>][] = [];
       for (const line of lines)
-        if (this.settings.get(line).hidden || (await this.hiddenByItself(line)))
-          patches.push([line, { hidden: false, shown: await this.hiddenByItself(line) }]);
+        if (this.settings.get(line).archived || (await this.archivedByItself(line)))
+          patches.push([line, { archived: false, kept: await this.archivedByItself(line) }]);
       if (patches.length) await this.settings.setMany(patches);
     }
     return saved;
   }
 
-  /** Whether a line would be hidden by itself, not by hand: off, gone, unused or not a chat model. */
-  private async hiddenByItself(line: string) {
+  /** Whether a line would be archived by itself, not by hand: off, gone, unused or not a chat model. */
+  private async archivedByItself(line: string) {
     const parts = splitLine(line);
     if (!parts) return false;
     let admin: AdminProvider[] | null = null;
@@ -1549,12 +1554,12 @@ export class LineMonitor {
     }
     const info = admin?.find((item) => item.id === parts.provider);
     const setting = this.settings.get(line);
-    const reason = this.hiddenReason(
+    const reason = this.archiveReason(
       line,
       info,
       Boolean(admin && !info),
       this.now(),
-      { ...setting, hidden: false, shown: false },
+      { ...setting, archived: false, kept: false },
       false,
     );
     return reason !== null;

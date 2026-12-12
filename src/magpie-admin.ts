@@ -15,6 +15,7 @@ export interface AdminKey {
 export interface AdminProviderModel {
   id: string;
   name?: string;
+  /** Magpie's own flag, not this plugin's archive. */
   hidden?: boolean;
   /** Ticked in the provider's model list. */
   on?: boolean;

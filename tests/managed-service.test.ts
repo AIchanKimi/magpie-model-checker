@@ -43,9 +43,11 @@ test('two hosts share one compatible service and the survivor takes over', async
     expect(c.role).toBe('attached');
     await c.close();
     expect((await fetch(`http://127.0.0.1:${port}/_fingerprint/health`)).ok).toBe(true);
+    // Another data folder cannot prove it is this install: it waits, then says so.
     await expect(
-      startManagedService({ ...opts, dataDir: join(dir, 'different'), port }),
-    ).rejects.toThrow('incompatible');
+      startManagedService({ ...opts, dataDir: join(dir, 'different'), port }, 20, 300),
+    ).rejects.toThrow('older Model Checker service');
+    expect((await fetch(`http://127.0.0.1:${port}/_fingerprint/health`)).ok).toBe(true);
   } finally {
     await a.close();
     await b?.close();
@@ -54,7 +56,7 @@ test('two hosts share one compatible service and the survivor takes over', async
   }
 });
 
-test('identity hides the gateway key but still rejects a changed key', async () => {
+test('identity hides the gateway key, and a changed key takes over from the old service', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'fingerprint-identity-'));
   const gateway = 'http://127.0.0.1:3425';
   const oldKey = 'old-key';
@@ -79,11 +81,21 @@ test('identity hides the gateway key but still rejects a changed key', async () 
     expect(health.configuration).not.toBe(legacy);
     expect((await readFile(join(dir, '.service-identity-salt'))).length).toBe(32);
 
-    await expect(
-      startManagedService({ ...opts, apiKey: 'new-key', port: owner.port }),
-    ).rejects.toThrow('incompatible');
     attached = await startManagedService({ ...opts, apiKey: oldKey, port: owner.port }, 20);
     expect(attached.role).toBe('attached');
+    await attached.close();
+    attached = undefined;
+    // New options: Magpie starts a new host while the old one retires. The new
+    // host has the old service step down and takes the port.
+    const port = owner.port;
+    attached = await startManagedService({ ...opts, apiKey: 'new-key', port }, 20, 3000);
+    expect(attached.role).toBe('owner');
+    expect(owner.role).toBe('attached');
+    const after = await (await fetch(`http://127.0.0.1:${port}/_fingerprint/health`)).json();
+    expect(after.configuration).not.toBe(health.configuration);
+    // The old one stepped down for good: it does not take the port back.
+    await Bun.sleep(100);
+    expect(owner.role).toBe('attached');
   } finally {
     await owner?.close();
     await attached?.close();
@@ -129,7 +141,7 @@ test('simultaneous hosts elect one owner without touching another application', 
   const port = reservation.port!;
   try {
     await expect(startManagedService({ port, dataDir: dir, bankCheck: false })).rejects.toThrow(
-      'incompatible',
+      'another application',
     );
     expect(await (await fetch(`http://127.0.0.1:${port}`)).text()).toBe('not fingerprint');
   } finally {
@@ -147,6 +159,22 @@ test('simultaneous hosts elect one owner without touching another application', 
     expect(hosts.filter((host) => host.role === 'owner')).toHaveLength(1);
   } finally {
     await Promise.all(hosts.map((host) => host.close()));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a handover needs this install's proof", async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'fingerprint-handover-'));
+  const owner = await startManagedService({ dataDir: dir, bankCheck: false, port: 0 }, 20);
+  try {
+    const url = `http://127.0.0.1:${owner.port}/_fingerprint/handover`;
+    expect((await fetch(url, { method: 'POST' })).status).toBe(403);
+    expect((await fetch(url, { method: 'POST', headers: { 'x-handover': 'nope' } })).status).toBe(
+      403,
+    );
+    expect(owner.role).toBe('owner');
+  } finally {
+    await owner.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

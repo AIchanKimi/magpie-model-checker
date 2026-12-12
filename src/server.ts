@@ -12,7 +12,7 @@ import {
   verifyBankDownload,
   type RemoteBank,
 } from './reference-bank';
-import { serviceIdentity, VERSION } from './service-identity';
+import { handoverProof, serviceIdentity, VERSION } from './service-identity';
 import { LineMonitor } from './monitor';
 import {
   packPageState,
@@ -51,7 +51,13 @@ async function bodyOf<T>(req: Request): Promise<T> {
 const lineOf = (body: { line?: unknown }) =>
   typeof body.line === 'string' ? body.line.trim() : '';
 
-export async function startServer(input: Options = {}) {
+export interface ServerHooks {
+  /** A newer host of this plugin asked for the port; without it the service
+   * just closes. */
+  onHandover?: () => void;
+}
+
+export async function startServer(input: Options = {}, hooks: ServerHooks = {}) {
   const opt = options(input);
   const redact = (message: unknown) => {
     let text = errorText(message);
@@ -244,6 +250,16 @@ export async function startServer(input: Options = {}) {
       if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
       if (url.pathname === '/_fingerprint/health' && req.method === 'GET')
         return json(serviceIdentity(opt), 200, cors);
+      if (url.pathname === '/_fingerprint/handover' && req.method === 'POST') {
+        if (origin || !equal(req.headers.get('x-handover') || '', handoverProof(opt)))
+          return json({ error: 'Forbidden' }, 403, cors);
+        // Answer first; the port is let go right after.
+        setTimeout(() => {
+          if (hooks.onHandover) hooks.onHandover();
+          else void handle.close();
+        }, 0);
+        return json({ ok: true }, 202, cors);
+      }
       await initialized;
       const api = url.pathname.startsWith('/api/');
       if (api && !equal(req.headers.get('authorization')?.replace(/^Bearer /, '') || '', token))
@@ -277,7 +293,7 @@ export async function startServer(input: Options = {}) {
               expected?: unknown;
               always?: unknown;
               enforce?: unknown;
-              hidden?: unknown;
+              archived?: unknown;
             }>(req);
             const line = lineOf(body);
             if (!line) return json({ error: 'line is required' }, 400, cors);
@@ -287,7 +303,7 @@ export async function startServer(input: Options = {}) {
               expected?: string[] | string | null;
               always?: boolean;
               enforce?: boolean;
-              hidden?: boolean;
+              archived?: boolean;
             } = {};
             if (body.expected === null || typeof body.expected === 'string')
               patch.expected = body.expected;
@@ -298,17 +314,17 @@ export async function startServer(input: Options = {}) {
               patch.expected = body.expected.slice(0, 20) as string[];
             if (typeof body.always === 'boolean') patch.always = body.always;
             if (typeof body.enforce === 'boolean') patch.enforce = body.enforce;
-            if (typeof body.hidden === 'boolean') patch.hidden = body.hidden;
+            if (typeof body.archived === 'boolean') patch.archived = body.archived;
             response = json(await monitor.configure(line, patch));
           } else if (path === '/api/providers/config' && req.method === 'POST') {
-            const body = await bodyOf<{ id?: unknown; hidden?: unknown; all?: unknown }>(req);
+            const body = await bodyOf<{ id?: unknown; archived?: unknown; all?: unknown }>(req);
             if (typeof body.id !== 'string' || !body.id)
               return json({ error: 'id is required' }, 400, cors);
             if (!monitor.enabled)
               return json({ error: monitor.reason || 'Monitoring is off.' }, 409, cors);
             response = json(
               await monitor.configureProvider(body.id, {
-                hidden: body.hidden === true,
+                archived: body.archived === true,
                 all: body.all === true,
               }),
             );
@@ -426,7 +442,7 @@ export async function startServer(input: Options = {}) {
     bankTimer = setInterval(() => void checkBankUpdate(), BANK_TICK_MS);
     bankTimer.unref?.();
   }
-  return {
+  const handle = {
     port: server.port,
     async close() {
       if (closed) return;
@@ -437,4 +453,5 @@ export async function startServer(input: Options = {}) {
       server.stop(true);
     },
   };
+  return handle;
 }

@@ -238,15 +238,15 @@ export function mergeSlots(strips: UptimeSlot[][]): UptimeSlot[] {
 export interface LineSettingView {
   always: boolean;
   enforce: boolean;
-  hidden: boolean;
+  archived: boolean;
 }
 
 /**
- * Why a line is out of the main list: hidden by hand (the line or its
+ * Why a line is out of the main list: archived by hand (the line or its
  * provider), its provider cannot be checked (Magpie's decision judge), is
  * gone from Magpie or switched off, or the line saw no use for seven days.
  */
-export type HiddenReason = 'manual' | 'provider' | 'undetectable' | 'missing' | 'off' | 'inactive';
+export type ArchiveReason = 'manual' | 'provider' | 'undetectable' | 'missing' | 'off' | 'inactive';
 
 export interface ModelView extends LineView {
   /** Ticked in the provider's model list in Magpie. */
@@ -262,7 +262,7 @@ export interface ModelView extends LineView {
    */
   suggestion: string | null;
   settings: LineSettingView;
-  hidden: HiddenReason | null;
+  archived: ArchiveReason | null;
   uptime: number | null;
   /** The last seven days in two-hour slots, oldest first. */
   slots: UptimeSlot[];
@@ -276,8 +276,8 @@ export interface ProviderView {
   off: boolean;
   /** Lines in the log of a provider Magpie no longer has. */
   missing: boolean;
-  /** Hidden by hand. */
-  hidden: boolean;
+  /** The provider is archived by hand. */
+  archived: boolean;
   uptime: number | null;
   slots: UptimeSlot[];
   models: ModelView[];
@@ -299,6 +299,9 @@ export interface Overview {
   enabled: boolean;
   reason?: string;
   adminReady: boolean;
+  /** What the first-run guide is about: no admin key yet, or Magpie refused
+   * the one set (the management API off for it, or a key that is gone). */
+  setup: 'missing' | 'rejected' | null;
   bankReady: boolean;
   lastTailAt: string | null;
   lastTailError?: string;

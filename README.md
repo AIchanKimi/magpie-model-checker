@@ -56,20 +56,27 @@ menu. A check sends three requests to the line and uses that provider's quota.
 ## Settings
 
 Monitoring stays off until configured. Quarantine writes go through
-`/v1/magpie/admin/`, so it needs a gateway key with Magpie's `Admin` permission:
+`/v1/magpie/admin/`, so it needs a gateway key with the management API on. Without
+one the page shows no lines, only a first-run guide:
 
-```sh
-magpie gateway-key add model-checker
-magpie gateway-key admin <id> local
-```
+1. In Magpie, click **Gateway** on the left and switch sharing from **This computer**
+   to **Local network**.
+2. Click **Add gateway key** and name it (for example model-checker). The default
+   sharing key cannot get the management API.
+3. On that key's row click **…** → **Advanced** → **Management API** → **From this
+   computer**; the row then shows **Manages magpie**.
+4. Copy the key, paste it as the Admin Key under the guide (or in settings at the top
+   right) and save.
 
-Fill these in under the settings button at the top right of the page:
+From a terminal: `magpie gateway-key add model-checker`, then
+`magpie gateway-key admin <id> local`. Magpie gives plugin pages no way to open its
+other pages, so the guide cannot jump to Gateway.
 
-| Field     | Meaning                                                                                               |
-| --------- | ----------------------------------------------------------------------------------------------------- |
-| API key   | The key probes use on the gateway; it must be allowed to call the checked provider/model              |
-| Admin key | A gateway key with `Admin` permission, to read providers and write quarantines; one key may fill both |
-| Port      | The page service port, `47388` by default                                                             |
+| Field     | Meaning                                                                                                              |
+| --------- | -------------------------------------------------------------------------------------------------------------------- |
+| Admin key | A gateway key with the management API on, to read providers and write quarantines; refused keys bring the guide back |
+| API key   | The key probes use on the gateway; it must be allowed to call the checked provider/model. Empty: the Admin key       |
+| Port      | The page service port, `47388` by default                                                                            |
 
 Magpie's Bun host starts the plugin without your shell environment. The page saves
 through Magpie's page API into the plugin's options (`plugins.json`) and Magpie restarts

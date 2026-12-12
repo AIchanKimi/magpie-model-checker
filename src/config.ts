@@ -43,11 +43,13 @@ export function options(
       : input.port,
   );
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid service port.');
+  const adminKey = input.adminKey || process.env.MAGPIE_FINGERPRINT_ADMIN_KEY || '';
   return {
     port,
     gateway,
-    apiKey: input.apiKey || process.env.MAGPIE_FINGERPRINT_API_KEY || '',
-    adminKey: input.adminKey || process.env.MAGPIE_FINGERPRINT_ADMIN_KEY || '',
+    // One key with the management API on can also send the probes.
+    apiKey: input.apiKey || process.env.MAGPIE_FINGERPRINT_API_KEY || adminKey,
+    adminKey,
     dataDir:
       input.dataDir ||
       process.env.MAGPIE_FINGERPRINT_DATA_DIR ||

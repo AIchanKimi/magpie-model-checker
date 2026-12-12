@@ -105,3 +105,10 @@ export function serviceIdentity(input: Options = {}) {
       .digest('hex'),
   };
 }
+
+/** What a newer host shows an older service of this plugin to have it step
+ * down: only a process that can read this install's salt can make it. */
+export function handoverProof(input: Options = {}) {
+  const opt = options(input);
+  return createHmac('sha256', identitySalt(opt.dataDir)).update('handover').digest('hex');
+}
