@@ -1,25 +1,38 @@
-# Magpie Fingerprint
+# Magpie Model Checker
 
 [简体中文](README.zh-CN.md) · [Magpie](https://github.com/yetone/magpie) · [lm-detector](https://github.com/Ikaleio/lm-detector)
 
-Investigate suspected model substitution directly in Magpie. Compare numeric
-response fingerprints across providers or repeat a run after a service changes.
-The page reuses Magpie’s configured models and gateway; the pinned
-`lmfpd-sdk` detector ranks nearby reference-bank models. Rankings are evidence
-for investigation, not proof of model identity.
+Keep an eye on the models Magpie actually serves. The plugin follows the
+provider/model lines your agents use, re-checks them by numeric response
+fingerprint, and takes a line out of service through Magpie's management API
+when the fingerprint does not match the model it claims to be. Routing groups
+then move on to their next member.
+
+Forked from [KaranocaVe/magpie-fingerprint](https://github.com/KaranocaVe/magpie-fingerprint),
+whose fingerprint detector (`lmfpd-sdk`) is the verdict here; this fork adds the
+monitoring and enforcement around it.
 
 ![Fingerprint workspace (explicit demo data)](docs/preview.png)
 
+**Line monitoring**
+
+- Tails `usage.jsonl` and watches only lines used in the last ten minutes.
+- Latency, speed or failure-rate shifts trigger a fingerprint check; quiet lines are
+  rechecked every 15 minutes. Metrics never decide anything on their own.
+- Strict verdict: only a scored prediction of the claimed model passes.
+- A failing model is removed from the provider's account and key model lists, so no
+  routing group or client reaches it; the provider is switched off only when nothing
+  else would be left. Original lists are saved and restored exactly.
+- macOS desktop notification on quarantine, on recovery, and when every member of a
+  routing group is out.
+- Exponential-backoff retests from 30 minutes up to 6 hours; manual release on the page.
+
+**Manual fingerprinting** (from upstream)
+
 - Select up to 24 models across providers, with the same three challenges per batch.
 - Reuse Magpie authentication and native endpoint metadata; optionally pin an account.
-- Choose editable Codex CLI, Claude Code, OpenCode, Cline or Roo Code header presets,
-  or enter per-batch headers in Advanced settings;
-  other headers require the provider's `passHeaders` setting in Magpie.
-- Follow live sample counts, cancel work, and inspect the actual response route.
-- Compare ranked candidates, including partial and unscorable outcomes.
-- Keep raw replies and data versions in local history; export or copy JSON.
-- Magpie's native page bridge, controls and design tokens; follows the host's theme and language.
-- Compact model lists, keyboard-accessible view tabs, and narrow-screen layouts.
+- Editable Codex CLI, Claude Code, OpenCode, Cline or Roo Code header presets.
+- Ranked candidates, live sample counts, local history and JSON export.
 
 ## Install
 
@@ -27,11 +40,74 @@ Install this repository from **Plugins**, or use the CLI. Requires a current
 Magpie release with `page.service` support and Bun 1.4.2+:
 
 ```sh
-magpie plugin add github:KaranocaVe/magpie-fingerprint
+magpie plugin add github:AIchanKimi/magpie-model-checker
 ```
 
-Open **Fingerprint** in the sidebar, or choose **Fingerprint** from a provider's menu.
+Open **Model Checker** in the sidebar, or choose **Fingerprint** from a provider's menu.
 Starting a detection sends three requests per selected model and uses that provider's quota.
+
+## Line monitoring
+
+The monitor is opt-in. It needs a gateway key with Magpie's `Admin` scope, because
+quarantine writes go through `/v1/magpie/admin/`:
+
+```sh
+magpie gateway-key add model-checker
+magpie gateway-key admin <id> local
+magpie plugin options <plugin name or path> '{"port":4388,"adminKey":"<the key>","apiKey":"<the key>"}'
+```
+
+Magpie's Bun host starts the plugin without your shell's environment, so the keys go
+in the plugin options (`adminKey`, `apiKey`). A standalone `bun start` also reads
+`MAGPIE_FINGERPRINT_ADMIN_KEY` / `MAGPIE_FINGERPRINT_API_KEY`. One key with `Admin`
+may fill both; keep `local` unless the plugin runs on another machine. The default
+sharing key cannot hold the management API, so make a new one. This plugin uses the
+same default port as the upstream `page-fingerprint`; do not enable both.
+
+The monitor tails `~/.config/magpie/usage.jsonl` (override with
+`MAGPIE_FINGERPRINT_USAGE`). It keeps five-minute buckets per provider/model and
+watches only lines seen in the last ten minutes. A latency, output-speed or
+failure-rate shift triggers a fingerprint check after a five-minute debounce; quiet
+active lines are checked every `MAGPIE_FINGERPRINT_CHECK_MINUTES` (default 15).
+Metrics only choose _when_ to check. The fingerprint is the only verdict: `scored`
+with the claimed model passes; `partial`, `unscorable`, `not_model`, a different
+prediction, or a route mismatch all fail.
+
+"The claimed model" is compared exactly after punctuation is normalized
+(`claude-opus-5.5` equals `claude-opus-5-5`, but `deepseek-v4.1-flash` does not
+equal `deepseek-v4.1-flash-1017`). A relay id the bank lacks is retried with its
+trailing tier or date tag removed (`-max`, `-xhigh`, `-high`, `-medium`, `-low`,
+`-minimal`, `-thinking`, an eight-digit date), so `claude-opus-5-5-max` is judged as
+`claude-opus-5-5`; the page shows which model it judges against. Magpie logs probes
+as agent `magpie`; the monitor drops those rows from a line's metrics by the line and
+the time the probe ran. The probe's gateway key must be allowed to
+request those provider/model ids; otherwise the probe reports an error and gives
+no verdict.
+
+A failing line is quarantined at the narrowest level the management API allows. If
+the provider has several accounts or keys, every enabled key and every subscription
+sign-in Magpie reports (`account.logins`) is narrowed to exclude that model, so a
+second account cannot keep serving it. When excluding it would leave nothing served,
+the whole provider is switched off for the current cooldown plus 15 minutes, so
+Magpie never turns it back on before the retest. The original allow lists are
+stored in `monitor/incidents.json`; a passing retest, or **Release** on the page,
+writes them back exactly. Incidents owned by the plugin are lifted temporarily for
+the retest; a provider the user had already switched off is never adopted or
+restored.
+
+An account or key the management API cannot name stays outside the automatic
+quarantine: the plugin only writes the refs `providers` reports.
+
+The first failure sends an `osascript` desktop notification. When every member of a
+routing group reaching the failed line is quarantined, a second notification says
+the group has no usable member. Set `MAGPIE_FINGERPRINT_NOTIFY=off` to silence both.
+Cooldowns start at `MAGPIE_FINGERPRINT_QUARANTINE_MINUTES` (default 30) and back off
+up to six hours while probes keep failing. A probe that cannot run is not a verdict:
+the line stays as it was and the retry moves later.
+
+The plugin does not install itself, edit Magpie's provider settings outside these
+management calls, or monitor models that are absent from the reference bank. A line
+whose model is not in the reference bank is listed but cannot be judged.
 
 ## Development
 
@@ -40,7 +116,7 @@ Run these commands from the repository root. Source, tests and the built
 package downloads: `vendor/lmfpd-sdk` pins the MIT SDK at 0.2.0. Only rebuilding
 the UI and running the type checker require the development dependencies.
 Direct build-tool versions are exact in `package.json`; `bun.lock` fixes the
-complete dependency graph using `registry.npmjs.org`. Builds use Bun 1.4.4.
+complete dependency graph using `registry.npmjs.org`. Builds use Bun 1.4.5.
 After a source change, rebuild and commit the resulting `dist/` files. The
 `prepack` script rebuilds the package when preparing an npm archive.
 

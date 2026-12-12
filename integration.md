@@ -71,6 +71,61 @@ Magpie and is never forwarded upstream. A header value is ASCII, so a user that
 isn't (`北冥`) is sent percent-encoded (`encodeURIComponent`), which Magpie
 v0.1.2658 and later read back; an ASCII user is sent as it is.
 
+## Line monitoring and the management API
+
+The monitor is disabled until a gateway key with `Admin` is supplied as
+`MAGPIE_FINGERPRINT_ADMIN_KEY`. Create one on the Magpie host, then grant it
+loopback management:
+
+```sh
+magpie gateway-key add model-checker
+magpie gateway-key admin <id> local
+```
+
+`local` is enough because the plugin runs on the same computer. The management
+API refuses any request that carries `Origin`, `Sec-Fetch-Site` or
+`Sec-Fetch-Mode`; the plugin calls it from Bun without browser headers.
+
+The monitor reads the gateway's own `usage.jsonl` rather than polling every
+provider. `MAGPIE_FINGERPRINT_USAGE` overrides the default
+`~/.config/magpie/usage.jsonl`. Rows whose `session` starts with `mc-` are the
+plugin's probes and are excluded from the baseline. Only lines seen in the recent
+window are candidates; there is no global sweep of every configured model.
+
+Four management calls are used:
+
+- `GET /v1/magpie/admin/providers` returns provider metadata, active keys and
+  `accountModels` (its keys are lowercase account or key refs).
+- `POST /v1/magpie/admin/provider/accountmodels` with
+  `{ id, account, allow, offered }` narrows one account or key to `allow`.
+  An empty `allow` means every model, so excluding one model sends all the
+  others; `offered` is the picker's list, kept so later vendor models are not
+  mistaken for models the user removed.
+- `POST /v1/magpie/admin/provider/off` with `{ id, hours }` switches the whole
+  provider off for a number of hours. `provider/on` restores it.
+- `GET /v1/magpie/admin/routing-groups` names the groups a line can reach. It is
+  read only, to notify when every member of a group is quarantined.
+
+The plugin never writes an allow list it did not first save in
+`monitor/incidents.json`. The management API does not expose the current
+`accountModels` for every provider, so the snapshot must be taken before the
+first write. A provider that was already off has `owned: false`; the plugin
+leaves it alone on retry and on release.
+
+The probe sends the same three numeric challenges through the local gateway and
+marks its request with `X-Magpie-Session: mc-…`, which Magpie does not log for
+this caller: usage rows show agent `magpie` and the probe key's `callerKeyName`.
+The monitor excludes rows of the probed line logged as agent `magpie` while the
+probe ran. One round is three requests, so
+the local probe ticket accepts exactly three. Magpie strips
+`X-Magpie-Provider` and `X-Magpie-Model` from a caller that presents a gateway
+key (`internal/gateway/routing_untold.go`); another Magpie is still told them,
+and the probe declares itself with `User-Agent: magpie/…` so the route headers
+survive. Both headers are compared with the claimed line. If they are absent the
+route check is skipped, and the fingerprint verdict alone decides. The
+fingerprint verdict is the only enforcement trigger; latency, throughput and
+failure rate only schedule a check.
+
 ## Custom request headers
 
 Under **Run settings → Advanced settings**, enter one `Name: value` per line.

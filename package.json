@@ -1,7 +1,7 @@
 {
-  "name": "magpie-fingerprint",
-  "version": "0.2.7",
-  "description": "Check for suspected model substitution with numeric response fingerprints in Magpie, powered by lm-detector.",
+  "name": "magpie-model-checker",
+  "version": "0.3.0",
+  "description": "Monitor the models Magpie actually serves, fingerprint suspicious lines, and quarantine substitutions through the management API.",
   "type": "module",
   "license": "MIT",
   "main": "dist/plugin.js",
@@ -29,14 +29,19 @@
     "prepack": "bun run build"
   },
   "magpie": {
+    "name": "Model Checker",
+    "summary": {
+      "en": "Watches the provider/models you actually use, re-checks them by response fingerprint, and quarantines a model that fails through the management API, with a desktop alert and automatic retest.",
+      "zh": "监控实际在用的 provider/模型，按回复指纹复测；不符时通过管理 API 隔离该模型，弹出桌面通知，冷却后自动复测。"
+    },
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMTY4NzdkIiBzdHJva2Utd2lkdGg9IjEuNiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj4KICA8cGF0aCBkPSJNNC4yIDEyYTcuOCA3LjggMCAwIDEgMTUuNiAwYzAgMy4xLS40IDUuNS0xLjIgNy43Ii8+CiAgPHBhdGggZD0iTTIuMiAxMmE5LjggOS44IDAgMCAxIDIuMi02LjJNNy4xIDMuNUE5LjggOS44IDAgMCAxIDIxLjggMTIiLz4KICA8cGF0aCBkPSJNNy4zIDEyYTQuNyA0LjcgMCAwIDEgOS40IDBjMCA0LjEtLjcgNy4xLTEuOSA5LjMiLz4KICA8cGF0aCBkPSJNMTAuNCAxMmExLjYgMS42IDAgMCAxIDMuMiAwYzAgNC0uOCA3LjUtMi4zIDkuOE03LjMgMTUuMWMtLjIgMi4yLS44IDQuMi0xLjcgNS45TTQuMiAxNS40Yy0uMiAxLjItLjUgMi4zLTEgMy4zIi8+Cjwvc3ZnPgo=",
     "page": {
-      "title": "Fingerprint",
+      "title": "Model Checker",
       "titles": {
-        "zh": "模型指纹",
-        "zh-TW": "模型指紋",
-        "ja": "モデル指紋",
-        "de": "Modell-Fingerabdruck"
+        "zh": "模型线路检查",
+        "zh-TW": "模型線路檢查",
+        "ja": "モデル回線チェック",
+        "de": "Modell-Leitungsprüfung"
       },
       "file": "page/index.html",
       "icon": "page/icon.svg",
@@ -77,23 +82,25 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/KaranocaVe/magpie-fingerprint.git"
+    "url": "https://github.com/AIchanKimi/magpie-model-checker.git"
   },
   "bugs": {
-    "url": "https://github.com/KaranocaVe/magpie-fingerprint/issues"
+    "url": "https://github.com/AIchanKimi/magpie-model-checker/issues"
   },
-  "author": "KaranocaVe (https://github.com/KaranocaVe)",
-  "homepage": "https://github.com/KaranocaVe/magpie-fingerprint#readme",
+  "author": "AIchanKimi (https://github.com/AIchanKimi), based on magpie-fingerprint by KaranocaVe",
+  "homepage": "https://github.com/AIchanKimi/magpie-model-checker#readme",
   "keywords": [
     "magpie",
     "magpie-page",
     "magpie-plugin",
     "llm",
     "fingerprint",
-    "model-detection"
+    "model-detection",
+    "model-monitoring",
+    "routing"
   ],
   "publishConfig": {
     "access": "public"
   },
-  "packageManager": "bun@1.4.4"
+  "packageManager": "bun@1.4.5"
 }
