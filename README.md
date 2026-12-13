@@ -3,10 +3,10 @@
 [简体中文](README.zh-CN.md) · [Magpie](https://github.com/yetone/magpie) · [lm-detector](https://github.com/Ikaleio/lm-detector)
 
 Keep an eye on the model lines Magpie actually serves and catch relays that water
-them down. The plugin follows the provider/model lines your agents use, re-checks
-them by numeric response fingerprint, and takes a line out of service through
-Magpie's management API when the fingerprint does not match the model it claims
-to be. Routing groups then move on to their next member.
+them down. The plugin follows the lines your agents use (one model on one key or signed-in
+account of a provider), re-checks them by numeric response fingerprint, and has
+that key stop serving the model through Magpie's management API when the
+fingerprint does not match the model it claims to be. Routing groups then move on to their next member.
 
 The verdict is the fingerprint detector (`lmfpd-sdk`) of
 [KaranocaVe/magpie-fingerprint](https://github.com/KaranocaVe/magpie-fingerprint),
@@ -16,17 +16,24 @@ unchanged; this plugin adds the monitoring, quarantine and recovery around it.
 
 **Line monitoring**
 
-- Tails Magpie's `usage.jsonl`, counts every request, and keeps per-line (provider/model)
-  totals for each two-hour slot on disk.
+- Tails Magpie's `usage.jsonl`, counts every request, and keeps per-line (provider / key / model)
+  totals for each two-hour slot on disk. Keys of one relay can sit in different upstream
+  groups, so each key is its own line; old rows that name no key are not counted.
 - Time to first token, output speed, failures and cache hits follow the rules of
   Magpie's own usage page.
 - A reply naming another model, a long-prompt cache that collapses, or TTFT or speed far
   off the seven-day baseline is an anomaly and triggers a fingerprint check; lines in use
   without anomalies are rechecked once a slot. Metrics only decide when to check; the
   fingerprint is the only verdict.
-- A failing model is removed from the provider's account and key model lists, so no
-  routing group or client reaches it; the provider is switched off only when nothing
-  else would be left. Original lists are saved and restored exactly.
+- A failing model is removed from **that key's (or account's)** model list alone; the
+  provider's other keys are untouched. A key left with nothing is switched off, and the
+  provider only when it is its only key. Original lists are saved and restored exactly.
+- Probes and retests are pinned to the checked key with `X-Magpie-Account`, so they never
+  drift to another key.
+- Off for good: a line with too many mismatched slots in seven days, or too large a share
+  of them, is no longer retested (adjustable, or off, in Settings).
+- Offline, probes and retests wait and the span's failures count nowhere; back online,
+  missed checks run at once.
 - A quarantined line is retested once a slot and restored when it passes; it can also be
   released by hand.
 - macOS desktop notification on quarantine, on recovery, and when every member of a
@@ -34,7 +41,8 @@ unchanged; this plugin adds the monitoring, quarantine and recovery around it.
 
 **Lines page**
 
-- The home page lists models by provider, or grouped by claimed model or by fingerprint.
+- The home page lists models by provider (by key, when there are several), or by target
+  fingerprint (fingerprint → provider → key).
 - Every group and model has a seven-day status strip: availability bands (95% / 90%),
   fingerprint mismatch, no requests. Hovering a slot shows its figures.
 - Per model: pick one or more acceptable fingerprints, watch it always, choose quarantine
@@ -65,8 +73,8 @@ one the page shows no lines, only a first-run guide:
    sharing key cannot get the management API.
 3. On that key's row click **…** → **Advanced** → **Management API** → **From this
    computer**; the row then shows **Manages magpie**.
-4. Copy the key, paste it as the Admin Key under the guide (or in settings at the top
-   right) and save.
+4. Copy the key, paste it as the Admin Key under the guide (or in the Settings
+   tab) and save.
 
 From a terminal: `magpie gateway-key add model-checker`, then
 `magpie gateway-key admin <id> local`. Magpie gives plugin pages no way to open its
@@ -75,7 +83,7 @@ other pages, so the guide cannot jump to Gateway.
 | Field     | Meaning                                                                                                              |
 | --------- | -------------------------------------------------------------------------------------------------------------------- |
 | Admin key | A gateway key with the management API on, to read providers and write quarantines; refused keys bring the guide back |
-| API key   | The key probes use on the gateway; it must be allowed to call the checked provider/model. Empty: the Admin key       |
+| API key   | The key probes use on the gateway; it must be allowed to call the checked key and model. Empty: the Admin key        |
 | Port      | The page service port, `47388` by default                                                                            |
 
 Magpie's Bun host starts the plugin without your shell environment. The page saves
@@ -88,15 +96,17 @@ given management access; create a new one.
 
 ## Lines page
 
-Four tabs sit at the top:
+Five tabs sit at the top:
 
-- **By provider**: each provider is a collapsible group of its models;
+- **By provider**: each provider is a collapsible group of its models, in a section per
+  key when it has several;
 - **By target fingerprint**: lines grouped by the fingerprint they are judged against,
-  each group opening to that line at every provider. Tier and date suffixes (`-max`,
+  each group opening to a section per provider and a row per key. Tier and date suffixes (`-max`,
   `-1017`, …) differ between vendors, so grouping by name would split one model; a line
   with several target fingerprints shows in each group;
 - **Archive**: see below;
-- **Checks**: every line's check records, page by page.
+- **Checks**: every line's check records, page by page;
+- **Settings**: the connection (Admin key, API key, port) and the off-for-good policy.
 
 Each model row has its name, state and actions on top, and below them:
 
@@ -281,7 +291,10 @@ output tokens and 20–37 seconds.
 Every anomaly (swap, cache, speed, TTFT) is noted in the current two-hour slot and
 counts as one failed try in that slot's availability.
 
-A round is three sampled requests. A request that did not succeed (network error,
+A round is three sampled requests, pinned to the checked key. After it the plugin
+reads the round's own requests back from the usage log: one that went through another
+key is a routing mismatch, and failed ones put their status and error (repeats merged,
+with a count) into the check's note. A request that did not succeed (network error,
 timeout, 4xx/5xx), a routing mismatch or a top probability under 60% is no verdict and
 is retried at once, up to three rounds; after that it is recorded and waits for the
 next cycle. Probe requests count in the strip, so failures lower the slot's
@@ -297,14 +310,28 @@ exactly after punctuation is normalized (`claude-opus-5.5` equals `claude-opus-5
 another version of the same model, the page suggests adding it to the fingerprints but
 never does so by itself.
 
-**Quarantine** uses the finest grain the management API allows. For a provider with
-several accounts or keys, every enabled key and every subscription account Magpie
-reports gets its allow list narrowed to exclude the model; when nothing would be left,
-the provider is switched off until 15 minutes past the next slot, so Magpie does not
-turn it back on before the retest. Original allow lists are kept in
-`monitor/incidents.json` and written back on a passing retest or **Release**. The
-plugin lifts its own quarantine for the retest; a provider you had switched off is
-never taken over or turned on.
+**Quarantine** touches the line's own key (or signed-in account) alone. Its allow list
+is narrowed to exclude the model; when nothing would be left the key is switched off
+(`login/off` for an account), and the whole provider only when Magpie refuses because
+it is the only key, which then served just this model anyway. Switch-offs last until 15
+minutes past the next slot, so Magpie does not turn them back on before the retest.
+Original allow lists are kept in `monitor/incidents.json` and written back on a passing
+retest or **Release**. For a retest the model goes back on the key for about half a
+minute, then is restored or narrowed again by the verdict; a routing group may send a
+real request to it meanwhile. A key that was already off is never taken over.
+
+**Off for good**: a quarantined line is retested once a slot. When its mismatched
+two-hour slots in seven days reach a count (6 by default), or reach a share of its
+judged slots (50% by default, once there are 6), it is off for good: the key stays off
+until turned on by hand and is not retested. Both rules can be switched and tuned in
+Settings. A line set to always watch is never off for good; turning always watch on, or
+releasing it by hand, retests it again.
+
+**Offline**: the plugin reads the internet on a timer (Baidu and Apple's captive-portal
+page; any HTTP answer is online). Offline, nothing is probed or retested, and failed
+requests of the span (from a minute before it) count neither in the strip nor as
+anomalies; back online, the lines are scheduled again and missed checks run at once.
+Spans are kept in `monitor/offline.json`.
 
 Magpie's provider settings show the models you ticked, not per-account allow lists,
 so a quarantined model still looks ticked there; the lines page is the authority.
@@ -324,6 +351,11 @@ Everything lives in `~/.config/magpie/fingerprint/monitor/` and is never pruned:
 | `checks/YYYY-MM.jsonl` | Every check in full                                                                                              |
 | `settings.json`        | Fingerprints, always watch, quarantine on mismatch, archived or kept by hand, self-names a passing check cleared |
 | `incidents.json`       | Current and past quarantines with the allow lists before them                                                    |
+| `offline.json`         | This machine's offline spans, eight days                                                                         |
+
+`settings.json` also keeps the off-for-good policy. A line is named
+`provider/key-or-account/model`: Magpie's key id for a key, the login lowercased for an
+account.
 
 Per-request samples stay in memory for eight days for the reference stretches and windows; slot totals are
 kept for good, for future charts.

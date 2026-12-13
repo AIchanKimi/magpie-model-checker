@@ -161,6 +161,20 @@ export function permanentReason(checks: LineCheck[], policy: Policy, now?: numbe
   return null;
 }
 
+/**
+ * Failed probe requests as a person reads them: the same status and
+ * error once, with a count. A detector retrying a refusal sends many.
+ */
+export function failureSummary(failures: { status: number | null; err?: string }[]) {
+  const counts = new Map<string, number>();
+  for (const item of failures) {
+    const err = (item.err || '').replace(/\s*\(request id:[^)]*\)/gi, '').trim();
+    const text = `${item.status ?? '—'}${err ? ` ${err}` : ''}`;
+    counts.set(text, (counts.get(text) || 0) + 1);
+  }
+  return [...counts].map(([text, count]) => (count > 1 ? `${text} ×${count}` : text)).join('；');
+}
+
 /** The value at a share of the sorted values (the nearest rank below). */
 export function quantile(values: number[], share: number) {
   if (!values.length) return null;
@@ -994,9 +1008,7 @@ export class LineMonitor {
       // A probe request that failed, at its start or mid-stream, says the
       // upstream broke, not what model it is: no verdict, retried.
       decision = 'error';
-      error = `探针请求失败 ${failures.length}/${tries.length}：${failures
-        .map((item) => `${item.status ?? '—'}${item.err ? ` ${item.err}` : ''}`)
-        .join('；')}`;
+      error = `探针请求失败 ${failures.length}/${tries.length}：${failureSummary(failures)}`;
     }
     // An unsure verdict is retried at once; the last attempt of the slot stands.
     if (

@@ -114,19 +114,35 @@ failures, as Magpie's usage page counts them, but not in the anomaly windows
 (the 5-minute windows and the reference stretch) nor in the "last five minutes"
 figures: a probe is a short fixed prompt that never reads a cache.
 
-Four management calls are used:
+A line is one model on one key or signed-in account: `provider/ref/model`, where
+`ref` is the usage row's `providerKeyId`, or its `providerAccount` lowercased. Rows
+naming neither are not counted.
 
-- `GET /v1/magpie/admin/providers` returns provider metadata, active keys and
+These calls are used:
+
+- `GET /v1/magpie/accounts?models=1` lists every key and account with its `pin`
+  (`provider/<id>`), `kind`, `label`, `user` (an account's login), `on` and the
+  models it can be asked for. Probes send `X-Magpie-Account: <pin>` so all three
+  requests go through the checked key.
+- `GET /v1/magpie/admin/providers` returns provider metadata, keys and
   `accountModels` (its keys are lowercase account or key refs).
 - `POST /v1/magpie/admin/provider/accountmodels` with
   `{ id, account, allow, offered }` narrows one account or key to `allow`.
   An empty `allow` means every model, so excluding one model sends all the
   others; `offered` is the picker's list, kept so later vendor models are not
   mistaken for models the user removed.
-- `POST /v1/magpie/admin/provider/off` with `{ id, hours }` switches the whole
-  provider off for a number of hours. `provider/on` restores it.
+- `POST /v1/magpie/admin/keys/off` with `{ id, ref, hours }` switches one key off
+  (no hours: until turned on); `keys/on` with `{ id, ref }` turns it back on.
+  Magpie refuses a provider's only key; then `provider/off` with `{ id, hours }`
+  is used, and `provider/on` restores it.
+- `POST /v1/magpie/admin/login/off` with `{ agent, user, hours }` and `login/on`
+  do the same for a signed-in account.
 - `GET /v1/magpie/admin/routing-groups` names the groups a line can reach. It is
   read only, to notify when every member of a group is quarantined.
+
+The page's own API adds `GET /api/policy` and `POST /api/policy`
+(`{ slots: { on, count }, share: { on, share, minSlots } }`) for the off-for-good
+policy.
 
 No usage call is made: the swap rules run on each row in the plugin, so a swap
 is caught as soon as its row is logged.
@@ -134,8 +150,7 @@ is caught as soon as its row is logged.
 The plugin never writes an allow list it did not first save in
 `monitor/incidents.json`. The management API does not expose the current
 `accountModels` for every provider, so the snapshot must be taken before the
-first write. A provider that was already off has `owned: false`; the plugin
-leaves it alone on retry and on release.
+first write. A key that was already off is left alone.
 
 The probe sends the same three numeric challenges through the local gateway and
 marks its request with `X-Magpie-Session: mc-…`, which Magpie does not log for

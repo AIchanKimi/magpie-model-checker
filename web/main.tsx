@@ -1512,7 +1512,9 @@ function ModelRow({
         </div>
       )}
       {check?.error && checkOutcome(check) === 'inconclusive' && (
-        <div className="model-note muted">{check.error}</div>
+        <div className="model-note muted clamp" title={check.error}>
+          {check.error}
+        </div>
       )}
       {!row.judgeable && (
         <div className="model-note muted">
@@ -1708,6 +1710,21 @@ function CheckHistory({
 const HISTORY_PAGE = 20;
 
 /** What one check's probe actually saw: each request, each reply, and the verdict. */
+type ProbeTry = NonNullable<LineCheck['tries']>[number];
+
+/** Repeats of one failure (a detector retrying a refusal) shown once, with a count. */
+function groupTries(tries: ProbeTry[]) {
+  const groups: { item: ProbeTry; count: number; key: string }[] = [];
+  for (const item of tries) {
+    const err = (item.err || '').replace(/\s*\(request id:[^)]*\)/gi, '').trim();
+    const key = item.ok ? `ok\n${groups.length}` : `${item.status}\n${err}`;
+    const same = groups.find((group) => group.key === key);
+    if (same) same.count++;
+    else groups.push({ item: { ...item, ...(err ? { err } : {}) }, count: 1, key });
+  }
+  return groups;
+}
+
 function CheckDetails({ check }: { check: LineCheck }) {
   const states = check.sampleStates || [];
   const count = (state: string) => states.filter((sample) => sample.state === state).length;
@@ -1743,9 +1760,9 @@ function CheckDetails({ check }: { check: LineCheck }) {
         <section>
           <h4>{tr('用量日志里的探针请求', 'Probe tries in the usage log')}</h4>
           <ul>
-            {check.tries.map((item, index) => (
+            {groupTries(check.tries).map(({ item, count }, index) => (
               <li key={index}>
-                <span className="num">#{index + 1}</span>
+                <span className="num">{count > 1 ? `×${count}` : `#${index + 1}`}</span>
                 <span className={item.ok ? 'ok' : 'bad'}>
                   {item.status ? `HTTP ${item.status}` : tr('无状态码', 'No status')}
                   {item.ok ? '' : tr(' · 失败', ' · failed')}

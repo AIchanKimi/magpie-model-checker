@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { Detector } from '../vendor/lmfpd-sdk/index.js';
 import {
   LineMonitor,
+  failureSummary,
   permanentReason,
   SHORT_GRACE_MS,
   SHORT_MS,
@@ -1360,4 +1361,14 @@ describe('permanent policy', () => {
     expect(permanentReason([...three, verdict(6, true)], policy)).toContain('50%');
     expect(permanentReason([...three, verdict(6, true), verdict(8, true)], policy)).toBeNull();
   });
+});
+
+test('a refusal the detector retried is named once, with a count', () => {
+  const refusal = (id: string) => ({
+    status: 503,
+    err: `kele520: No available channel for model m1 under group codex (request id: ${id})`,
+  });
+  expect(failureSummary([refusal('a'), refusal('b'), refusal('c'), { status: 502 }])).toBe(
+    '503 kele520: No available channel for model m1 under group codex ×3；502',
+  );
 });

@@ -606,6 +606,12 @@ label.check small {
 .model-note.muted {
   color: var(--muted);
 }
+.model-note.clamp {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
 .model-note.black {
   color: var(--fg);
   font-weight: 500;
