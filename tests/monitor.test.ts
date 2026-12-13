@@ -7,6 +7,7 @@ import {
   LineMonitor,
   failureSummary,
   permanentReason,
+  restOf,
   SHORT_GRACE_MS,
   SHORT_MS,
   type MonitorOptions,
@@ -61,6 +62,8 @@ async function fixture(
   const calls: Call[] = [];
   const notifications: string[] = [];
   let swapped = 0;
+  let replyStatus = 200;
+  let afterProbe: (() => void) | null = null;
   const server = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
@@ -139,6 +142,7 @@ async function fixture(
         });
       if (url.pathname === '/v1/chat/completions')
         return new Response('{"stop_reason":"max_tokens"}', {
+          status: replyStatus,
           headers: {
             'content-type': 'application/json',
             'x-magpie-provider': 'acme',
@@ -166,6 +170,10 @@ async function fixture(
     builtAt: 'test',
     detect: async (config: any) => {
       probes++;
+      if (afterProbe && probes > 1) {
+        afterProbe();
+        afterProbe = null;
+      }
       if (probeRows.length) {
         usage.push(
           ...probeRows.map((extra) => ({
@@ -262,6 +270,14 @@ async function fixture(
     },
     swap: (count: number) => {
       swapped = count;
+    },
+    /** What Magpie answers the probe's requests with. */
+    reply: (status: number) => {
+      replyStatus = status;
+    },
+    /** Runs once, as the second probe starts. */
+    beforeSecondProbe: (step: () => void) => {
+      afterProbe = step;
     },
     /** Appends usage rows and reads them in. */
     use: async (...rows: Record<string, unknown>[]) => {
@@ -430,6 +446,103 @@ describe('line monitor', () => {
     expect(check.tries?.map((item) => item.status).sort()).toEqual([200, 200, 502]);
     expect(monitor.snapshot().incidents.length).toBe(0);
     expect(calls.some((call) => call.path.endsWith('/accountmodels'))).toBe(false);
+  });
+
+  test('a line whose probes all fail upstream through the slot is quarantined as unreachable', async () => {
+    const { monitor, notifications, predict, logProbe } = await fixture(acme());
+    const fail = { status: 503, err: 'No available channel for model m1', out: 0, ms: 0 };
+    logProbe(fail, fail, fail);
+    predict('m2');
+    const first = await monitor.check('acme/K1/m1');
+    expect(first.decision).toBe('error');
+    expect(first.down).toBe(true);
+    await until(() => monitor.snapshot().incidents.length > 0);
+    const history = monitor.checks({ line: 'acme/K1/m1' }).checks.map((item) => item.decision);
+    expect(history).toEqual(['unreachable', 'error', 'error']);
+    const [incident] = monitor.snapshot().incidents;
+    expect(incident.decision).toBe('unreachable');
+    expect(incident.reason).toContain('线路不可用');
+    expect(notifications.some((item) => item.startsWith('线路不可用，已隔离'))).toBe(true);
+    const model = (await monitor.overview()).providers[0].models[0];
+    expect(model.slots.at(-1)?.state).toBe('down');
+    expect(model.slots.at(-1)?.blocked).toBe(true);
+  });
+
+  test('a failed round, then Magpie resting the key, is unreachable at once', async () => {
+    const providers = acme();
+    const { monitor, predict, logProbe, truncateProbe, reply, beforeSecondProbe } =
+      await fixture(providers);
+    const fail = { status: 503, err: 'No available channel for model m1', out: 0, ms: 0 };
+    logProbe(fail, fail, fail);
+    predict('m2');
+    // Magpie rests the key after that failure and answers the next round itself.
+    beforeSecondProbe(() => {
+      logProbe();
+      truncateProbe();
+      reply(429);
+      providers[0].keyList![0].rest = {
+        why: 'other',
+        status: 503,
+        until: new Date(Date.now() + HOUR).toISOString(),
+        by: 'backoff',
+        error: 'No available channel for model m1',
+      };
+    });
+    await monitor.check('acme/K1/m1');
+    await until(() => monitor.snapshot().incidents.length > 0);
+    const history = monitor.checks({ line: 'acme/K1/m1' }).checks.map((item) => item.decision);
+    expect(history).toEqual(['unreachable', 'error']);
+  });
+
+  test('Magpie resting a key alone is no verdict, and not retried in the slot', async () => {
+    const providers = acme();
+    const { monitor, probes, truncateProbe, reply } = await fixture(providers);
+    truncateProbe();
+    reply(429);
+    providers[0].keyList![0].rest = {
+      why: 'rate',
+      status: 429,
+      until: new Date(Date.now() + HOUR).toISOString(),
+    };
+    const check = await monitor.check('acme/K1/m1');
+    expect(check.decision).toBe('resting');
+    await Bun.sleep(200);
+    expect(probes()).toBe(1);
+    expect(monitor.snapshot().incidents).toEqual([]);
+  });
+
+  test('a probe failing while Magpie rests the key for credit is not counted', async () => {
+    const providers = acme();
+    const { monitor, probes, predict, logProbe } = await fixture(providers);
+    providers[0].keyList![0].rest = {
+      why: 'credit',
+      status: 402,
+      until: new Date(Date.now() + HOUR).toISOString(),
+      error: '余额不足',
+    };
+    const fail = { status: 402, err: '余额不足', out: 0 };
+    logProbe(fail, fail, fail);
+    predict('m2');
+    const check = await monitor.check('acme/K1/m1');
+    expect(check.decision).toBe('no_credit');
+    expect(check.error).toContain('余额不足');
+    await Bun.sleep(200);
+    expect(probes()).toBe(1);
+    expect(monitor.snapshot().incidents).toEqual([]);
+    const model = (await monitor.overview()).providers[0].models[0];
+    expect(model.rest?.why).toBe('credit');
+    expect(model.slots.at(-1)?.state).not.toBe('mismatch');
+  });
+
+  test('a probe that passes while the key rests for credit still passes', async () => {
+    const providers = acme();
+    const { monitor } = await fixture(providers);
+    providers[0].keyList![0].rest = {
+      why: 'quota',
+      status: 429,
+      until: new Date(Date.now() + HOUR).toISOString(),
+    };
+    expect((await monitor.check('acme/K1/m1')).ok).toBe(true);
   });
 
   test('offline, nothing is probed and the check says so', async () => {
@@ -1210,7 +1323,9 @@ describe('uptime strip', () => {
       checks: 0,
       passed: 0,
       mismatched: 0,
+      unreachable: 0,
       quarantined: false,
+      blocked: false,
       anomalies: [],
     });
     const merged = mergeSlots([
@@ -1295,7 +1410,9 @@ const slot = (
   checks: 0,
   passed: 0,
   mismatched: 0,
+  unreachable: 0,
   quarantined: false,
+  blocked: false,
   anomalies,
 });
 
@@ -1388,4 +1505,43 @@ test('a refusal the detector retried is named once, with a count', () => {
   expect(failureSummary([refusal('a'), refusal('b'), refusal('c'), { status: 502 }])).toBe(
     '503 kele520: No available channel for model m1 under group codex ×3；502',
   );
+});
+
+test('restOf: the key’s rest, for the whole key or this model, until it ends', () => {
+  const now = Date.parse('2026-12-13T12:00:00Z');
+  const providers: AdminProvider[] = [
+    {
+      id: 'acme',
+      keyList: [
+        { id: 'K1', rest: { why: 'credit', status: 402, until: '2026-12-13T13:00:00Z' } },
+        {
+          id: 'K2',
+          rest: { why: 'quota', status: 429, until: '2026-12-13T13:00:00Z', model: 'm2' },
+        },
+        { id: 'K3', rest: { why: 'rate', status: 429, until: '2026-12-13T11:00:00Z' } },
+      ],
+    },
+  ];
+  expect(restOf(providers, { provider: 'acme', ref: 'k1', model: 'm1' }, now)?.why).toBe('credit');
+  expect(restOf(providers, { provider: 'acme', ref: 'K2', model: 'm1' }, now)).toBeNull();
+  expect(restOf(providers, { provider: 'acme', ref: 'K2', model: 'm2' }, now)?.why).toBe('quota');
+  expect(restOf(providers, { provider: 'acme', ref: 'K3', model: 'm1' }, now)).toBeNull();
+  expect(restOf(null, { provider: 'acme', ref: 'K1', model: 'm1' }, now)).toBeNull();
+});
+
+test('the policy counts unreachable slots as bad', () => {
+  const at = (hours: number) =>
+    new Date(Date.parse('2026-12-13T00:00:00Z') + hours * HOUR).toISOString();
+  const checks = [0, 2, 4].map((hours) => ({
+    at: at(hours),
+    line: 'acme/K1/m1',
+    ok: false,
+    decision: 'unreachable',
+    prediction: '',
+    family: '',
+    samples: 0,
+    durationMs: 0,
+  }));
+  const policy = { streak: { on: true, count: 3 }, share: { on: false, share: 0.5, minSlots: 12 } };
+  expect(permanentReason(checks, policy)).toContain('连续 3 个');
 });

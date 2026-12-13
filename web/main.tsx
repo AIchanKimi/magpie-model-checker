@@ -30,6 +30,7 @@ import {
   type CheckTrigger,
   type ArchiveReason,
   type KeyView,
+  type KeyRestView,
   type LineCheck,
   type LineMetrics,
   type ReferenceView,
@@ -144,6 +145,12 @@ function decisionLabel(check: Pick<LineCheck, 'decision' | 'ok'>) {
       return tr('正在检测', 'Checking');
     case 'offline':
       return tr('本机离线', 'Offline');
+    case 'no_credit':
+      return tr('余额或额度不足，不计', 'Out of credit, not counted');
+    case 'resting':
+      return tr('Magpie 暂停了这把 Key', 'Key resting in Magpie');
+    case 'unreachable':
+      return tr('不可用', 'Unreachable');
     default:
       return tr('探针出错', 'Probe failed');
   }
@@ -192,17 +199,52 @@ type Tone = 'green' | 'amber' | 'red' | 'blue' | 'muted' | 'black';
 function rowStatus(row: ModelView): { tone: Tone; label: string } {
   if (row.checking) return { tone: 'blue', label: tr('检测中', 'Checking') };
   if (row.queued) return { tone: 'blue', label: tr('排队中', 'Queued') };
-  if (row.incident)
+  if (row.incident) {
+    const tone: Tone = row.incident.decision === 'unreachable' ? 'red' : 'black';
     return row.incident.permanent
-      ? { tone: 'black', label: tr('永久隔离', 'Off for good') }
-      : { tone: 'black', label: tr('已隔离', 'Quarantined') };
+      ? { tone, label: tr('永久隔离', 'Off for good') }
+      : tone === 'red'
+        ? { tone, label: tr('不可用，已隔离', 'Unreachable, quarantined') }
+        : { tone, label: tr('已隔离', 'Quarantined') };
+  }
   if (!row.judgeable) return { tone: 'muted', label: tr('未设目标指纹', 'No fingerprint') };
   const check = row.check;
   if (!check) return { tone: 'muted', label: tr('未检测', 'Not checked') };
   const outcome = checkOutcome(check);
   if (outcome === 'pass') return { tone: 'green', label: tr('指纹相符', 'Matches') };
   if (outcome === 'inconclusive') return { tone: 'amber', label: decisionLabel(check) };
+  if (outcome === 'down')
+    return { tone: 'red', label: tr('不可用（未隔离）', 'Unreachable (kept on)') };
   return { tone: 'black', label: tr('不符（未隔离）', 'Mismatch (kept on)') };
+}
+
+/** Magpie's rest on a key, as its routing page would say it. */
+function restLabel(rest: KeyRestView) {
+  switch (rest.why) {
+    case 'credit':
+      return tr('余额不足', 'Out of credit');
+    case 'quota':
+      return tr('额度用尽', 'Quota used up');
+    case 'rate':
+      return tr('限流中', 'Rate limited');
+    case 'auth':
+      return tr('鉴权失败', 'Auth failed');
+    default:
+      return tr('Magpie 暂停中', 'Resting in Magpie');
+  }
+}
+
+function restTitle(rest: KeyRestView) {
+  const until = new Date(rest.until).toLocaleString(undefined, { hour12: false });
+  return [
+    tr(
+      `Magpie 的判断（HTTP ${rest.status}），到 ${until} 前不路由到这把 Key${rest.model ? ` 的 ${rest.model}` : ''}`,
+      `Magpie's call (HTTP ${rest.status}): not routed to${rest.model ? ` ${rest.model} of` : ''} this key until ${until}`,
+    ),
+    rest.error || '',
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
 function Badge({ tone, children }: { tone: Tone; children: React.ReactNode }) {
@@ -215,7 +257,7 @@ const slotLabel = (state: SlotState) =>
     : state === 'degraded'
       ? tr('可用率 90%–95%', '90–95% up')
       : state === 'down'
-        ? tr('可用率低于 90%', 'Below 90% up')
+        ? tr('可用率低于 90% / 不可用', 'Below 90% up / unreachable')
         : state === 'mismatch'
           ? tr('指纹不符 / 已隔离', 'Mismatch / quarantined')
           : tr('无请求', 'No traffic');
@@ -262,7 +304,13 @@ function SlotTip({ slot }: { slot: UptimeSlot }) {
         `${slot.checks} checks: ${slot.passed} matched · ${slot.mismatched} mismatched`,
       ),
     );
+  if (slot.unreachable)
+    lines.push(
+      tr(`${slot.unreachable} 次检测判定不可用`, `${slot.unreachable} checks found it unreachable`),
+    );
   if (slot.quarantined) lines.push(tr('这段时间处于隔离中', 'Quarantined in this span'));
+  if (slot.blocked)
+    lines.push(tr('这段时间因不可用处于隔离中', 'Quarantined as unreachable in this span'));
   return (
     <>
       <strong>
@@ -519,32 +567,61 @@ interface Group {
   uptime: number | null;
   slots: UptimeSlot[];
   rows: Row[];
+  /** A fingerprint's providers, each a card as on the provider tab. */
+  children?: Group[];
 }
 
-/** The rows of an open card: one section in the provider view, one per provider in the fingerprint view. */
-function sectionsOf(group: Group, view: View) {
-  if (view === 'provider')
-    return [{ key: group.key, head: null as React.ReactNode, rows: group.rows }];
-  const sections: { key: string; head: React.ReactNode; rows: Row[] }[] = [];
-  for (const row of group.rows) {
-    let section = sections.find((item) => item.key === row.provider);
-    if (!section)
-      sections.push(
-        (section = {
-          key: row.provider,
-          head: (
-            <>
-              <strong>{row.providerName}</strong>
-              {row.providerName !== row.provider && <small>{row.provider}</small>}
-            </>
-          ),
-          rows: [],
-        }),
-      );
-    section.rows.push(row);
-  }
-  return sections;
+const blankGroup = (key: string, title: string, sub = ''): Group => ({
+  key,
+  keys: [],
+  title,
+  sub,
+  off: false,
+  missing: false,
+  archived: false,
+  uptime: null,
+  slots: [],
+  rows: [],
+});
+
+/**
+ * A provider's card. `whole`: its own strip, over every line; otherwise
+ * the strip of the rows it holds (a fingerprint's lines of it).
+ */
+function providerGroup(state: PageState, key: string, row: Row, whole: boolean): Group {
+  const provider = state.providers.find((item) => item.id === row.provider);
+  const single = provider && provider.keys.length === 1 ? provider.keys[0] : null;
+  const several = provider && provider.keys.length > 1 ? provider.keys.length : 0;
+  return {
+    ...blankGroup(
+      key,
+      row.providerName,
+      [
+        row.providerName !== row.provider ? row.provider : '',
+        single ? `Key ${single.label}` : '',
+        several ? tr(`${several} 个 Key`, `${several} keys`) : '',
+      ]
+        .filter(Boolean)
+        .join(' · '),
+    ),
+    provider: row.provider,
+    keys: provider?.keys ?? [],
+    off: Boolean(provider?.off),
+    missing: Boolean(provider?.missing),
+    archived: Boolean(provider?.archived),
+    uptime: whole ? (provider?.uptime ?? null) : null,
+    slots: whole ? (provider?.slots ?? []) : [],
+  };
 }
+
+const groupRank = (group: Group) =>
+  group.rows.some((row) => row.incident)
+    ? 0
+    : group.rows.some((row) => row.active)
+      ? 1
+      : group.off || group.missing
+        ? 3
+        : 2;
 
 /** A provider's model across its keys: one row when it goes through one key, a family to open when through several. */
 function familiesOf(rows: Row[]) {
@@ -575,60 +652,24 @@ function groupsOf(state: PageState, view: View, query: string, archived: boolean
   );
   const picked = rows.filter((row) => Boolean(row.archived) === archived && matches(row));
   const groups = new Map<string, Group>();
-  const blank = (key: string, title: string, sub = ''): Group => ({
-    key,
-    keys: [],
-    title,
-    sub,
-    off: false,
-    missing: false,
-    archived: false,
-    uptime: null,
-    slots: [],
-    rows: [],
-  });
   for (const row of picked) {
     const keys: [string, () => Group][] =
       view === 'provider' || archived
         ? [
             [
               `provider:${row.provider}`,
-              () => {
-                const provider = state.providers.find((item) => item.id === row.provider);
-                const single = provider && provider.keys.length === 1 ? provider.keys[0] : null;
-                const several = provider && provider.keys.length > 1 ? provider.keys.length : 0;
-                return {
-                  ...blank(
-                    `provider:${row.provider}`,
-                    row.providerName,
-                    [
-                      row.providerName !== row.provider ? row.provider : '',
-                      single ? `Key ${single.label}` : '',
-                      several ? tr(`${several} 个 Key`, `${several} keys`) : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' · '),
-                  ),
-                  provider: row.provider,
-                  keys: provider?.keys ?? [],
-                  off: Boolean(provider?.off),
-                  missing: Boolean(provider?.missing),
-                  archived: Boolean(provider?.archived),
-                  uptime: provider?.uptime ?? null,
-                  slots: provider?.slots ?? [],
-                };
-              },
+              () => providerGroup(state, `provider:${row.provider}`, row, true),
             ],
           ]
         : row.expected.length
           ? row.expected.map((model) => [
               `fingerprint:${model}`,
-              () => blank(`fingerprint:${model}`, model),
+              () => blankGroup(`fingerprint:${model}`, model),
             ])
           : [
               [
                 'fingerprint:',
-                () => blank('fingerprint:', tr('没有目标指纹', 'No fingerprint set')),
+                () => blankGroup('fingerprint:', tr('没有目标指纹', 'No fingerprint set')),
               ],
             ];
     for (const [key, make] of keys) {
@@ -643,23 +684,22 @@ function groupsOf(state: PageState, view: View, query: string, archived: boolean
       // As a provider's: each slot the worst line's, the figure over all their tries.
       group.slots = mergeSlots(group.rows.map((row) => row.slots));
       group.uptime = slotPercent(group.slots);
-      // Fingerprint → provider → model → key.
-      group.rows.sort(
-        (a, b) =>
-          a.providerName.localeCompare(b.providerName) ||
-          a.model.localeCompare(b.model) ||
-          a.keyLabel.localeCompare(b.keyLabel),
-      );
+      // Fingerprint → provider → model → key: each provider a card as on the provider tab.
+      const children = new Map<string, Group>();
+      for (const row of group.rows) {
+        const key = `${group.key}|provider:${row.provider}`;
+        let child = children.get(key);
+        if (!child) children.set(key, (child = providerGroup(state, key, row, false)));
+        child.rows.push(row);
+      }
+      group.children = [...children.values()];
+      for (const child of group.children) {
+        child.slots = mergeSlots(child.rows.map((row) => row.slots));
+        child.uptime = slotPercent(child.slots);
+      }
+      group.children.sort((a, b) => groupRank(a) - groupRank(b) || a.title.localeCompare(b.title));
     }
-  const rank = (group: Group) =>
-    group.rows.some((row) => row.incident)
-      ? 0
-      : group.rows.some((row) => row.active)
-        ? 1
-        : group.off || group.missing
-          ? 3
-          : 2;
-  list.sort((a, b) => rank(a) - rank(b) || a.title.localeCompare(b.title));
+  list.sort((a, b) => groupRank(a) - groupRank(b) || a.title.localeCompare(b.title));
   return list;
 }
 
@@ -857,6 +897,8 @@ function App() {
       archiveList={archiveList}
       open={open.has(`${archiveList ? 'archive:' : ''}${group.key}`)}
       onToggle={() => toggle(`${archiveList ? 'archive:' : ''}${group.key}`)}
+      isOpen={(key) => open.has(key)}
+      toggle={toggle}
       enabled={Boolean(state?.enabled)}
       pending={pending}
       references={referenceOptions}
@@ -1097,7 +1139,7 @@ function Legend() {
   const items: [SlotState, string][] = [
     ['up', tr('正常（≥95%）', 'Up (95%+)')],
     ['degraded', tr('可用率 90%–95%', '90–95% up')],
-    ['down', tr('可用率低于 90%', 'Below 90% up')],
+    ['down', tr('可用率低于 90% / 不可用', 'Below 90% up / unreachable')],
     ['mismatch', tr('指纹不符 / 隔离', 'Mismatch')],
     ['none', tr('无请求', 'No traffic')],
   ];
@@ -1126,6 +1168,8 @@ function GroupCard({
   archiveList,
   open,
   onToggle,
+  isOpen,
+  toggle,
   enabled,
   pending,
   references,
@@ -1136,6 +1180,9 @@ function GroupCard({
   archiveList: boolean;
   open: boolean;
   onToggle: () => void;
+  /** Open state of the cards inside: a fingerprint's providers. */
+  isOpen: (key: string) => boolean;
+  toggle: (key: string) => void;
   enabled: boolean;
   pending: Set<string>;
   references: { value: string; label: string }[];
@@ -1231,36 +1278,51 @@ function GroupCard({
           <Uptime value={group.uptime} slots={group.slots} />
         </div>
       )}
-      {open && (
-        <div className="group-rows">
-          {sectionsOf(group, view).map((section) => (
-            <React.Fragment key={section.key}>
-              {section.head && <div className="group-section">{section.head}</div>}
-              {familiesOf(section.rows).map((family) =>
-                family.rows.length === 1 ? (
-                  <ModelRow
-                    key={family.key}
-                    row={family.rows[0]}
-                    archiveList={archiveList}
-                    enabled={enabled}
-                    pending={pending}
-                    references={references}
-                    actions={actions}
-                  />
-                ) : (
-                  <ModelFamily
-                    key={family.key}
-                    rows={family.rows}
-                    archiveList={archiveList}
-                    enabled={enabled}
-                    pending={pending}
-                    references={references}
-                    actions={actions}
-                  />
-                ),
-              )}
-            </React.Fragment>
+      {open && group.children && (
+        <div className="group-rows nested-groups">
+          {group.children.map((child) => (
+            <GroupCard
+              key={child.key}
+              group={child}
+              view="provider"
+              archiveList={archiveList}
+              open={isOpen(child.key)}
+              onToggle={() => toggle(child.key)}
+              isOpen={isOpen}
+              toggle={toggle}
+              enabled={enabled}
+              pending={pending}
+              references={references}
+              actions={actions}
+            />
           ))}
+        </div>
+      )}
+      {open && !group.children && (
+        <div className="group-rows">
+          {familiesOf(group.rows).map((family) =>
+            family.rows.length === 1 ? (
+              <ModelRow
+                key={family.key}
+                row={family.rows[0]}
+                archiveList={archiveList}
+                enabled={enabled}
+                pending={pending}
+                references={references}
+                actions={actions}
+              />
+            ) : (
+              <ModelFamily
+                key={family.key}
+                rows={family.rows}
+                archiveList={archiveList}
+                enabled={enabled}
+                pending={pending}
+                references={references}
+                actions={actions}
+              />
+            ),
+          )}
         </div>
       )}
     </section>
@@ -1346,6 +1408,7 @@ function ModelFamily({
           {rows.map((row) => (
             <span key={row.line}>
               Key {row.keyLabel}：{rowStatus(row).label}
+              {row.rest ? ` · ${restLabel(row.rest)}` : ''}
             </span>
           ))}
         </span>
@@ -1428,6 +1491,11 @@ function ModelRow({
             {(row.checking || row.queued) && <CircleNotch size={11} className="spin" />}
             {status.label}
           </Badge>
+          {row.rest && (
+            <span className="badge amber" title={restTitle(row.rest)}>
+              {restLabel(row.rest)}
+            </span>
+          )}
           {row.archived && <Badge tone="muted">{archiveLabel(row.archived)}</Badge>}
           {!row.picked && !row.incident && (
             <Badge tone="muted">{tr('未在 provider 中勾选', 'Not ticked in the provider')}</Badge>
@@ -1631,11 +1699,13 @@ function ModelRow({
           </button>
         </div>
       )}
-      {check?.error && checkOutcome(check) === 'inconclusive' && (
-        <div className="model-note muted clamp" title={check.error}>
-          {check.error}
-        </div>
-      )}
+      {check?.error &&
+        (checkOutcome(check) === 'inconclusive' ||
+          (checkOutcome(check) === 'down' && !row.incident)) && (
+          <div className="model-note muted clamp" title={check.error}>
+            {check.error}
+          </div>
+        )}
       {!row.judgeable && (
         <div className="model-note muted">
           {tr(
@@ -1760,7 +1830,13 @@ function CheckHistory({
                   <td>
                     <Badge
                       tone={
-                        outcome === 'pass' ? 'green' : outcome === 'mismatch' ? 'black' : 'amber'
+                        outcome === 'pass'
+                          ? 'green'
+                          : outcome === 'mismatch'
+                            ? 'black'
+                            : outcome === 'down'
+                              ? 'red'
+                              : 'amber'
                       }
                     >
                       {decisionLabel(check)}

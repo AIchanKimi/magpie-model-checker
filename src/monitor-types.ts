@@ -23,9 +23,15 @@ export interface LineCheck {
    * The SDK's decision (scored, partial, unscorable, not_model) or this
    * plugin's: swap (a reply named another model: the line was quarantined
    * before any probe), route_mismatch, uncertain (a top probability under the floor),
-   * error (the probe did not run through), unknown_model, busy.
+   * error (the probe did not run through), unknown_model, busy, no_credit
+   * (it failed while Magpie has the key resting for credit or quota: not
+   * counted), resting (Magpie answered for a key it rests, the probe never
+   * went out), unreachable (a verdict: every probe request failed upstream
+   * through the slot's attempts, or failed and then got the key rested).
    */
   decision: string;
+  /** Every probe request of this round reached the upstream and failed. */
+  down?: boolean;
   prediction: string;
   family: string;
   samples: number;
@@ -46,6 +52,8 @@ export interface LineCheck {
 
 const NO_VERDICT = new Set([
   'error',
+  'no_credit',
+  'resting',
   'route_mismatch',
   'uncertain',
   'unknown_model',
@@ -53,11 +61,15 @@ const NO_VERDICT = new Set([
   'offline',
 ]);
 
-/** pass and mismatch are verdicts; a probe that failed, was misrouted or unsure is retried. */
+/**
+ * pass, mismatch and down (unreachable) are verdicts; a probe that failed,
+ * was misrouted or unsure is retried.
+ */
 export function checkOutcome(
   check: Pick<LineCheck, 'ok' | 'decision'>,
-): 'pass' | 'mismatch' | 'inconclusive' {
+): 'pass' | 'mismatch' | 'down' | 'inconclusive' {
   if (check.ok) return 'pass';
+  if (check.decision === 'unreachable') return 'down';
   return NO_VERDICT.has(check.decision) ? 'inconclusive' : 'mismatch';
 }
 
@@ -159,8 +171,8 @@ export interface ReferenceModel {
 
 /**
  * One two-hour segment of the strip, worst first: `mismatch` (black) a
- * fingerprint that did not match or a quarantine, `down` (red) most tries
- * failed, `degraded` (yellow) an anomaly or a share of failures, `up`
+ * fingerprint that did not match or a quarantine for it, `down` (red) most
+ * tries failed, or the line was judged unreachable or quarantined for it, `degraded` (yellow) an anomaly or a share of failures, `up`
  * (green) tries that went through or a passing check, `none` (gray) no data.
  */
 export type SlotState = 'mismatch' | 'down' | 'degraded' | 'up' | 'none';
@@ -189,7 +201,12 @@ export interface UptimeSlot {
   checks: number;
   passed: number;
   mismatched: number;
+  /** Checks that judged the line unreachable. */
+  unreachable: number;
+  /** In quarantine for a fingerprint. */
   quarantined: boolean;
+  /** In quarantine for being unreachable. */
+  blocked: boolean;
   anomalies: string[];
 }
 
@@ -206,6 +223,7 @@ export const UPTIME_DOWN_FAILED = 2;
 
 export function slotState(slot: Omit<UptimeSlot, 'state' | 'from' | 'to'>): SlotState {
   if (slot.mismatched > 0 || slot.quarantined) return 'mismatch';
+  if (slot.unreachable > 0 || slot.blocked) return 'down';
   const anomalies = slot.anomalies.length;
   const tries = slot.tries + slot.ownTries + anomalies;
   if (!tries) return slot.passed > 0 ? 'up' : 'none';
@@ -218,16 +236,25 @@ export function slotState(slot: Omit<UptimeSlot, 'state' | 'from' | 'to'>): Slot
 
 /**
  * One slot's availability: successful tries over all tries, anomalies counted
- * as failures. A fingerprint mismatch or quarantine is 0: the line could not
- * be used, whatever its transport said. A pass-only slot is 1.
+ * as failures. A fingerprint mismatch, a line judged unreachable, or a
+ * quarantine for either is 0: the line could not be used, whatever its
+ * transport said. A pass-only slot is 1.
  */
 export function slotRate(
   slot: Pick<
     UptimeSlot,
-    'state' | 'tries' | 'failed' | 'ownTries' | 'ownFailed' | 'anomalies' | 'passed'
+    | 'state'
+    | 'tries'
+    | 'failed'
+    | 'ownTries'
+    | 'ownFailed'
+    | 'anomalies'
+    | 'passed'
+    | 'unreachable'
+    | 'blocked'
   >,
 ): number | null {
-  if (slot.state === 'mismatch') return 0;
+  if (slot.state === 'mismatch' || slot.unreachable > 0 || slot.blocked) return 0;
   const anomalies = slot.anomalies.length;
   const tries = slot.tries + slot.ownTries + anomalies;
   if (tries) return Math.max(0, (tries - slot.failed - slot.ownFailed - anomalies) / tries);
@@ -273,7 +300,8 @@ export function mergeSlots(strips: UptimeSlot[][]): UptimeSlot[] {
         | 'ownFailed'
         | 'checks'
         | 'passed'
-        | 'mismatched',
+        | 'mismatched'
+        | 'unreachable',
     ) => slots.reduce((total, slot) => total + slot[key], 0);
     return {
       from: first.from,
@@ -290,7 +318,9 @@ export function mergeSlots(strips: UptimeSlot[][]): UptimeSlot[] {
       checks: sum('checks'),
       passed: sum('passed'),
       mismatched: sum('mismatched'),
+      unreachable: sum('unreachable'),
       quarantined: slots.some((slot) => slot.quarantined),
+      blocked: slots.some((slot) => slot.blocked),
       anomalies: slots.flatMap((slot) => slot.anomalies),
     };
   });
@@ -326,12 +356,32 @@ export interface ModelView extends LineView {
   suggestion: string | null;
   settings: LineSettingView;
   archived: ArchiveReason | null;
+  /** Magpie's rest on this key (or on this model of it), as the admin API has it now. */
+  rest: KeyRestView | null;
   uptime: number | null;
   /** The last seven days in two-hour slots, oldest first. */
   slots: UptimeSlot[];
   queued: boolean;
   checking: boolean;
 }
+
+/**
+ * A key Magpie rests: why (credit, quota, rate, auth, other…), the status
+ * that set it, until when, and the upstream's words. Magpie's judgement:
+ * a credit rest may be a five-hour window that refills.
+ */
+export interface KeyRestView {
+  why: string;
+  status: number;
+  until: string;
+  by?: string;
+  model?: string;
+  error?: string;
+}
+
+/** Whether a rest says the money or the allowance ran out. */
+export const restForCredit = (rest: Pick<KeyRestView, 'why'> | null | undefined) =>
+  rest?.why === 'credit' || rest?.why === 'quota';
 
 /** One key (or signed-in account) of a provider, as the page groups lines under it. */
 export interface KeyView {
@@ -449,6 +499,8 @@ function emptySlot(slot: UptimeSlot) {
     slot.hitRate === null &&
     !slot.checks &&
     !slot.quarantined &&
+    !slot.blocked &&
+    !slot.unreachable &&
     !slot.anomalies.length
   );
 }
@@ -476,7 +528,9 @@ export function unpackSlots(slots: WireSlot[]): UptimeSlot[] {
       checks: 0,
       passed: 0,
       mismatched: 0,
+      unreachable: 0,
       quarantined: false,
+      blocked: false,
       anomalies: [],
     };
   });

@@ -1164,28 +1164,12 @@ label.check small {
   margin: 14px -18px -16px;
   border-top: 1px solid var(--line);
 }
-.group-section {
+.nested-groups {
   display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 7px 14px 7px 33px;
-  border-top: 1px solid var(--line-2);
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 12px 26px;
   background: var(--card-2);
-  color: var(--fg-2);
-  font-size: 12px;
-}
-.group-rows > .group-section:first-child {
-  border-top: 0;
-}
-.group-section strong {
-  font-weight: 600;
-}
-.group-section small {
-  color: var(--muted);
-  font-size: 11px;
-}
-.group-section + .model-row {
-  border-top: 1px solid var(--line-2);
 }
 .family-toggle {
   flex: 1 1 260px;

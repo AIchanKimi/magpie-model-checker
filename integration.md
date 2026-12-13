@@ -167,7 +167,16 @@ check. A probe error, a routing mismatch or a top probability under 60% is no
 verdict and is retried at once, up to three rounds per two-hour slot. A round
 whose requests all answered 2xx but produced no scoreable sample is the
 exception: the line answered, but unusably, so it is a fingerprint mismatch
-(quarantine and notify).
+(quarantine and notify). Rounds whose requests all reached the upstream and
+failed, through the slot's three rounds or followed by Magpie resting the key,
+are the other: the line is `unreachable`, quarantined the same way.
+
+`GET admin/providers` carries each key's rest (`keyList[].rest`: `why`,
+`status`, `until`, `by`, `model`, `error`). Lines carry it as `rest` for the
+page. A probe round that fails while the rest says `credit` or `quota` is
+`no_credit`; one Magpie answered itself (429, nothing in the usage log) for a
+resting key is `resting`. Neither is a verdict, and neither is retried in the
+slot.
 
 Magpie's provider page shows the models the user ticked. Per-account allow
 lists written through `provider/accountmodels` are not shown there, so a model

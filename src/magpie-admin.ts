@@ -10,6 +10,19 @@ export interface AdminKey {
   active?: boolean;
   on?: boolean;
   offUntil?: string;
+  /** The gateway's rest on the key: provider.KeyRest, with the routing Rest's model and error. */
+  rest?: AdminKeyRest;
+}
+
+export interface AdminKeyRest {
+  why: string;
+  status: number;
+  until: string;
+  by?: string;
+  key?: string;
+  model?: string;
+  error?: string;
+  probed?: boolean;
 }
 
 export interface AdminProviderModel {
