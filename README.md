@@ -35,7 +35,7 @@ unchanged; this plugin adds the monitoring, quarantine and recovery around it.
 **Lines page**
 
 - The home page lists models by provider, or grouped by claimed model or by fingerprint.
-- Every group and model has a seven-day status strip: availability bands (99.9% / 99%),
+- Every group and model has a seven-day status strip: availability bands (95% / 90%),
   fingerprint mismatch, no requests. Hovering a slot shows its figures.
 - Per model: pick one or more acceptable fingerprints, watch it always, choose quarantine
   or notify-only, and check it on the spot.
@@ -164,21 +164,22 @@ lines not archived, **Archive** the archived ones, and **Checks** the header alo
 The strip covers seven days in two-hour slots aligned to even Shanghai hours; the
 rightmost is the current slot. A slot shows its worst case:
 
-| Color  | Meaning                                              |
-| ------ | ---------------------------------------------------- |
-| Black  | Fingerprint mismatch, or quarantined during the slot |
-| Red    | Availability below 99%                               |
-| Yellow | Availability 99%–99.9%                               |
-| Green  | Availability 99.9% or better                         |
-| Gray   | No requests                                          |
+| Color  | Meaning                                                  |
+| ------ | -------------------------------------------------------- |
+| Black  | Fingerprint mismatch, or quarantined during the slot     |
+| Red    | Availability below 90% and at least two failed tries     |
+| Yellow | Availability 90%–95%, or below 90% with a single failure |
+| Green  | Availability 95% or better                               |
+| Gray   | No requests                                              |
 
 Availability is weighted by tries: successful tries over all tries, probe tries
 included. Each anomaly (swap, cache, speed, TTFT) counts as one failed try. The
-percentage on the right is the seven-day availability and uses the same red/yellow/
-green bands. A group's strip takes the worst line per slot, sums the counts and
-weights its percentage the same way. Hovering a slot shows its span, availability,
-requests and failures, probe requests, TTFT/speed/cache, checks and results,
-anomalies and quarantine.
+percentage on the right is the seven-day availability, banded at 95% and 90%. One
+failed try is only yellow: Magpie backs a failing line off, so a short slot with a
+single failure is not enough to call it down. A group's strip takes the worst line
+per slot, sums the counts and weights its percentage the same way. Hovering a slot
+shows its span, availability, requests and failures, probe requests,
+TTFT/speed/cache, checks and results, anomalies and quarantine.
 
 ## Metrics
 

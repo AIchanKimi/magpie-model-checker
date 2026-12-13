@@ -174,12 +174,15 @@ export interface UptimeSlot {
 }
 
 /**
- * Cloud-grade availability bands, by tries: 99.9% or better is green, 99% or
- * better is yellow, anything under 99% is red. An anomaly counts as one
- * failed try, so a slot is judged by its requests, not by the check alone.
+ * Availability bands, by tries: 95% or better is green, 90% or better is
+ * yellow, anything under 90% is red once two tries have failed. A single
+ * failure is only yellow: Magpie backs a failing line off, so a short slot
+ * with one failure is not enough to call the whole slot down. An anomaly
+ * counts as one failed try, so a slot is judged by its requests.
  */
-export const UPTIME_GREEN = 0.999;
-export const UPTIME_YELLOW = 0.99;
+export const UPTIME_GREEN = 0.95;
+export const UPTIME_YELLOW = 0.9;
+export const UPTIME_DOWN_FAILED = 2;
 
 export function slotState(slot: Omit<UptimeSlot, 'state' | 'from' | 'to'>): SlotState {
   if (slot.mismatched > 0 || slot.quarantined) return 'mismatch';
@@ -188,7 +191,7 @@ export function slotState(slot: Omit<UptimeSlot, 'state' | 'from' | 'to'>): Slot
   if (!tries) return slot.passed > 0 ? 'up' : 'none';
   const failed = slot.failed + slot.ownFailed + anomalies;
   const rate = (tries - failed) / tries;
-  if (rate < UPTIME_YELLOW) return 'down';
+  if (rate < UPTIME_YELLOW && failed >= UPTIME_DOWN_FAILED) return 'down';
   if (rate < UPTIME_GREEN) return 'degraded';
   return 'up';
 }
@@ -226,7 +229,7 @@ export function slotPercent(slots: UptimeSlot[]): number | null {
   return tries ? up / tries : null;
 }
 
-/** Whether a slot's availability is green: 99.9% or better. */
+/** The right-hand seven-day figure's tone: 95% or better, 90% or better, red. */
 export function uptimeTone(rate: number | null): 'green' | 'amber' | 'red' | 'muted' {
   if (rate === null) return 'muted';
   if (rate >= UPTIME_GREEN) return 'green';

@@ -963,10 +963,10 @@ describe('uptime strip', () => {
     expect([0, 2, 4, 6, 8, 10, 12, -2].map(state)).toEqual([
       'up',
       'down',
-      'down',
+      'degraded',
       'mismatch',
       'mismatch',
-      'down',
+      'degraded',
       'none',
       'none',
     ]);
@@ -1088,27 +1088,34 @@ const slot = (
   anomalies,
 });
 
-test('cloud bands: 99.9% is green, 99% is yellow, below 99% is red', () => {
-  expect(slotState(slot(1000, 1))).toBe('up');
-  expect(slotState(slot(1000, 2))).toBe('degraded');
-  expect(slotState(slot(100, 1))).toBe('degraded');
-  expect(slotState(slot(100, 2))).toBe('down');
+test('availability bands: 95% is green, 90% is yellow, below 90% is red', () => {
+  expect(slotState(slot(100, 5))).toBe('up');
+  expect(slotState(slot(100, 6))).toBe('degraded');
+  expect(slotState(slot(100, 10))).toBe('degraded');
+  expect(slotState(slot(100, 11))).toBe('down');
+});
+
+test('one failed try is only yellow; two can be red', () => {
+  expect(slotState(slot(3, 1))).toBe('degraded');
+  expect(slotState(slot(3, 2))).toBe('down');
 });
 
 test('an anomaly counts as one failed try in the slot', () => {
-  expect(slotState(slot(100, 0, ['slow']))).toBe('degraded');
-  expect(slotState(slot(50, 0, ['slow']))).toBe('down');
+  expect(slotState(slot(2, 0, ['slow']))).toBe('degraded');
+  expect(slotState(slot(2, 0, ['slow', 'ttft']))).toBe('down');
 });
 
 test('probe tries count with the line’s other requests', () => {
   expect(slotState(slot(100, 0, [], 3, 0))).toBe('up');
-  expect(slotState(slot(100, 0, [], 3, 1))).toBe('degraded');
+  expect(slotState(slot(100, 0, [], 3, 1))).toBe('up');
+  expect(slotState(slot(20, 0, [], 3, 2))).toBe('degraded');
+  expect(slotState(slot(20, 0, [], 3, 3))).toBe('down');
 });
 
-test('a slot whose only try failed is red', () => {
-  expect(slotState(slot(1, 1))).toBe('down');
+test('a slot whose only try failed is yellow', () => {
+  expect(slotState(slot(1, 1))).toBe('degraded');
 });
 
-test('3 failures in a busy two-hour slot fall under 99% and turn it red', () => {
-  expect(slotState(slot(175, 3))).toBe('down');
+test('3 failures in a busy two-hour slot stay green', () => {
+  expect(slotState(slot(175, 3))).toBe('up');
 });

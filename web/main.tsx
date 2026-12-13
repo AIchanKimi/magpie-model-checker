@@ -203,9 +203,9 @@ const slotLabel = (state: SlotState) =>
   state === 'up'
     ? tr('正常', 'Up')
     : state === 'degraded'
-      ? tr('偶发失败 / 异动', 'Some failures / anomaly')
+      ? tr('可用率 90%–95%', '90–95% up')
       : state === 'down'
-        ? tr('可用率低于 99%', 'Below 99% up')
+        ? tr('可用率低于 90%', 'Below 90% up')
         : state === 'mismatch'
           ? tr('指纹不符 / 已隔离', 'Mismatch / quarantined')
           : tr('无请求', 'No traffic');
@@ -1024,9 +1024,9 @@ function App() {
 
 function Legend() {
   const items: [SlotState, string][] = [
-    ['up', tr('正常', 'Up')],
-    ['degraded', tr('偶发失败 / 异动（99%–99.9%）', 'Some failures (99–99.9%)')],
-    ['down', tr('可用率低于 99%', 'Below 99% up')],
+    ['up', tr('正常（≥95%）', 'Up (95%+)')],
+    ['degraded', tr('可用率 90%–95%', '90–95% up')],
+    ['down', tr('可用率低于 90%', 'Below 90% up')],
     ['mismatch', tr('指纹不符 / 隔离', 'Mismatch')],
     ['none', tr('无请求', 'No traffic')],
   ];
