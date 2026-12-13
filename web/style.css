@@ -318,8 +318,8 @@ label.check small {
 .group-head {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding-right: 8px;
+  gap: 8px;
+  padding: 4px 12px 4px 0;
 }
 .group-toggle {
   flex: 1;
@@ -327,9 +327,10 @@ label.check small {
   display: flex;
   align-items: center;
   gap: 9px;
-  min-height: 42px;
-  padding: 6px 4px 6px 12px;
+  min-height: 40px;
+  padding: 6px 12px 6px 12px;
   border: 0;
+  border-radius: 0 8px 8px 0;
   background: none;
   color: var(--fg);
   text-align: left;
@@ -342,7 +343,7 @@ label.check small {
   color: var(--muted);
   transition: transform 0.15s ease;
 }
-.group.open .chevron {
+.group.open > .group-head .chevron {
   transform: rotate(90deg);
 }
 .group-title {
@@ -368,8 +369,10 @@ label.check small {
   flex-wrap: wrap;
   gap: 4px;
 }
-.group-count {
+.group-count,
+.family-count {
   margin-left: auto;
+  padding-left: 12px;
   color: var(--muted);
   font-size: 11px;
   white-space: nowrap;
@@ -541,7 +544,7 @@ label.check small {
   color: var(--red);
 }
 .group-uptime {
-  padding: 0 14px 12px 33px;
+  padding: 6px 14px 12px 33px;
 }
 .group-uptime .uptime-bars {
   height: 22px;
@@ -1164,22 +1167,28 @@ label.check small {
   margin: 14px -18px -16px;
   border-top: 1px solid var(--line);
 }
-.nested-groups {
+.model-family {
+  padding-left: 6px;
+}
+.model-family > .model-meta,
+.model-family > .uptime,
+.family-keys {
+  margin-left: 27px;
+}
+.family-head {
   display: flex;
-  flex-direction: column;
+  align-items: center;
   gap: 8px;
-  padding: 10px 12px 12px 26px;
-  background: var(--card-2);
 }
 .family-toggle {
-  flex: 1 1 260px;
+  flex: 1;
   min-width: 0;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  margin: -4px 0 -4px -21px;
-  padding: 4px 6px 4px 4px;
+  gap: 6px 9px;
+  min-height: 32px;
+  padding: 4px 12px 4px 6px;
   border: 0;
   border-radius: 6px;
   background: none;

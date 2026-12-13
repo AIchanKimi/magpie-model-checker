@@ -141,7 +141,8 @@ These calls are used:
   read only, to notify when every member of a group is quarantined.
 
 The page's own API adds `GET /api/policy` and `POST /api/policy`
-(`{ streak: { on, count }, share: { on, share, minSlots } }`, defaults 12 / 0.5 / 12)
+(`{ streak: { on, count }, share: { on, share, coverage } }`, defaults 6 / 0.5 / 0.5;
+`coverage` is the share of the week's 84 slots that must have a verdict before the share rule applies)
 for the off-for-good policy. Each slot counts by its last conclusive check.
 
 No usage call is made: the swap rules run on each row in the plugin, so a swap
@@ -169,14 +170,14 @@ whose requests all answered 2xx but produced no scoreable sample is the
 exception: the line answered, but unusably, so it is a fingerprint mismatch
 (quarantine and notify). Rounds whose requests all reached the upstream and
 failed, through the slot's three rounds or followed by Magpie resting the key,
-are the other: the line is `unreachable`, quarantined the same way.
+are the other: the line is `unreachable`, which counts as a mismatch.
 
 `GET admin/providers` carries each key's rest (`keyList[].rest`: `why`,
 `status`, `until`, `by`, `model`, `error`). Lines carry it as `rest` for the
-page. A probe round that fails while the rest says `credit` or `quota` is
-`no_credit`; one Magpie answered itself (429, nothing in the usage log) for a
-resting key is `resting`. Neither is a verdict, and neither is retried in the
-slot.
+page. Magpie answers pinned requests to a resting key itself, so a resting key
+is not probed: the scheduler skips it, and a check returns `no_credit` (credit
+or quota) or `resting` without logging it. A rest that follows a round which
+failed upstream makes the line `unreachable` at once.
 
 Magpie's provider page shows the models the user ticked. Per-account allow
 lists written through `provider/accountmodels` are not shown there, so a model

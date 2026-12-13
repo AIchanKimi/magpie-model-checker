@@ -150,7 +150,7 @@ function decisionLabel(check: Pick<LineCheck, 'decision' | 'ok'>) {
     case 'resting':
       return tr('Magpie 暂停了这把 Key', 'Key resting in Magpie');
     case 'unreachable':
-      return tr('不可用', 'Unreachable');
+      return tr('探针打不通（按不符）', 'Unreachable (a mismatch)');
     default:
       return tr('探针出错', 'Probe failed');
   }
@@ -199,22 +199,18 @@ type Tone = 'green' | 'amber' | 'red' | 'blue' | 'muted' | 'black';
 function rowStatus(row: ModelView): { tone: Tone; label: string } {
   if (row.checking) return { tone: 'blue', label: tr('检测中', 'Checking') };
   if (row.queued) return { tone: 'blue', label: tr('排队中', 'Queued') };
-  if (row.incident) {
-    const tone: Tone = row.incident.decision === 'unreachable' ? 'red' : 'black';
+  if (row.incident)
     return row.incident.permanent
-      ? { tone, label: tr('永久隔离', 'Off for good') }
-      : tone === 'red'
-        ? { tone, label: tr('不可用，已隔离', 'Unreachable, quarantined') }
-        : { tone, label: tr('已隔离', 'Quarantined') };
-  }
+      ? { tone: 'black', label: tr('永久隔离', 'Off for good') }
+      : row.incident.decision === 'unreachable'
+        ? { tone: 'black', label: tr('打不通，已隔离', 'Unreachable, quarantined') }
+        : { tone: 'black', label: tr('已隔离', 'Quarantined') };
   if (!row.judgeable) return { tone: 'muted', label: tr('未设目标指纹', 'No fingerprint') };
   const check = row.check;
   if (!check) return { tone: 'muted', label: tr('未检测', 'Not checked') };
   const outcome = checkOutcome(check);
   if (outcome === 'pass') return { tone: 'green', label: tr('指纹相符', 'Matches') };
   if (outcome === 'inconclusive') return { tone: 'amber', label: decisionLabel(check) };
-  if (outcome === 'down')
-    return { tone: 'red', label: tr('不可用（未隔离）', 'Unreachable (kept on)') };
   return { tone: 'black', label: tr('不符（未隔离）', 'Mismatch (kept on)') };
 }
 
@@ -257,7 +253,7 @@ const slotLabel = (state: SlotState) =>
     : state === 'degraded'
       ? tr('可用率 90%–95%', '90–95% up')
       : state === 'down'
-        ? tr('可用率低于 90% / 不可用', 'Below 90% up / unreachable')
+        ? tr('可用率低于 90%', 'Below 90% up')
         : state === 'mismatch'
           ? tr('指纹不符 / 已隔离', 'Mismatch / quarantined')
           : tr('无请求', 'No traffic');
@@ -304,13 +300,7 @@ function SlotTip({ slot }: { slot: UptimeSlot }) {
         `${slot.checks} checks: ${slot.passed} matched · ${slot.mismatched} mismatched`,
       ),
     );
-  if (slot.unreachable)
-    lines.push(
-      tr(`${slot.unreachable} 次检测判定不可用`, `${slot.unreachable} checks found it unreachable`),
-    );
   if (slot.quarantined) lines.push(tr('这段时间处于隔离中', 'Quarantined in this span'));
-  if (slot.blocked)
-    lines.push(tr('这段时间因不可用处于隔离中', 'Quarantined as unreachable in this span'));
   return (
     <>
       <strong>
@@ -567,8 +557,6 @@ interface Group {
   uptime: number | null;
   slots: UptimeSlot[];
   rows: Row[];
-  /** A fingerprint's providers, each a card as on the provider tab. */
-  children?: Group[];
 }
 
 const blankGroup = (key: string, title: string, sub = ''): Group => ({
@@ -584,11 +572,8 @@ const blankGroup = (key: string, title: string, sub = ''): Group => ({
   rows: [],
 });
 
-/**
- * A provider's card. `whole`: its own strip, over every line; otherwise
- * the strip of the rows it holds (a fingerprint's lines of it).
- */
-function providerGroup(state: PageState, key: string, row: Row, whole: boolean): Group {
+/** A provider's card, with its own strip over every line. */
+function providerGroup(state: PageState, key: string, row: Row): Group {
   const provider = state.providers.find((item) => item.id === row.provider);
   const single = provider && provider.keys.length === 1 ? provider.keys[0] : null;
   const several = provider && provider.keys.length > 1 ? provider.keys.length : 0;
@@ -609,8 +594,8 @@ function providerGroup(state: PageState, key: string, row: Row, whole: boolean):
     off: Boolean(provider?.off),
     missing: Boolean(provider?.missing),
     archived: Boolean(provider?.archived),
-    uptime: whole ? (provider?.uptime ?? null) : null,
-    slots: whole ? (provider?.slots ?? []) : [],
+    uptime: provider?.uptime ?? null,
+    slots: provider?.slots ?? [],
   };
 }
 
@@ -658,7 +643,7 @@ function groupsOf(state: PageState, view: View, query: string, archived: boolean
         ? [
             [
               `provider:${row.provider}`,
-              () => providerGroup(state, `provider:${row.provider}`, row, true),
+              () => providerGroup(state, `provider:${row.provider}`, row),
             ],
           ]
         : row.expected.length
@@ -684,20 +669,13 @@ function groupsOf(state: PageState, view: View, query: string, archived: boolean
       // As a provider's: each slot the worst line's, the figure over all their tries.
       group.slots = mergeSlots(group.rows.map((row) => row.slots));
       group.uptime = slotPercent(group.slots);
-      // Fingerprint → provider → model → key: each provider a card as on the provider tab.
-      const children = new Map<string, Group>();
-      for (const row of group.rows) {
-        const key = `${group.key}|provider:${row.provider}`;
-        let child = children.get(key);
-        if (!child) children.set(key, (child = providerGroup(state, key, row, false)));
-        child.rows.push(row);
-      }
-      group.children = [...children.values()];
-      for (const child of group.children) {
-        child.slots = mergeSlots(child.rows.map((row) => row.slots));
-        child.uptime = slotPercent(child.slots);
-      }
-      group.children.sort((a, b) => groupRank(a) - groupRank(b) || a.title.localeCompare(b.title));
+      // Fingerprint → provider (its model) → key: the provider tab's levels, the outer two swapped.
+      group.rows.sort(
+        (a, b) =>
+          a.providerName.localeCompare(b.providerName) ||
+          a.model.localeCompare(b.model) ||
+          a.keyLabel.localeCompare(b.keyLabel),
+      );
     }
   list.sort((a, b) => groupRank(a) - groupRank(b) || a.title.localeCompare(b.title));
   return list;
@@ -897,8 +875,6 @@ function App() {
       archiveList={archiveList}
       open={open.has(`${archiveList ? 'archive:' : ''}${group.key}`)}
       onToggle={() => toggle(`${archiveList ? 'archive:' : ''}${group.key}`)}
-      isOpen={(key) => open.has(key)}
-      toggle={toggle}
       enabled={Boolean(state?.enabled)}
       pending={pending}
       references={referenceOptions}
@@ -1139,7 +1115,7 @@ function Legend() {
   const items: [SlotState, string][] = [
     ['up', tr('正常（≥95%）', 'Up (95%+)')],
     ['degraded', tr('可用率 90%–95%', '90–95% up')],
-    ['down', tr('可用率低于 90% / 不可用', 'Below 90% up / unreachable')],
+    ['down', tr('可用率低于 90%', 'Below 90% up')],
     ['mismatch', tr('指纹不符 / 隔离', 'Mismatch')],
     ['none', tr('无请求', 'No traffic')],
   ];
@@ -1168,8 +1144,6 @@ function GroupCard({
   archiveList,
   open,
   onToggle,
-  isOpen,
-  toggle,
   enabled,
   pending,
   references,
@@ -1180,14 +1154,12 @@ function GroupCard({
   archiveList: boolean;
   open: boolean;
   onToggle: () => void;
-  /** Open state of the cards inside: a fingerprint's providers. */
-  isOpen: (key: string) => boolean;
-  toggle: (key: string) => void;
   enabled: boolean;
   pending: Set<string>;
   references: { value: string; label: string }[];
   actions: Actions;
 }) {
+  const byFingerprint = view === 'fingerprint' && !archiveList;
   const quarantined = group.rows.filter((row) => row.incident).length;
   const active = group.rows.filter((row) => row.active).length;
   const checkable = group.rows.filter(
@@ -1278,33 +1250,14 @@ function GroupCard({
           <Uptime value={group.uptime} slots={group.slots} />
         </div>
       )}
-      {open && group.children && (
-        <div className="group-rows nested-groups">
-          {group.children.map((child) => (
-            <GroupCard
-              key={child.key}
-              group={child}
-              view="provider"
-              archiveList={archiveList}
-              open={isOpen(child.key)}
-              onToggle={() => toggle(child.key)}
-              isOpen={isOpen}
-              toggle={toggle}
-              enabled={enabled}
-              pending={pending}
-              references={references}
-              actions={actions}
-            />
-          ))}
-        </div>
-      )}
-      {open && !group.children && (
+      {open && (
         <div className="group-rows">
           {familiesOf(group.rows).map((family) =>
             family.rows.length === 1 ? (
               <ModelRow
                 key={family.key}
                 row={family.rows[0]}
+                view={byFingerprint ? 'fingerprint' : 'provider'}
                 archiveList={archiveList}
                 enabled={enabled}
                 pending={pending}
@@ -1315,6 +1268,7 @@ function GroupCard({
               <ModelFamily
                 key={family.key}
                 rows={family.rows}
+                view={byFingerprint ? 'fingerprint' : 'provider'}
                 archiveList={archiveList}
                 enabled={enabled}
                 pending={pending}
@@ -1332,6 +1286,7 @@ function GroupCard({
 /** A model a provider serves through several keys: their strips folded as a provider's, each key a row inside. */
 function ModelFamily({
   rows,
+  view,
   archiveList,
   enabled,
   pending,
@@ -1339,6 +1294,8 @@ function ModelFamily({
   actions,
 }: {
   rows: Row[];
+  /** By fingerprint: named by its provider, the model under it. */
+  view: View;
   archiveList: boolean;
   enabled: boolean;
   pending: Set<string>;
@@ -1346,7 +1303,7 @@ function ModelFamily({
   actions: Actions;
 }) {
   const first = rows[0];
-  const [open, setOpen] = useState(() => rows.some((row) => row.incident));
+  const [open, setOpen] = useState(false);
   const slots = useMemo(() => mergeSlots(rows.map((row) => row.slots)), [rows]);
   const quarantined = rows.filter((row) => row.incident).length;
   const active = rows.some((row) => row.active);
@@ -1359,7 +1316,7 @@ function ModelFamily({
   const id = `family:${first.provider}/${first.model}`;
   return (
     <div className={`model-row model-family ${open ? 'open' : ''}`}>
-      <div className="model-top">
+      <div className="family-head">
         <button
           type="button"
           className="family-toggle"
@@ -1368,8 +1325,8 @@ function ModelFamily({
         >
           <CaretRight size={12} className="chevron" />
           {active && <i className="live" aria-label={tr('在用', 'In use')} />}
-          <strong>{first.model}</strong>
-          <small>{tr(`${rows.length} 个 Key`, `${rows.length} keys`)}</small>
+          <strong>{view === 'fingerprint' ? first.providerName : first.model}</strong>
+          {view === 'fingerprint' && <small>{first.model}</small>}
           {busy && <CircleNotch size={12} className="spin" />}
           {quarantined > 0 && (
             <Badge tone="black">
@@ -1378,24 +1335,23 @@ function ModelFamily({
                 : tr(`${quarantined} 个 Key 已隔离`, `${quarantined} quarantined`)}
             </Badge>
           )}
+          <span className="family-count">{tr(`${rows.length} 个 Key`, `${rows.length} keys`)}</span>
         </button>
-        <div className="model-controls">
-          <button
-            type="button"
-            className="ctl"
-            title={checkable.length ? undefined : tr('没有可检测的 Key', 'No key can be checked')}
-            disabled={!enabled || !checkable.length || pending.has(`check:${id}`)}
-            onClick={() =>
-              actions.check(
-                checkable.map((row) => row.line),
-                id,
-              )
-            }
-          >
-            <Play size={11} />
-            {tr('检测全部 Key', 'Check every key')}
-          </button>
-        </div>
+        <button
+          type="button"
+          className="ctl"
+          title={checkable.length ? undefined : tr('没有可检测的 Key', 'No key can be checked')}
+          disabled={!enabled || !checkable.length || pending.has(`check:${id}`)}
+          onClick={() =>
+            actions.check(
+              checkable.map((row) => row.line),
+              id,
+            )
+          }
+        >
+          <Play size={11} />
+          {tr('检测全部 Key', 'Check every key')}
+        </button>
       </div>
       <div className="model-meta">
         {tries > 0 && (
@@ -1420,6 +1376,7 @@ function ModelFamily({
             <ModelRow
               key={row.line}
               row={row}
+              view={view}
               asKey
               archiveList={archiveList}
               enabled={enabled}
@@ -1436,6 +1393,7 @@ function ModelFamily({
 
 function ModelRow({
   row,
+  view,
   asKey = false,
   archiveList,
   enabled,
@@ -1444,6 +1402,8 @@ function ModelRow({
   actions,
 }: {
   row: Row;
+  /** By fingerprint: named by its provider, the model under it. */
+  view: View;
   /** One of a family's keys: named by its key, under the model. */
   asKey?: boolean;
   archiveList: boolean;
@@ -1455,14 +1415,18 @@ function ModelRow({
   const [history, setHistory] = useState(false);
   const status = rowStatus(row);
   const check = row.check;
-  const title = asKey ? `Key ${row.keyLabel}` : row.model;
+  const title = asKey
+    ? `Key ${row.keyLabel}`
+    : view === 'fingerprint'
+      ? row.providerName
+      : row.model;
   const sub = asKey
     ? row.keyLabel !== row.ref
       ? row.ref
       : ''
-    : row.keyCount > 1
-      ? `Key ${row.keyLabel}`
-      : '';
+    : [view === 'fingerprint' ? row.model : '', row.keyCount > 1 ? `Key ${row.keyLabel}` : '']
+        .filter(Boolean)
+        .join(' · ');
   const configuring = pending.has(`config:${row.line}`);
   const options = useMemo(() => {
     const known = new Set(references.map((option) => option.value));
@@ -1699,13 +1663,11 @@ function ModelRow({
           </button>
         </div>
       )}
-      {check?.error &&
-        (checkOutcome(check) === 'inconclusive' ||
-          (checkOutcome(check) === 'down' && !row.incident)) && (
-          <div className="model-note muted clamp" title={check.error}>
-            {check.error}
-          </div>
-        )}
+      {check?.error && checkOutcome(check) === 'inconclusive' && (
+        <div className="model-note muted clamp" title={check.error}>
+          {check.error}
+        </div>
+      )}
       {!row.judgeable && (
         <div className="model-note muted">
           {tr(
@@ -1830,13 +1792,7 @@ function CheckHistory({
                   <td>
                     <Badge
                       tone={
-                        outcome === 'pass'
-                          ? 'green'
-                          : outcome === 'mismatch'
-                            ? 'black'
-                            : outcome === 'down'
-                              ? 'red'
-                              : 'amber'
+                        outcome === 'pass' ? 'green' : outcome === 'mismatch' ? 'black' : 'amber'
                       }
                     >
                       {decisionLabel(check)}
@@ -2300,8 +2256,8 @@ function PolicyCard({
       <SetRow
         title={tr('连续不符', 'In a row')}
         hint={tr(
-          '最近连续这么多个检测过的时段都是指纹不符；中间通过一次就重新计数。默认 12 个，即复测整整一天都不符。',
-          'This many judged slots in a row ended on a mismatch; a pass starts the count again. 12 by default: a whole day of retests.',
+          '最近连续这么多个检测过的时段都是指纹不符（探针一直打不通也算不符）；中间通过一次就重新计数。默认 6 个，即连续 12 小时复测都不符。',
+          'This many judged slots in a row ended on a mismatch (probes that never get through count as one); a pass starts the count again. 6 by default: twelve hours of retests.',
         )}
       >
         <NumberField
@@ -2323,8 +2279,8 @@ function PolicyCard({
       <SetRow
         title={tr('按不符比例', 'By share')}
         hint={tr(
-          '7 天内有检测结论的时段里，不符的占比达到这个比例；检测过的时段太少时不算。用来处理通过和不符交替出现、连续计数一直被打断的线路。',
-          'Of the slots with a verdict in seven days, this share or more were mismatches; too few judged slots do not count. It catches lines that alternate, whose run keeps being broken.',
+          '7 天内有检测结论的时段里，不符的占比达到这个比例。有结论的时段要先占到 7 天全部时段的一定比例（默认 50%）才启用，数据太少时不算。用来处理通过和不符交替出现、连续计数一直被打断的线路。',
+          'Of the slots with a verdict in seven days, this share or more were mismatches. It switches on only once slots with a verdict cover a share of the whole week (50% by default). It catches lines that alternate, whose run keeps being broken.',
         )}
       >
         <NumberField
@@ -2336,12 +2292,12 @@ function PolicyCard({
           onSave={(share) => void save({ share: { share: share / 100 } })}
         />
         <NumberField
-          value={policy.share.minSlots}
-          min={1}
-          max={84}
-          suffix={tr('个时段起算', 'slots at least')}
+          value={Math.round(policy.share.coverage * 100)}
+          min={5}
+          max={100}
+          suffix={tr('% 时段有结论后启用', '% of slots judged first')}
           disabled={off || !policy.share.on}
-          onSave={(minSlots) => void save({ share: { minSlots } })}
+          onSave={(coverage) => void save({ share: { coverage: coverage / 100 } })}
         />
         <Toggle
           on={policy.share.on}

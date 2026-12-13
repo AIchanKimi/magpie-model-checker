@@ -461,11 +461,11 @@ describe('line monitor', () => {
     expect(history).toEqual(['unreachable', 'error', 'error']);
     const [incident] = monitor.snapshot().incidents;
     expect(incident.decision).toBe('unreachable');
-    expect(incident.reason).toContain('线路不可用');
-    expect(notifications.some((item) => item.startsWith('线路不可用，已隔离'))).toBe(true);
+    expect(incident.reason).toContain('探针一直打不通');
+    expect(notifications.some((item) => item.startsWith('探针一直打不通，已隔离'))).toBe(true);
     const model = (await monitor.overview()).providers[0].models[0];
-    expect(model.slots.at(-1)?.state).toBe('down');
-    expect(model.slots.at(-1)?.blocked).toBe(true);
+    // A line that never lets a probe through is a mismatch: black, as for evasion.
+    expect(model.slots.at(-1)?.state).toBe('mismatch');
   });
 
   test('a failed round, then Magpie resting the key, is unreachable at once', async () => {
@@ -494,11 +494,9 @@ describe('line monitor', () => {
     expect(history).toEqual(['unreachable', 'error']);
   });
 
-  test('Magpie resting a key alone is no verdict, and not retried in the slot', async () => {
+  test('a key Magpie rests is not probed: no verdict, and not retried in the slot', async () => {
     const providers = acme();
-    const { monitor, probes, truncateProbe, reply } = await fixture(providers);
-    truncateProbe();
-    reply(429);
+    const { monitor, probes } = await fixture(providers);
     providers[0].keyList![0].rest = {
       why: 'rate',
       status: 429,
@@ -507,42 +505,48 @@ describe('line monitor', () => {
     const check = await monitor.check('acme/K1/m1');
     expect(check.decision).toBe('resting');
     await Bun.sleep(200);
-    expect(probes()).toBe(1);
+    expect(probes()).toBe(0);
     expect(monitor.snapshot().incidents).toEqual([]);
   });
 
-  test('a probe failing while Magpie rests the key for credit is not counted', async () => {
+  test('a key resting for credit is not probed, and nothing is counted', async () => {
     const providers = acme();
-    const { monitor, probes, predict, logProbe } = await fixture(providers);
+    const { monitor, probes } = await fixture(providers);
     providers[0].keyList![0].rest = {
       why: 'credit',
       status: 402,
       until: new Date(Date.now() + HOUR).toISOString(),
       error: '余额不足',
     };
-    const fail = { status: 402, err: '余额不足', out: 0 };
-    logProbe(fail, fail, fail);
-    predict('m2');
     const check = await monitor.check('acme/K1/m1');
     expect(check.decision).toBe('no_credit');
     expect(check.error).toContain('余额不足');
     await Bun.sleep(200);
-    expect(probes()).toBe(1);
+    expect(probes()).toBe(0);
+    expect(monitor.checks({ line: 'acme/K1/m1' }).checks).toEqual([]);
     expect(monitor.snapshot().incidents).toEqual([]);
     const model = (await monitor.overview()).providers[0].models[0];
     expect(model.rest?.why).toBe('credit');
     expect(model.slots.at(-1)?.state).not.toBe('mismatch');
   });
 
-  test('a probe that passes while the key rests for credit still passes', async () => {
+  test('a rest on another model of the key, or one already over, does not stop the probe', async () => {
     const providers = acme();
-    const { monitor } = await fixture(providers);
+    const { monitor, probes } = await fixture(providers);
     providers[0].keyList![0].rest = {
       why: 'quota',
       status: 429,
       until: new Date(Date.now() + HOUR).toISOString(),
+      model: 'other',
     };
     expect((await monitor.check('acme/K1/m1')).ok).toBe(true);
+    providers[0].keyList![0].rest = {
+      why: 'quota',
+      status: 429,
+      until: new Date(Date.now() - 1000).toISOString(),
+    };
+    expect((await monitor.check('acme/K1/m1')).ok).toBe(true);
+    expect(probes()).toBe(2);
   });
 
   test('offline, nothing is probed and the check says so', async () => {
@@ -1092,6 +1096,22 @@ describe('line monitor schedule', () => {
     expect(triggers()).toEqual(['periodic', 'anomaly', 'periodic', 'periodic']);
   });
 
+  test('the scheduler leaves a key alone while Magpie rests it', async () => {
+    const clock = BASE + 10 * 60_000;
+    const providers = acme();
+    providers[0].keyList![0].rest = {
+      why: 'credit',
+      status: 402,
+      until: new Date(clock + HOUR).toISOString(),
+    };
+    const { monitor, probes } = await fixture(providers, { now: () => clock });
+    await monitor.configure('acme/K1/m1', { always: true });
+    await inner(monitor).tick();
+    await Bun.sleep(30);
+    expect(probes()).toBe(0);
+    expect(monitor.checks({ limit: 200 }).checks).toEqual([]);
+  });
+
   test('a watched line out of use once a slot; a quarantined one retested once a slot', async () => {
     let clock = BASE + 10 * 60_000;
     const { monitor, predict } = await fixture(acme(), { now: () => clock });
@@ -1323,9 +1343,7 @@ describe('uptime strip', () => {
       checks: 0,
       passed: 0,
       mismatched: 0,
-      unreachable: 0,
       quarantined: false,
-      blocked: false,
       anomalies: [],
     });
     const merged = mergeSlots([
@@ -1460,7 +1478,7 @@ describe('permanent policy', () => {
   });
   const only = (rule: 'streak' | 'share', count: number, share = 0.5) => ({
     streak: { on: rule === 'streak', count },
-    share: { on: rule === 'share', share, minSlots: count },
+    share: { on: rule === 'share', share, coverage: count / 84 },
   });
 
   test('a run of bad slots, each by its last verdict; a pass breaks it', () => {
@@ -1488,11 +1506,11 @@ describe('permanent policy', () => {
     expect(permanentReason([...three, verdict(6, true), verdict(8, true)], policy)).toBeNull();
   });
 
-  test('defaults: a day of retests in a row, or half of at least twelve slots', async () => {
+  test('defaults: six slots in a row, or half once half the week is judged', async () => {
     const { monitor } = await fixture(acme());
     expect(monitor.policy()).toEqual({
-      streak: { on: true, count: 12 },
-      share: { on: true, share: 0.5, minSlots: 12 },
+      streak: { on: true, count: 6 },
+      share: { on: true, share: 0.5, coverage: 0.5 },
     });
   });
 });
@@ -1542,6 +1560,9 @@ test('the policy counts unreachable slots as bad', () => {
     samples: 0,
     durationMs: 0,
   }));
-  const policy = { streak: { on: true, count: 3 }, share: { on: false, share: 0.5, minSlots: 12 } };
+  const policy = {
+    streak: { on: true, count: 3 },
+    share: { on: false, share: 0.5, coverage: 0.5 },
+  };
   expect(permanentReason(checks, policy)).toContain('连续 3 个');
 });

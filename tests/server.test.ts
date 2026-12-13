@@ -84,8 +84,8 @@ test('serves the overview and refuses line actions while monitoring is off', asy
   expect(state.bank.state).toBe('missing');
 
   expect(await (await api('policy')).json()).toEqual({
-    streak: { on: true, count: 12 },
-    share: { on: true, share: 0.5, minSlots: 12 },
+    streak: { on: true, count: 6 },
+    share: { on: true, share: 0.5, coverage: 0.5 },
   });
 
   const snapshot = await (await api('lines')).json();

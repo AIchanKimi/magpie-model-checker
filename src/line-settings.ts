@@ -10,13 +10,16 @@ import { join } from 'node:path';
 export interface Policy {
   /** Off for good after this many judged slots in a row were bad (a day of retests by default). */
   streak: { on: boolean; count: number };
-  /** Off for good when bad slots are this share of the judged ones, once there are `minSlots` judged. */
-  share: { on: boolean; share: number; minSlots: number };
+  /**
+   * Off for good when bad slots are this share of the judged ones, once the
+   * judged slots cover `coverage` of the seven days' slots.
+   */
+  share: { on: boolean; share: number; coverage: number };
 }
 
 export const DEFAULT_POLICY: Policy = {
-  streak: { on: true, count: 12 },
-  share: { on: true, share: 0.5, minSlots: 12 },
+  streak: { on: true, count: 6 },
+  share: { on: true, share: 0.5, coverage: 0.5 },
 };
 
 const clamp = (value: unknown, low: number, high: number, fallback: number) => {
@@ -37,7 +40,7 @@ export function cleanPolicy(raw: unknown, base: Policy = DEFAULT_POLICY): Policy
     share: {
       on: typeof input.share?.on === 'boolean' ? input.share.on : base.share.on,
       share: clamp(input.share?.share, 0.05, 1, base.share.share),
-      minSlots: Math.round(clamp(input.share?.minSlots, 1, 84, base.share.minSlots)),
+      coverage: clamp(input.share?.coverage, 0.05, 1, base.share.coverage),
     },
   };
 }

@@ -30,11 +30,11 @@ unchanged; this plugin adds the monitoring, quarantine and recovery around it.
   provider only when it is its only key. Original lists are saved and restored exactly.
 - Probes and retests are pinned to the checked key with `X-Magpie-Account`, so they never
   drift to another key.
-- A line whose probes all fail upstream through a slot is unreachable and quarantined too
-  (red on the strip). Magpie's rests (out of credit, quota, rate limit) show on the row;
-  a probe failing during a credit or quota rest is not counted.
-- Off for good: a line mismatched or unreachable in 12 checked slots in a row, or in half of its checked
-  slots over seven days, is no longer retested (adjustable, or off, in Settings).
+- A line whose probes never get through in a slot counts as a fingerprint mismatch
+  (suspected evasion): quarantined, black on the strip. Magpie's rests (out of credit,
+  quota, rate limit) show on the row; a key Magpie rests is not probed.
+- Off for good: a line mismatched in 6 checked slots in a row, or in half of its judged
+  slots once those cover half the week, is no longer retested (adjustable, or off, in Settings).
 - Offline, probes and retests wait and the span's failures count nowhere; back online,
   missed checks run at once.
 - A quarantined line is retested once a slot and restored when it passes; it can also be
@@ -46,7 +46,8 @@ unchanged; this plugin adds the monitoring, quarantine and recovery around it.
 
 - The home page lists provider → model → key: a model served by several keys folds them
   into one row with a combined strip and opens to one row per key. It can also group by
-  target fingerprint (fingerprint → provider → model → key).
+  target fingerprint: the same levels, the fingerprint outside and the provider second.
+  Multi-key models start folded; clicking the name opens them.
 - Every group and model has a seven-day status strip: availability bands (95% / 90%),
   fingerprint mismatch, no requests. Hovering a slot shows its figures.
 - Per model: pick one or more acceptable fingerprints, watch it always, choose quarantine
@@ -105,8 +106,8 @@ Five tabs sit at the top:
 - **By provider**: each provider is a collapsible group of its models; a model served by
   several keys is one row with a combined strip and folds open to a row per key;
 - **By target fingerprint**: lines grouped by the fingerprint they are judged against,
-  each group opening to its providers, each a card as on the provider tab (provider →
-  model → key, with the strip over that fingerprint's lines). Tier and date suffixes (`-max`,
+  laid out as the provider tab: fingerprint → provider (its model as the subtitle) → key,
+  the group strip over that fingerprint's lines. Multi-key rows start folded. Tier and date suffixes (`-max`,
   `-1017`, …) differ between vendors, so grouping by name would split one model; a line
   with several target fingerprints shows in each group;
 - **Archive**: see below;
@@ -308,18 +309,18 @@ sample (a truncated reply, say), it is treated as a fingerprint mismatch: quaran
 and notify, because that is the line evading fingerprint checks.
 
 **Unreachable**: when every probe request of every round in the slot reached the upstream
-and failed (three rounds), or a round failed that way and Magpie then rested the key and
-answered the next round itself, the line is judged unreachable: quarantined the same way,
-shown red rather than black, and counted by the off-for-good policy.
+and failed (three rounds), or a round failed that way and Magpie then rested the key, the
+line is judged `unreachable` and treated as a fingerprint mismatch (suspected evasion):
+quarantined, notified, black on the strip, and a bad slot for the off-for-good policy.
 
 **Magpie's rests**: the admin API says when Magpie rests a key (`keyList[].rest`: credit,
 quota, rate, auth, other, until when, the upstream's words). Rows show it as a badge
 (out of credit, quota used up, rate limited…), so a run of failures reads as money, not
-the line. Probes are still sent: one that passes passes. One that fails while Magpie rests
-the key for credit or quota is not counted (no verdict, not retried in the slot), since
-Magpie's call may be a window that refills. While Magpie rests a key it answers pinned
-requests itself (429) without sending them upstream; such a round is no verdict and not
-retried in the slot. Usage rows are counted as they are.
+the line. While Magpie rests a key it answers pinned requests itself (429) without
+sending them upstream, so no probe is sent: the scheduler skips the key, a check by hand
+says why, and nothing is recorded; checks resume once the rest is over. The exception is
+a round that just failed upstream and got the key rested: that line is unreachable at
+once. Usage rows are counted as they are.
 
 **Verdict**: only a `scored` prediction that is one of the line's fingerprints passes;
 `partial`, `unscorable`, `not_model`, a different prediction, and a 2xx reply with no
@@ -340,9 +341,9 @@ minute, then is restored or narrowed again by the verdict; a routing group may s
 real request to it meanwhile. A key that was already off is never taken over.
 
 **Off for good**: a quarantined line is retested once a slot. Each two-hour slot counts by
-its last conclusive check (probe errors do not count; unreachable does). When the line is mismatched or unreachable in 12
-checked slots in a row (a pass resets the run), or in 50% or more of its checked slots
-over seven days (once there are 12), it is off for good: the key stays off until turned
+its last conclusive check (probe errors do not count; unreachable counts as a mismatch). When the line is mismatched in 6
+checked slots in a row (a pass resets the run), or in 50% or more of its judged slots
+over seven days (once judged slots cover 50% of the week's 84), it is off for good: the key stays off until turned
 on by hand and is not retested. Lines that alternate are left to the share rule. Both rules can be switched and tuned in
 Settings. A line set to always watch is never off for good; turning always watch on, or
 releasing it by hand, retests it again.

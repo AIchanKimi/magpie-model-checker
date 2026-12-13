@@ -148,7 +148,7 @@ export function permanentReason(checks: LineCheck[], policy: Policy, now?: numbe
     const at = Date.parse(check.at);
     const start = slotStart(at);
     const seen = last.get(start);
-    if (!seen || at >= seen.at) last.set(start, { at, bad: outcome !== 'pass' });
+    if (!seen || at >= seen.at) last.set(start, { at, bad: outcome === 'mismatch' });
   }
   if (now !== undefined) last.set(now, { at: Number.POSITIVE_INFINITY, bad: true });
   const slots = [...last].sort((a, b) => a[0] - b[0]).map(([, slot]) => slot.bad);
@@ -156,13 +156,13 @@ export function permanentReason(checks: LineCheck[], policy: Policy, now?: numbe
   for (let index = slots.length - 1; index >= 0 && slots[index]; index--) streak++;
   const bad = slots.filter(Boolean).length;
   if (policy.streak.on && streak >= policy.streak.count)
-    return `连续 ${streak} 个检测过的时段指纹不符或不可用（上限 ${policy.streak.count}）`;
+    return `连续 ${streak} 个检测过的时段指纹不符（上限 ${policy.streak.count}）`;
   if (
     policy.share.on &&
-    slots.length >= policy.share.minSlots &&
+    slots.length >= Math.ceil(policy.share.coverage * SLOT_COUNT - 1e-9) &&
     bad / slots.length >= policy.share.share
   )
-    return `7 天内 ${slots.length} 个检测过的时段里 ${bad} 个不符或不可用（${Math.round((bad / slots.length) * 100)}%，上限 ${Math.round(policy.share.share * 100)}%）`;
+    return `7 天内 ${slots.length} 个检测过的时段里 ${bad} 个不符（${Math.round((bad / slots.length) * 100)}%，上限 ${Math.round(policy.share.share * 100)}%）`;
   return null;
 }
 
@@ -726,7 +726,7 @@ export class LineMonitor {
     const to = Date.parse(checks[pass].at);
     let stop = to - REFERENCE.lookbackMs;
     for (let index = pass - 1; index >= 0; index--)
-      if (['mismatch', 'down'].includes(checkOutcome(checks[index]))) {
+      if (checkOutcome(checks[index]) === 'mismatch') {
         stop = Math.max(stop, Date.parse(checks[index].at));
         break;
       }
@@ -923,6 +923,9 @@ export class LineMonitor {
       if (this.checking.has(line) || this.triggers.has(line)) continue;
       if (!this.judgeable(line)) continue;
       if (this.archived(line, catalog, now)) continue;
+      // Magpie refuses a pinned probe to a key it rests: none goes out until the rest lifts.
+      const parts = splitLine(line);
+      if (parts && restOf(catalog.providers, parts, now)) continue;
       const trigger = this.needs(line, now);
       if (trigger) this.enqueue(line, trigger);
     }
@@ -975,6 +978,16 @@ export class LineMonitor {
     };
   }
 
+  /** Whether a round of this need so far failed upstream on every probe request. */
+  private downBefore(line: string, attempt: number) {
+    const run: LineCheck[] = [];
+    for (const item of this.log.between(line, this.now() - MID_MS).reverse()) {
+      if (checkOutcome(item) !== 'inconclusive' || run.length >= attempt - 1) break;
+      run.push(item);
+    }
+    return run.some((item) => item.down);
+  }
+
   /** How many probes in a row have failed to reach a verdict lately: this need's attempts so far. */
   private misses(line: string, now: number) {
     let count = 0;
@@ -998,12 +1011,26 @@ export class LineMonitor {
       return this.log.latest(line) || this.plain(line, 'busy', '这条线路正在检测');
     // Offline the probe could only fail: it waits, and no attempt is spent.
     if (!this.network.online) return this.plain(line, 'offline', '本机离线，联网后再检测');
-    this.checking.add(line);
     const attempt = this.misses(line, this.now()) + 1;
+    // While Magpie rests the key, a probe would only get its own refusal:
+    // none is sent. After a round that failed upstream, the rest that
+    // followed it makes the line unreachable.
+    const restNow = restOf(await this.admin.providers().catch(() => null), parts, this.now());
+    let skipped = '';
+    if (restNow) {
+      const credit = restForCredit(restNow);
+      const until = new Date(restNow.until).toLocaleTimeString('zh-CN', { hour12: false });
+      const text = `Magpie 正让这把 Key ${credit ? (restNow.why === 'credit' ? '余额不足' : '额度用尽') : '暂停'}（${restNow.status}，到 ${until}），暂停期间不发探针${restNow.error ? `：${restNow.error}` : ''}`;
+      if (credit || !this.downBefore(line, attempt))
+        return this.plain(line, credit ? 'no_credit' : 'resting', text);
+      skipped = text;
+    }
+    this.checking.add(line);
     const incident = this.incidents.get(line);
     let probeSpan: { from: number; to: number } | undefined;
     let result: ProbeResult;
     try {
+      if (skipped) throw new Error(skipped);
       const detector = await this.detector();
       if (!detector) throw new Error('参考数据未加载，无法检测');
       const entry = await this.entryOf(parts, true);
@@ -1060,9 +1087,10 @@ export class LineMonitor {
       // answered itself for a resting key never went out.
       const rest = restOf(await this.admin.providers().catch(() => null), parts, this.now());
       const local =
-        !tries.length &&
-        Boolean(result.requests?.length) &&
-        result.requests!.every((item) => item.status === 429);
+        Boolean(skipped) ||
+        (!tries.length &&
+          Boolean(result.requests?.length) &&
+          result.requests!.every((item) => item.status === 429));
       if (rest && restForCredit(rest)) {
         decision = 'no_credit';
         error = `Magpie 标记这把 Key ${rest.why === 'credit' ? '余额不足' : '额度用尽'}（${rest.status}），本次不计：${error || rest.error || ''}`;
@@ -1143,10 +1171,12 @@ export class LineMonitor {
           await this.incidents.release(line);
           void this.notify('线路已恢复', `${this.lineName(line)} 复测通过，已恢复。`);
         }
-      } else if (outcome === 'mismatch' || outcome === 'down') {
+      } else if (outcome === 'mismatch') {
         if (!incident && this.settings.get(line).enforce === false)
           void this.notify(
-            outcome === 'down' ? '线路不可用（未隔离）' : '模型指纹不符（未隔离）',
+            check.decision === 'unreachable'
+              ? '探针一直打不通（未隔离）'
+              : '模型指纹不符（未隔离）',
             `${this.lineName(line)}：${this.reasonText(check)}`,
           );
         else await this.quarantine(line, check, incident);
@@ -1313,7 +1343,7 @@ export class LineMonitor {
       check.decision === 'swap'
         ? '回复自称其他模型，已隔离'
         : check.decision === 'unreachable'
-          ? '线路不可用，已隔离'
+          ? '探针一直打不通，已隔离'
           : '模型指纹警告',
       `${this.lineName(line)}：${reason}${incident.permanent ? '（已永久隔离）' : ''}`,
     );
@@ -1372,7 +1402,8 @@ export class LineMonitor {
     if (check.decision === 'unscorable')
       return '回复无法评分：3 个探针请求都正常返回，但没有一条回复能用于指纹判定，疑似规避检测';
     if (check.decision === 'not_model') return '回复序列不像任何参考模型';
-    if (check.decision === 'unreachable') return `线路不可用：${check.error || '探针请求全部失败'}`;
+    if (check.decision === 'unreachable')
+      return `探针一直打不通，按指纹不符处理（疑似规避检测）：${check.error || '探针请求全部失败'}`;
     return `指纹检测未通过：${check.decision}`;
   }
 
@@ -1484,18 +1515,14 @@ export class LineMonitor {
     return { ok: true, incident: released };
   }
 
-  /** Quarantine spans of a line, each marked when it was for being unreachable. */
-  private quarantineSpans(line: string, now: number): [number, number, boolean][] {
-    const spans: [number, number, boolean][] = [];
+  /** Quarantine spans of a line. */
+  private quarantineSpans(line: string, now: number): [number, number][] {
+    const spans: [number, number][] = [];
     const active = this.incidents.get(line);
-    if (active) spans.push([Date.parse(active.createdAt), now, active.decision === 'unreachable']);
+    if (active) spans.push([Date.parse(active.createdAt), now]);
     for (const incident of this.incidents.listRecent())
       if (incident.line === line && incident.restoredAt)
-        spans.push([
-          Date.parse(incident.createdAt),
-          Date.parse(incident.restoredAt),
-          incident.decision === 'unreachable',
-        ]);
+        spans.push([Date.parse(incident.createdAt), Date.parse(incident.restoredAt)]);
     return spans;
   }
 
@@ -1525,9 +1552,7 @@ export class LineMonitor {
         checks: inside.length,
         passed: inside.filter((check) => checkOutcome(check) === 'pass').length,
         mismatched: inside.filter((check) => checkOutcome(check) === 'mismatch').length,
-        unreachable: inside.filter((check) => checkOutcome(check) === 'down').length,
-        quarantined: spans.some(([start, stop, down]) => !down && start < to && stop > from),
-        blocked: spans.some(([start, stop, down]) => down && start < to && stop > from),
+        quarantined: spans.some(([start, stop]) => start < to && stop > from),
         anomalies: Object.values(record?.anomalies || {}).filter(
           (item): item is string => typeof item === 'string',
         ),
