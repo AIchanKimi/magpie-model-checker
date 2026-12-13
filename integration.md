@@ -141,8 +141,8 @@ These calls are used:
   read only, to notify when every member of a group is quarantined.
 
 The page's own API adds `GET /api/policy` and `POST /api/policy`
-(`{ slots: { on, count }, share: { on, share, minSlots } }`) for the off-for-good
-policy.
+(`{ streak: { on, count }, share: { on, share, minSlots } }`, defaults 12 / 0.5 / 12)
+for the off-for-good policy. Each slot counts by its last conclusive check.
 
 No usage call is made: the swap rules run on each row in the plugin, so a swap
 is caught as soon as its row is logged.

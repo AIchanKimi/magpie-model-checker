@@ -1187,6 +1187,55 @@ label.check small {
 .group-section + .model-row {
   border-top: 1px solid var(--line-2);
 }
+.family-toggle {
+  flex: 1 1 260px;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: -4px 0 -4px -21px;
+  padding: 4px 6px 4px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--fg);
+  text-align: left;
+}
+.family-toggle:hover {
+  background: var(--card-2);
+}
+.family-toggle strong {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.family-toggle small {
+  color: var(--muted);
+  font-size: 11px;
+}
+.model-family.open .family-toggle .chevron {
+  transform: rotate(90deg);
+}
+.model-family > .uptime {
+  margin-top: 8px;
+}
+.family-keys-summary {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+.family-keys {
+  margin: 10px 0 0;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.family-keys > .model-row {
+  padding-left: 14px;
+}
+.key-row .model-title strong {
+  font-size: 12.5px;
+}
 .service-dot i.warn {
   background: var(--amber);
 }

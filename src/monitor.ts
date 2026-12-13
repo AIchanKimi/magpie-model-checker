@@ -131,33 +131,36 @@ export function findEntry(keys: AccountEntry[], parts: Pick<LineParts, 'provider
 }
 
 /**
- * Why a quarantined line is off for good under the policy, or null: its
- * bad slots (a mismatch verdict in them) over the seven days of `checks`,
- * counted alone and as a share of its judged slots (any verdict). `now`
- * is the slot of the verdict being written, which counts as bad.
+ * Why a quarantined line is off for good under the policy, or null. Each
+ * two-hour slot of `checks` (seven days) counts by its last verdict: bad
+ * when it ended on a mismatch, judged when it had any verdict. The streak
+ * is the bad slots in a row up to the latest; a pass breaks it, and the
+ * share takes the lines that alternate. `now` is the slot of the verdict
+ * being written, a mismatch.
  */
 export function permanentReason(checks: LineCheck[], policy: Policy, now?: number) {
-  const bad = new Set<number>();
-  const judged = new Set<number>();
+  const last = new Map<number, { at: number; bad: boolean }>();
   for (const check of checks) {
     const outcome = checkOutcome(check);
     if (outcome === 'inconclusive') continue;
-    const start = slotStart(Date.parse(check.at));
-    judged.add(start);
-    if (outcome === 'mismatch') bad.add(start);
+    const at = Date.parse(check.at);
+    const start = slotStart(at);
+    const seen = last.get(start);
+    if (!seen || at >= seen.at) last.set(start, { at, bad: outcome === 'mismatch' });
   }
-  if (now !== undefined) {
-    bad.add(now);
-    judged.add(now);
-  }
-  if (policy.slots.on && bad.size >= policy.slots.count)
-    return `7 天内 ${bad.size} 个时段指纹不符（上限 ${policy.slots.count}）`;
+  if (now !== undefined) last.set(now, { at: Number.POSITIVE_INFINITY, bad: true });
+  const slots = [...last].sort((a, b) => a[0] - b[0]).map(([, slot]) => slot.bad);
+  let streak = 0;
+  for (let index = slots.length - 1; index >= 0 && slots[index]; index--) streak++;
+  const bad = slots.filter(Boolean).length;
+  if (policy.streak.on && streak >= policy.streak.count)
+    return `连续 ${streak} 个检测过的时段指纹不符（上限 ${policy.streak.count}）`;
   if (
     policy.share.on &&
-    judged.size >= policy.share.minSlots &&
-    bad.size / judged.size >= policy.share.share
+    slots.length >= policy.share.minSlots &&
+    bad / slots.length >= policy.share.share
   )
-    return `7 天内 ${judged.size} 个检测过的时段里 ${bad.size} 个不符（${Math.round((bad.size / judged.size) * 100)}%，上限 ${Math.round(policy.share.share * 100)}%）`;
+    return `7 天内 ${slots.length} 个检测过的时段里 ${bad} 个不符（${Math.round((bad / slots.length) * 100)}%，上限 ${Math.round(policy.share.share * 100)}%）`;
   return null;
 }
 

@@ -30,8 +30,8 @@ unchanged; this plugin adds the monitoring, quarantine and recovery around it.
   provider only when it is its only key. Original lists are saved and restored exactly.
 - Probes and retests are pinned to the checked key with `X-Magpie-Account`, so they never
   drift to another key.
-- Off for good: a line with too many mismatched slots in seven days, or too large a share
-  of them, is no longer retested (adjustable, or off, in Settings).
+- Off for good: a line mismatched in 12 checked slots in a row, or in half of its checked
+  slots over seven days, is no longer retested (adjustable, or off, in Settings).
 - Offline, probes and retests wait and the span's failures count nowhere; back online,
   missed checks run at once.
 - A quarantined line is retested once a slot and restored when it passes; it can also be
@@ -41,8 +41,9 @@ unchanged; this plugin adds the monitoring, quarantine and recovery around it.
 
 **Lines page**
 
-- The home page lists models by provider (by key, when there are several), or by target
-  fingerprint (fingerprint → provider → key).
+- The home page lists provider → model → key: a model served by several keys folds them
+  into one row with a combined strip and opens to one row per key. It can also group by
+  target fingerprint (fingerprint → provider → model → key).
 - Every group and model has a seven-day status strip: availability bands (95% / 90%),
   fingerprint mismatch, no requests. Hovering a slot shows its figures.
 - Per model: pick one or more acceptable fingerprints, watch it always, choose quarantine
@@ -98,10 +99,10 @@ given management access; create a new one.
 
 Five tabs sit at the top:
 
-- **By provider**: each provider is a collapsible group of its models, in a section per
-  key when it has several;
+- **By provider**: each provider is a collapsible group of its models; a model served by
+  several keys is one row with a combined strip and folds open to a row per key;
 - **By target fingerprint**: lines grouped by the fingerprint they are judged against,
-  each group opening to a section per provider and a row per key. Tier and date suffixes (`-max`,
+  each group opening to a section per provider, then model, then key. Tier and date suffixes (`-max`,
   `-1017`, …) differ between vendors, so grouping by name would split one model; a line
   with several target fingerprints shows in each group;
 - **Archive**: see below;
@@ -320,10 +321,11 @@ retest or **Release**. For a retest the model goes back on the key for about hal
 minute, then is restored or narrowed again by the verdict; a routing group may send a
 real request to it meanwhile. A key that was already off is never taken over.
 
-**Off for good**: a quarantined line is retested once a slot. When its mismatched
-two-hour slots in seven days reach a count (6 by default), or reach a share of its
-judged slots (50% by default, once there are 6), it is off for good: the key stays off
-until turned on by hand and is not retested. Both rules can be switched and tuned in
+**Off for good**: a quarantined line is retested once a slot. Each two-hour slot counts by
+its last conclusive check (probe errors do not count). When the line is mismatched in 12
+checked slots in a row (a pass resets the run), or in 50% or more of its checked slots
+over seven days (once there are 12), it is off for good: the key stays off until turned
+on by hand and is not retested. Lines that alternate are left to the share rule. Both rules can be switched and tuned in
 Settings. A line set to always watch is never off for good; turning always watch on, or
 releasing it by hand, retests it again.
 

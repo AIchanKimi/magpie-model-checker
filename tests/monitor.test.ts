@@ -443,11 +443,11 @@ describe('line monitor', () => {
 
   test('the policy puts a line off for good; always watch takes it back', async () => {
     const { monitor, calls, notifications, predict } = await fixture(acme());
-    await monitor.setPolicy({ slots: { on: true, count: 1 } });
+    await monitor.setPolicy({ streak: { on: true, count: 1 } });
     predict('m2');
     await monitor.check('acme/K1/m1');
     const [incident] = monitor.snapshot().incidents;
-    expect(incident.permanent?.reason).toContain('1 个时段');
+    expect(incident.permanent?.reason).toContain('连续 1 个');
     expect(incident.retryAt).toBe('');
     expect(notifications.some((item) => item.includes('永久隔离'))).toBe(true);
     expect(calls.some((call) => call.path.endsWith('/accountmodels'))).toBe(true);
@@ -459,7 +459,7 @@ describe('line monitor', () => {
 
   test('a line set to always watch is never off for good', async () => {
     const { monitor, predict } = await fixture(acme());
-    await monitor.setPolicy({ slots: { on: true, count: 1 } });
+    await monitor.setPolicy({ streak: { on: true, count: 1 } });
     await monitor.configure('acme/K1/m1', { always: true });
     predict('m2');
     await monitor.check('acme/K1/m1');
@@ -1341,25 +1341,42 @@ describe('permanent policy', () => {
     prediction: ok ? 'm1' : 'm2',
     expected: ['m1'],
   });
+  const only = (rule: 'streak' | 'share', count: number, share = 0.5) => ({
+    streak: { on: rule === 'streak', count },
+    share: { on: rule === 'share', share, minSlots: count },
+  });
 
-  test('counts bad slots, not checks, and leaves inconclusive ones out', () => {
-    const policy = { slots: { on: true, count: 3 }, share: { on: false, share: 0.5, minSlots: 6 } };
-    const checks = [
+  test('a run of bad slots, each by its last verdict; a pass breaks it', () => {
+    const policy = only('streak', 3);
+    const run = [
       verdict(0, false),
       verdict(0.5, false),
       verdict(2, false),
-      verdict(4, true, 'error'),
+      verdict(4, false, 'error'),
     ];
-    expect(permanentReason(checks, policy)).toBeNull();
-    expect(permanentReason(checks, policy, slotStart(BASE + 6 * HOUR))).toContain('3 个时段');
+    expect(permanentReason(run, policy)).toBeNull();
+    expect(permanentReason(run, policy, slotStart(BASE + 6 * HOUR))).toContain('连续 3 个');
+    const broken = [verdict(0, false), verdict(2, true), verdict(4, false)];
+    expect(permanentReason(broken, policy, slotStart(BASE + 6 * HOUR))).toBeNull();
+    // A slot that ended on a pass is a good slot.
+    const healed = [verdict(0, false), verdict(2, false), verdict(2.5, true), verdict(4, false)];
+    expect(permanentReason(healed, policy, slotStart(BASE + 6 * HOUR))).toBeNull();
   });
 
-  test('a share of judged slots once there are enough of them', () => {
-    const policy = { slots: { on: false, count: 6 }, share: { on: true, share: 0.5, minSlots: 4 } };
+  test('a share of judged slots, once there are enough, takes the lines that alternate', () => {
+    const policy = only('share', 4);
     const three = [verdict(0, false), verdict(2, true), verdict(4, false)];
     expect(permanentReason(three, policy)).toBeNull();
     expect(permanentReason([...three, verdict(6, true)], policy)).toContain('50%');
     expect(permanentReason([...three, verdict(6, true), verdict(8, true)], policy)).toBeNull();
+  });
+
+  test('defaults: a day of retests in a row, or half of at least twelve slots', async () => {
+    const { monitor } = await fixture(acme());
+    expect(monitor.policy()).toEqual({
+      streak: { on: true, count: 12 },
+      share: { on: true, share: 0.5, minSlots: 12 },
+    });
   });
 });
 

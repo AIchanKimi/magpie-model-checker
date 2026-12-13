@@ -10,7 +10,6 @@ import {
   CircleNotch,
   ClockCounterClockwise,
   Info,
-  Key,
   Moon,
   Monitor,
   Play,
@@ -23,6 +22,7 @@ import {
 import {
   checkOutcome,
   mergeSlots,
+  slotPercent,
   slotRate,
   unpackPageState,
   uptimeTone,
@@ -495,7 +495,13 @@ function metricsText(label: string, metrics: LineMetrics) {
     .join(' · ');
 }
 
-type Row = ModelView & { providerName: string; providerOff: boolean; providerArchived: boolean };
+type Row = ModelView & {
+  providerName: string;
+  providerOff: boolean;
+  providerArchived: boolean;
+  /** How many keys and accounts the provider has: a row names its key only when there are several. */
+  keyCount: number;
+};
 /** How the lines are grouped; the archive, the check log and the settings are tabs of their own. */
 type View = 'provider' | 'fingerprint';
 type Tab = View | 'archive' | 'history' | 'settings';
@@ -515,51 +521,39 @@ interface Group {
   rows: Row[];
 }
 
-const average = (values: (number | null)[]) => {
-  const known = values.filter((value): value is number => value !== null);
-  return known.length ? known.reduce((sum, value) => sum + value, 0) / known.length : null;
-};
-
-/**
- * The rows of an open card, in sections: by key in the provider view (when
- * the provider has more than one), by provider in the fingerprint view.
- */
+/** The rows of an open card: one section in the provider view, one per provider in the fingerprint view. */
 function sectionsOf(group: Group, view: View) {
-  const sections: { key: string; head: React.ReactNode | null; rows: Row[] }[] = [];
-  const by = (row: Row) => (view === 'provider' ? row.ref.toLowerCase() : row.provider);
+  if (view === 'provider')
+    return [{ key: group.key, head: null as React.ReactNode, rows: group.rows }];
+  const sections: { key: string; head: React.ReactNode; rows: Row[] }[] = [];
   for (const row of group.rows) {
-    const id = by(row);
-    let section = sections.find((item) => item.key === id);
-    if (!section) sections.push((section = { key: id, head: null, rows: [] }));
+    let section = sections.find((item) => item.key === row.provider);
+    if (!section)
+      sections.push(
+        (section = {
+          key: row.provider,
+          head: (
+            <>
+              <strong>{row.providerName}</strong>
+              {row.providerName !== row.provider && <small>{row.provider}</small>}
+            </>
+          ),
+          rows: [],
+        }),
+      );
     section.rows.push(row);
   }
-  if (view === 'provider' && sections.length < 2 && group.keys.length < 2) return sections;
-  for (const section of sections) {
-    const first = section.rows[0];
-    if (view === 'provider') {
-      const key = group.keys.find((item) => item.ref.toLowerCase() === section.key);
-      section.head = (
-        <>
-          <Key size={13} />
-          <strong>{first.keyLabel}</strong>
-          {first.keyLabel !== first.ref && <small>{first.ref}</small>}
-          {key && !key.on && !key.missing && (
-            <Badge tone="muted">{tr('Key 已关闭', 'Key off')}</Badge>
-          )}
-          {key?.missing && (
-            <Badge tone="muted">{tr('Magpie 中已不存在', 'Gone from Magpie')}</Badge>
-          )}
-        </>
-      );
-    } else
-      section.head = (
-        <>
-          <strong>{first.providerName}</strong>
-          {first.providerName !== first.provider && <small>{first.provider}</small>}
-        </>
-      );
-  }
   return sections;
+}
+
+/** A provider's model across its keys: one row when it goes through one key, a family to open when through several. */
+function familiesOf(rows: Row[]) {
+  const families = new Map<string, Row[]>();
+  for (const row of rows) {
+    const id = `${row.provider}\n${row.model}`;
+    families.set(id, [...(families.get(id) || []), row]);
+  }
+  return [...families.entries()].map(([key, members]) => ({ key, rows: members }));
 }
 
 function groupsOf(state: PageState, view: View, query: string, archived: boolean) {
@@ -576,6 +570,7 @@ function groupsOf(state: PageState, view: View, query: string, archived: boolean
       providerName: provider.name,
       providerOff: provider.off,
       providerArchived: provider.archived,
+      keyCount: provider.keys.length,
     })),
   );
   const picked = rows.filter((row) => Boolean(row.archived) === archived && matches(row));
@@ -601,6 +596,7 @@ function groupsOf(state: PageState, view: View, query: string, archived: boolean
               () => {
                 const provider = state.providers.find((item) => item.id === row.provider);
                 const single = provider && provider.keys.length === 1 ? provider.keys[0] : null;
+                const several = provider && provider.keys.length > 1 ? provider.keys.length : 0;
                 return {
                   ...blank(
                     `provider:${row.provider}`,
@@ -608,6 +604,7 @@ function groupsOf(state: PageState, view: View, query: string, archived: boolean
                     [
                       row.providerName !== row.provider ? row.provider : '',
                       single ? `Key ${single.label}` : '',
+                      several ? tr(`${several} 个 Key`, `${several} keys`) : '',
                     ]
                       .filter(Boolean)
                       .join(' · '),
@@ -643,14 +640,15 @@ function groupsOf(state: PageState, view: View, query: string, archived: boolean
   const list = [...groups.values()];
   for (const group of list)
     if (view !== 'provider' && !archived) {
-      group.uptime = average(group.rows.map((row) => row.uptime));
+      // As a provider's: each slot the worst line's, the figure over all their tries.
       group.slots = mergeSlots(group.rows.map((row) => row.slots));
-      // Fingerprint → provider → key.
+      group.uptime = slotPercent(group.slots);
+      // Fingerprint → provider → model → key.
       group.rows.sort(
         (a, b) =>
           a.providerName.localeCompare(b.providerName) ||
-          a.keyLabel.localeCompare(b.keyLabel) ||
-          a.model.localeCompare(b.model),
+          a.model.localeCompare(b.model) ||
+          a.keyLabel.localeCompare(b.keyLabel),
       );
     }
   const rank = (group: Group) =>
@@ -1176,8 +1174,8 @@ function GroupCard({
           <span className="group-count">
             {view === 'provider'
               ? tr(
-                  `${group.rows.length} 个模型`,
-                  `${group.rows.length} model${group.rows.length === 1 ? '' : 's'}`,
+                  `${familiesOf(group.rows).length} 个模型`,
+                  `${familiesOf(group.rows).length} model${familiesOf(group.rows).length === 1 ? '' : 's'}`,
                 )
               : tr(
                   `${new Set(group.rows.map((row) => row.provider)).size} 个 provider · ${group.rows.length} 条线路`,
@@ -1238,18 +1236,29 @@ function GroupCard({
           {sectionsOf(group, view).map((section) => (
             <React.Fragment key={section.key}>
               {section.head && <div className="group-section">{section.head}</div>}
-              {section.rows.map((row) => (
-                <ModelRow
-                  key={row.line}
-                  row={row}
-                  view={view}
-                  archiveList={archiveList}
-                  enabled={enabled}
-                  pending={pending}
-                  references={references}
-                  actions={actions}
-                />
-              ))}
+              {familiesOf(section.rows).map((family) =>
+                family.rows.length === 1 ? (
+                  <ModelRow
+                    key={family.key}
+                    row={family.rows[0]}
+                    archiveList={archiveList}
+                    enabled={enabled}
+                    pending={pending}
+                    references={references}
+                    actions={actions}
+                  />
+                ) : (
+                  <ModelFamily
+                    key={family.key}
+                    rows={family.rows}
+                    archiveList={archiveList}
+                    enabled={enabled}
+                    pending={pending}
+                    references={references}
+                    actions={actions}
+                  />
+                ),
+              )}
             </React.Fragment>
           ))}
         </div>
@@ -1258,9 +1267,113 @@ function GroupCard({
   );
 }
 
+/** A model a provider serves through several keys: their strips folded as a provider's, each key a row inside. */
+function ModelFamily({
+  rows,
+  archiveList,
+  enabled,
+  pending,
+  references,
+  actions,
+}: {
+  rows: Row[];
+  archiveList: boolean;
+  enabled: boolean;
+  pending: Set<string>;
+  references: { value: string; label: string }[];
+  actions: Actions;
+}) {
+  const first = rows[0];
+  const [open, setOpen] = useState(() => rows.some((row) => row.incident));
+  const slots = useMemo(() => mergeSlots(rows.map((row) => row.slots)), [rows]);
+  const quarantined = rows.filter((row) => row.incident).length;
+  const active = rows.some((row) => row.active);
+  const checkable = rows.filter(
+    (row) => row.judgeable && !unreachable(row.archived) && !row.checking && !row.queued,
+  );
+  const busy = rows.some((row) => row.checking || row.queued);
+  const tries = rows.reduce((sum, row) => sum + row.week.tries, 0);
+  const failed = rows.reduce((sum, row) => sum + row.week.failed, 0);
+  const id = `family:${first.provider}/${first.model}`;
+  return (
+    <div className={`model-row model-family ${open ? 'open' : ''}`}>
+      <div className="model-top">
+        <button
+          type="button"
+          className="family-toggle"
+          aria-expanded={open}
+          onClick={() => setOpen(!open)}
+        >
+          <CaretRight size={12} className="chevron" />
+          {active && <i className="live" aria-label={tr('在用', 'In use')} />}
+          <strong>{first.model}</strong>
+          <small>{tr(`${rows.length} 个 Key`, `${rows.length} keys`)}</small>
+          {busy && <CircleNotch size={12} className="spin" />}
+          {quarantined > 0 && (
+            <Badge tone="black">
+              {quarantined === rows.length
+                ? tr('全部已隔离', 'All quarantined')
+                : tr(`${quarantined} 个 Key 已隔离`, `${quarantined} quarantined`)}
+            </Badge>
+          )}
+        </button>
+        <div className="model-controls">
+          <button
+            type="button"
+            className="ctl"
+            title={checkable.length ? undefined : tr('没有可检测的 Key', 'No key can be checked')}
+            disabled={!enabled || !checkable.length || pending.has(`check:${id}`)}
+            onClick={() =>
+              actions.check(
+                checkable.map((row) => row.line),
+                id,
+              )
+            }
+          >
+            <Play size={11} />
+            {tr('检测全部 Key', 'Check every key')}
+          </button>
+        </div>
+      </div>
+      <div className="model-meta">
+        {tries > 0 && (
+          <span>
+            {tr(`近 7 天 · 请求 ${tries}`, `7 days · ${tries} tries`)}
+            {failed ? tr(` · 失败 ${failed}`, ` · ${failed} failed`) : ''}
+          </span>
+        )}
+        <span className="family-keys-summary">
+          {rows.map((row) => (
+            <span key={row.line}>
+              Key {row.keyLabel}：{rowStatus(row).label}
+            </span>
+          ))}
+        </span>
+      </div>
+      <Uptime value={slotPercent(slots)} slots={slots} />
+      {open && (
+        <div className="family-keys">
+          {rows.map((row) => (
+            <ModelRow
+              key={row.line}
+              row={row}
+              asKey
+              archiveList={archiveList}
+              enabled={enabled}
+              pending={pending}
+              references={references}
+              actions={actions}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ModelRow({
   row,
-  view,
+  asKey = false,
   archiveList,
   enabled,
   pending,
@@ -1268,7 +1381,8 @@ function ModelRow({
   actions,
 }: {
   row: Row;
-  view: View;
+  /** One of a family's keys: named by its key, under the model. */
+  asKey?: boolean;
   archiveList: boolean;
   enabled: boolean;
   pending: Set<string>;
@@ -1278,8 +1392,14 @@ function ModelRow({
   const [history, setHistory] = useState(false);
   const status = rowStatus(row);
   const check = row.check;
-  const title = row.model;
-  const sub = view === 'provider' ? '' : `Key ${row.keyLabel}`;
+  const title = asKey ? `Key ${row.keyLabel}` : row.model;
+  const sub = asKey
+    ? row.keyLabel !== row.ref
+      ? row.ref
+      : ''
+    : row.keyCount > 1
+      ? `Key ${row.keyLabel}`
+      : '';
   const configuring = pending.has(`config:${row.line}`);
   const options = useMemo(() => {
     const known = new Set(references.map((option) => option.value));
@@ -1298,7 +1418,7 @@ function ModelRow({
   );
   const reference = referenceText(row.reference);
   return (
-    <div className={`model-row ${row.incident ? 'quarantined' : ''}`}>
+    <div className={`model-row ${asKey ? 'key-row' : ''} ${row.incident ? 'quarantined' : ''}`}>
       <div className="model-top">
         <div className="model-title">
           {row.active && <i className="live" aria-label={tr('在用', 'In use')} />}
@@ -2096,39 +2216,39 @@ function PolicyCard({
         <h2>{tr('永久隔离', 'Off for good')}</h2>
         <p>
           {tr(
-            '隔离的线路每 2 小时复测一次。满足下面任一条件时改为永久隔离：这把 Key 的这个模型保持关闭，不再自动复测。按 7 天内的 2 小时时段计算。开了常态监测的线路不会永久隔离；对永久隔离的线路打开常态监测，或手动解除隔离，都会恢复复测。',
-            'A quarantined line is retested every two hours. Meeting either rule below turns it off for good: the model stays off this key and is not retested of its own accord. Rules count the two-hour slots of the last seven days. A line set to always watch is never off for good; turning always-watch on, or releasing it by hand, brings the retests back.',
+            '隔离的线路每 2 小时复测一次。满足下面任一条件时改为永久隔离：这把 Key 的这个模型保持关闭，不再自动复测。按 7 天内的 2 小时时段计算，每个时段看它最后一次检测结论。开了常态监测的线路不会永久隔离；对永久隔离的线路打开常态监测，或手动解除隔离，都会恢复复测。',
+            'A quarantined line is retested every two hours. Meeting either rule below turns it off for good: the model stays off this key and is not retested of its own accord. Rules read the two-hour slots of the last seven days, each by its last verdict. A line set to always watch is never off for good; turning always-watch on, or releasing it by hand, brings the retests back.',
           )}
         </p>
       </header>
       <SetRow
-        title={tr('按不符时段数', 'By bad slots')}
+        title={tr('连续不符', 'In a row')}
         hint={tr(
-          '7 天内累计这么多个时段的检测结果是指纹不符。',
-          'This many slots in seven days had a mismatch verdict.',
+          '最近连续这么多个检测过的时段都是指纹不符；中间通过一次就重新计数。默认 12 个，即复测整整一天都不符。',
+          'This many judged slots in a row ended on a mismatch; a pass starts the count again. 12 by default: a whole day of retests.',
         )}
       >
         <NumberField
-          value={policy.slots.count}
+          value={policy.streak.count}
           min={1}
           max={84}
           suffix={tr('个时段', 'slots')}
-          disabled={off || !policy.slots.on}
-          onSave={(count) => void save({ slots: { count } })}
+          disabled={off || !policy.streak.on}
+          onSave={(count) => void save({ streak: { count } })}
         />
         <Toggle
-          on={policy.slots.on}
+          on={policy.streak.on}
           label={tr('启用', 'On')}
-          hint={tr('按不符时段数永久隔离', 'Off for good by bad slots')}
+          hint={tr('按连续不符永久隔离', 'Off for good by a run of mismatches')}
           disabled={off}
-          onChange={(on) => void save({ slots: { on } })}
+          onChange={(on) => void save({ streak: { on } })}
         />
       </SetRow>
       <SetRow
         title={tr('按不符比例', 'By share')}
         hint={tr(
-          '7 天内有检测结论的时段里，不符的占比达到这个比例；检测过的时段太少时不算。',
-          'Of the slots with a verdict in seven days, this share or more were mismatches; too few judged slots do not count.',
+          '7 天内有检测结论的时段里，不符的占比达到这个比例；检测过的时段太少时不算。用来处理通过和不符交替出现、连续计数一直被打断的线路。',
+          'Of the slots with a verdict in seven days, this share or more were mismatches; too few judged slots do not count. It catches lines that alternate, whose run keeps being broken.',
         )}
       >
         <NumberField

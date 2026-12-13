@@ -84,8 +84,8 @@ test('serves the overview and refuses line actions while monitoring is off', asy
   expect(state.bank.state).toBe('missing');
 
   expect(await (await api('policy')).json()).toEqual({
-    slots: { on: true, count: 6 },
-    share: { on: true, share: 0.5, minSlots: 6 },
+    streak: { on: true, count: 12 },
+    share: { on: true, share: 0.5, minSlots: 12 },
   });
 
   const snapshot = await (await api('lines')).json();
@@ -97,7 +97,7 @@ test('serves the overview and refuses line actions while monitoring is off', asy
     ['lines/check', { lines: ['acme/K1/m1'] }],
     ['lines/config', { line: 'acme/K1/m1', always: true }],
     ['providers/config', { id: 'acme', archived: true }],
-    ['policy', { slots: { on: false } }],
+    ['policy', { streak: { on: false } }],
   ] as const) {
     const response = await api(path, { method: 'POST', body: JSON.stringify(body) });
     expect(response.status).toBe(409);

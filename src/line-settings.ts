@@ -3,20 +3,20 @@ import { join } from 'node:path';
 
 /**
  * When a quarantined line stops being retested and stays off for good.
- * Both rules count two-hour slots of the last seven days: a bad slot is one
- * with a mismatch verdict, a judged slot one with any verdict. A line set
- * to always watch is never off for good.
+ * Both rules read two-hour slots of the last seven days, each by its last
+ * verdict: a bad slot ended on a mismatch, a judged one on any verdict. A
+ * line set to always watch is never off for good.
  */
 export interface Policy {
-  /** Off for good after this many bad slots. */
-  slots: { on: boolean; count: number };
+  /** Off for good after this many judged slots in a row were bad (a day of retests by default). */
+  streak: { on: boolean; count: number };
   /** Off for good when bad slots are this share of the judged ones, once there are `minSlots` judged. */
   share: { on: boolean; share: number; minSlots: number };
 }
 
 export const DEFAULT_POLICY: Policy = {
-  slots: { on: true, count: 6 },
-  share: { on: true, share: 0.5, minSlots: 6 },
+  streak: { on: true, count: 12 },
+  share: { on: true, share: 0.5, minSlots: 12 },
 };
 
 const clamp = (value: unknown, low: number, high: number, fallback: number) => {
@@ -26,13 +26,13 @@ const clamp = (value: unknown, low: number, high: number, fallback: number) => {
 
 export function cleanPolicy(raw: unknown, base: Policy = DEFAULT_POLICY): Policy {
   const input = (raw && typeof raw === 'object' ? raw : {}) as {
-    slots?: Partial<Policy['slots']>;
+    streak?: Partial<Policy['streak']>;
     share?: Partial<Policy['share']>;
   };
   return {
-    slots: {
-      on: typeof input.slots?.on === 'boolean' ? input.slots.on : base.slots.on,
-      count: Math.round(clamp(input.slots?.count, 1, 84, base.slots.count)),
+    streak: {
+      on: typeof input.streak?.on === 'boolean' ? input.streak.on : base.streak.on,
+      count: Math.round(clamp(input.streak?.count, 1, 84, base.streak.count)),
     },
     share: {
       on: typeof input.share?.on === 'boolean' ? input.share.on : base.share.on,
@@ -149,7 +149,7 @@ export class LineSettings {
     const input = (patch && typeof patch === 'object' ? patch : {}) as Partial<Policy>;
     this.rules = cleanPolicy(
       {
-        slots: { ...this.rules.slots, ...(input.slots || {}) },
+        streak: { ...this.rules.streak, ...(input.streak || {}) },
         share: { ...this.rules.share, ...(input.share || {}) },
       },
       this.rules,
