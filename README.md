@@ -392,5 +392,6 @@ data files and shared listeners.
 - [Ikaleio/lm-detector](https://github.com/Ikaleio/lm-detector): the numeric fingerprint method and reference bank.
 - [mu-zi-lee/magpie-intelligence-check](https://github.com/mu-zi-lee/magpie-intelligence-check): ideas for line monitoring.
 - [yetone/magpie](https://github.com/yetone/magpie): the gateway and plugin system.
+- [Phosphor Icons](https://phosphoricons.com) (MIT): the plugin icon `ph:fingerprint` and the page icons.
 
 MIT licensed. Third-party notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -301,5 +301,6 @@ bun start
 - [Ikaleio/lm-detector](https://github.com/Ikaleio/lm-detector)：数字指纹方法与参考库。
 - [mu-zi-lee/magpie-intelligence-check](https://github.com/mu-zi-lee/magpie-intelligence-check)：线路监测思路参考。
 - [yetone/magpie](https://github.com/yetone/magpie)：网关与插件系统。
+- [Phosphor Icons](https://phosphoricons.com)（MIT）：插件图标 `ph:fingerprint` 与页面图标。
 
 采用 MIT 许可证。第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
