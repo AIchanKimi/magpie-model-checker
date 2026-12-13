@@ -150,6 +150,25 @@ describe('fingerprint verdict', () => {
     expect(result.expected).toEqual(['m1']);
     expect(result.probability).toBe(0.62);
     expect(result.candidates?.map((item) => item.model)).toEqual(['m1', 'm1-1017', 'm2']);
+    // The runner-up is a different model: the low probability still means a retry.
+    expect(result.settled).toBe(false);
+  });
+
+  test('a close call between two accepted models is settled', async () => {
+    const { transport } = gateway();
+    const result = await fingerprint(
+      detector(),
+      transport,
+      {
+        provider: 'acme',
+        model: 'm1',
+        api: 'chat_completions',
+        expected: ['m1', 'm1-1017'],
+      },
+      AbortSignal.timeout(5000),
+    );
+    expect(result.ok).toBe(true);
+    expect(result.settled).toBe(true);
   });
 
   test('a tier-suffixed line is judged against the model it claims', async () => {
@@ -218,5 +237,68 @@ describe('fingerprint verdict', () => {
     );
     expect(result.ok).toBe(false);
     expect(result.prediction).toBe('m2');
+  });
+
+  test('a 2xx reply that cannot be scored is a fingerprint failure', async () => {
+    const { transport } = gateway();
+    const truncated = detector();
+    (truncated as any).detect = async (config: any) => {
+      const reply = await fetch(`${config.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${config.apiKey}` },
+        body: '{}',
+      });
+      await reply.text();
+      return {
+        error: 'No valid samples. This round cannot be scored.',
+        samples: [{ state: 'truncated', count: 140, expected_count: 153 }],
+      };
+    };
+    const result = await fingerprint(
+      truncated,
+      transport,
+      { provider: 'acme', model: 'm1', api: 'chat_completions' },
+      AbortSignal.timeout(5000),
+    );
+    expect(result.decision).toBe('unscorable');
+    expect(result.ok).toBe(false);
+    expect(result.requests?.[0].status).toBe(200);
+    expect(result.sampleStates).toEqual([{ state: 'truncated', count: 140, expected: 153 }]);
+    expect(result.error).toContain('疑似规避检测');
+  });
+
+  test('a gateway that never answered is a transport error, not a verdict', async () => {
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: async (req) => {
+        await req.body?.cancel();
+        return new Response('bad gateway', { status: 502 });
+      },
+    });
+    cleanups.push(() => server.stop(true));
+    const transport = new ProbeTransport({
+      url: `http://127.0.0.1:${server.port}`,
+      key: 'gw-key',
+    });
+    cleanups.push(() => transport.stop());
+    const failed = detector();
+    (failed as any).detect = async (config: any) => {
+      const reply = await fetch(`${config.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${config.apiKey}` },
+        body: '{}',
+      });
+      await reply.text();
+      return { error: 'probe answered 502', samples: [] };
+    };
+    const result = await fingerprint(
+      failed,
+      transport,
+      { provider: 'acme', model: 'm1', api: 'chat_completions' },
+      AbortSignal.timeout(5000),
+    );
+    expect(result.decision).toBe('error');
+    expect(result.requests?.[0].status).toBe(502);
   });
 });

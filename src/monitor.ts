@@ -855,6 +855,7 @@ export class LineMonitor {
     // An unsure verdict is retried at once; the last attempt of the slot stands.
     if (
       decision === 'scored' &&
+      !result.settled &&
       typeof result.probability === 'number' &&
       result.probability < MIN_PROBABILITY &&
       attempt < ATTEMPTS_PER_SLOT
@@ -875,6 +876,8 @@ export class LineMonitor {
       trigger,
       ...(result.probability !== undefined ? { probability: result.probability } : {}),
       ...(result.candidates?.length ? { candidates: result.candidates } : {}),
+      ...(result.requests?.length ? { requests: result.requests } : {}),
+      ...(result.sampleStates?.length ? { sampleStates: result.sampleStates } : {}),
       ...(error ? { error } : {}),
     };
     const outcome = checkOutcome(check);
@@ -1026,7 +1029,8 @@ export class LineMonitor {
     if (check.decision === 'scored')
       return `指纹指向 ${check.prediction || '未知模型'}，不是 ${against || '期望的模型'}`;
     if (check.decision === 'partial') return '样本不完整，无法确认是期望的模型';
-    if (check.decision === 'unscorable') return '回复不含可评分的数字序列';
+    if (check.decision === 'unscorable')
+      return '回复无法评分：上游答了 2xx，但没有一条回复能用于指纹判定，疑似规避检测';
     if (check.decision === 'not_model') return '回复序列不像任何参考模型';
     return `指纹检测未通过：${check.decision}`;
   }
@@ -1400,19 +1404,15 @@ export class LineMonitor {
           .map(([line, picked]) => this.modelView(line, picked, reasons.get(line) ?? null, now))
           .sort((a, b) => rank(a) - rank(b) || a.model.localeCompare(b.model));
         const counted = scope === 'archive' ? models : models.filter((model) => !model.archived);
-        const percents = counted
-          .map((model) => model.uptime)
-          .filter((value): value is number => value !== null);
+        const slots = mergeSlots(counted.map((model) => model.slots));
         return {
           id,
           name: item.info?.name || id,
           off: Boolean(item.info?.off),
           missing: Boolean(listed && !item.info),
           archived: Boolean(this.settings.provider(id).archived),
-          uptime: percents.length
-            ? percents.reduce((sum, value) => sum + value, 0) / percents.length
-            : null,
-          slots: mergeSlots(counted.map((model) => model.slots)),
+          uptime: slotPercent(slots),
+          slots,
           models,
         };
       })

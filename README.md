@@ -35,7 +35,7 @@ unchanged; this plugin adds the monitoring, quarantine and recovery around it.
 **Lines page**
 
 - The home page lists models by provider, or grouped by claimed model or by fingerprint.
-- Every group and model has a seven-day status strip: normal, metric shift, API errors,
+- Every group and model has a seven-day status strip: availability bands (99.9% / 99%),
   fingerprint mismatch, no requests. Hovering a slot shows its figures.
 - Per model: pick one or more acceptable fingerprints, watch it always, choose quarantine
   or notify-only, and check it on the spot.
@@ -59,7 +59,7 @@ Monitoring stays off until configured. Quarantine writes go through
 `/v1/magpie/admin/`, so it needs a gateway key with the management API on. Without
 one the page shows no lines, only a first-run guide:
 
-1. In Magpie, click **Gateway** on the left and switch sharing from **This computer**
+1. In Magpie, click **Gateway** on the left and switch **Share on local network** from **This computer**
    to **Local network**.
 2. Click **Add gateway key** and name it (for example model-checker). The default
    sharing key cannot get the management API.
@@ -123,7 +123,10 @@ Check records are a table: time, line, trigger (anomaly / periodic / retest / ma
 settings), result, detected model with probability and runner-up, target fingerprint,
 samples and duration, note. Twenty to a page with numbered pages; past page 1 the list is
 pinned where page 1 was left, so new checks do not shift it, and the footer says how many
-are newer, with a link back to page 1.
+are newer, with a link back to page 1. Click a row to expand that round's requests:
+HTTP status, stop reason (a `max_tokens` cut, say), each reply's state and number
+progress, candidate models and the full error. Checks from older versions kept no
+request detail.
 
 **Check all** on a group header queues every line in it that can be judged.
 
@@ -161,17 +164,20 @@ lines not archived, **Archive** the archived ones, and **Checks** the header alo
 The strip covers seven days in two-hour slots aligned to even Shanghai hours; the
 rightmost is the current slot. A slot shows its worst case:
 
-| Color  | Meaning                                                                            |
-| ------ | ---------------------------------------------------------------------------------- |
-| Black  | Fingerprint mismatch, or quarantined during the slot                               |
-| Red    | API errors: at least 3 failures and half of the requests or more (probes included) |
-| Yellow | Metric shift: an anomaly recorded in the slot, or at least 2 failures and 10%      |
-| Green  | Requests or a passing check, none of the above                                     |
-| Gray   | No requests                                                                        |
+| Color  | Meaning                                              |
+| ------ | ---------------------------------------------------- |
+| Black  | Fingerprint mismatch, or quarantined during the slot |
+| Red    | Availability below 99%                               |
+| Yellow | Availability 99%–99.9%                               |
+| Green  | Availability 99.9% or better                         |
+| Gray   | No requests                                          |
 
-The percentage is the share of green and yellow among slots with data. A group's
-strip takes the worst line per slot and sums the counts. Hovering a slot shows its
-span, requests and failures, probe requests, TTFT/speed/cache, checks and results,
+Availability is weighted by tries: successful tries over all tries, probe tries
+included. Each anomaly (swap, cache, speed, TTFT) counts as one failed try. The
+percentage on the right is the seven-day availability and uses the same red/yellow/
+green bands. A group's strip takes the worst line per slot, sums the counts and
+weights its percentage the same way. Hovering a slot shows its span, availability,
+requests and failures, probe requests, TTFT/speed/cache, checks and results,
 anomalies and quarantine.
 
 ## Metrics
@@ -272,15 +278,19 @@ used again after a pause is checked at once); a round is three requests, about 6
 output tokens and 20–37 seconds.
 
 Every anomaly (swap, cache, speed, TTFT) is noted in the current two-hour slot and
-shows yellow on the strip.
+counts as one failed try in that slot's availability.
 
-A round is three sampled requests. A probe error, a routing mismatch or a top
-probability under 60% is no verdict and is retried at once, up to three rounds; after
-that it is recorded and waits for the next cycle. Probe requests count in the strip, so
-repeated failures turn the slot red.
+A round is three sampled requests. A request that did not succeed (network error,
+timeout, 4xx/5xx), a routing mismatch or a top probability under 60% is no verdict and
+is retried at once, up to three rounds; after that it is recorded and waits for the
+next cycle. Probe requests count in the strip, so failures lower the slot's
+availability. When all three requests answered 2xx but none produced a scoreable
+sample (a truncated reply, say), it is treated as a fingerprint mismatch: quarantine
+and notify, because that is the line evading fingerprint checks.
 
 **Verdict**: only a `scored` prediction that is one of the line's fingerprints passes;
-`partial`, `unscorable`, `not_model` and a different prediction fail. Names compare
+`partial`, `unscorable`, `not_model`, a different prediction, and a 2xx reply with no
+scoreable sample all fail. Names compare
 exactly after punctuation is normalized (`claude-opus-5.5` equals `claude-opus-5-5`, but
 `deepseek-v4.1-flash` does not equal `deepseek-v4.1-flash-1017`). When the prediction is
 another version of the same model, the page suggests adding it to the fingerprints but

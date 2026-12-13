@@ -11,6 +11,7 @@ import {
   mergeSlots,
   packSlots,
   slotPercent,
+  slotState,
   unpackSlots,
   type UptimeSlot,
 } from '../src/monitor-types';
@@ -77,19 +78,48 @@ async function fixture(
             },
           ],
         });
+      if (url.pathname === '/v1/chat/completions')
+        return new Response('{"stop_reason":"max_tokens"}', {
+          headers: {
+            'content-type': 'application/json',
+            'x-magpie-provider': 'acme',
+            'x-magpie-model': 'acme/m1',
+          },
+        });
       return new Response('not found', { status: 404 });
     },
   });
   cleanups.push(() => server.stop(true));
   let prediction = 'm1';
   let probability: number | null = 0.9;
+  let ranked: { model: string; score: number; probability: number }[] | null = null;
   let fails = false;
+  let truncated = false;
   let probes = 0;
   const detector = {
     builtAt: 'test',
-    detect: async () => {
+    detect: async (config: any) => {
       probes++;
       if (fails) throw new Error('network down');
+      if (truncated) {
+        await Promise.all(
+          [1, 2, 3].map((index) =>
+            fetch(`${config.baseUrl}/chat/completions`, {
+              method: 'POST',
+              headers: { authorization: `Bearer ${config.apiKey}` },
+              body: '{}',
+            }).then((reply) => reply.text()),
+          ),
+        );
+        return {
+          error: 'No valid samples. This round cannot be scored.',
+          samples: [
+            { state: 'truncated', count: 140, expected_count: 153 },
+            { state: 'truncated', count: 141, expected_count: 153 },
+            { state: 'truncated', count: 139, expected_count: 153 },
+          ],
+        };
+      }
       return {
         analysis: {
           decision: 'scored',
@@ -98,6 +128,7 @@ async function fixture(
           probability,
           family_prediction: 'f',
           family_prediction_name: 'F',
+          ...(ranked ? { results: ranked } : {}),
         },
         samples: [{ state: 'complete' }, { state: 'complete' }, { state: 'complete' }],
       };
@@ -131,8 +162,14 @@ async function fixture(
       prediction = next;
       probability = chance;
     },
+    rank: (models: [string, number][]) => {
+      ranked = models.map(([model, chance]) => ({ model, score: chance, probability: chance }));
+    },
     breakProbe: (broken = true) => {
       fails = broken;
+    },
+    truncateProbe: (value = true) => {
+      truncated = value;
     },
     swap: (count: number) => {
       swapped = count;
@@ -189,6 +226,20 @@ describe('line monitor', () => {
     const restore = calls.filter((call) => call.path.endsWith('/accountmodels')).at(-1);
     expect(restore?.body).toEqual({ id: 'acme', account: 'K1', allow: [], offered: ['m1', 'm2'] });
     expect(monitor.snapshot().incidents.length).toBe(0);
+  });
+
+  test('a line that answers 2xx but cannot be scored is quarantined as a mismatch', async () => {
+    const { monitor, calls, notifications, truncateProbe } = await fixture(acme());
+    truncateProbe();
+    const check = await monitor.check('acme/m1');
+    expect(check.decision).toBe('unscorable');
+    expect(check.ok).toBe(false);
+    expect(check.requests?.map((request) => request.status)).toEqual([200, 200, 200]);
+    expect(check.sampleStates?.every((sample) => sample.state === 'truncated')).toBe(true);
+    expect(monitor.snapshot().incidents.length).toBe(1);
+    expect(calls.some((call) => call.path.endsWith('/accountmodels'))).toBe(true);
+    expect(notifications[0]).toContain('模型指纹警告');
+    expect(notifications[0]).toContain('疑似规避检测');
   });
 
   test("tells the probe's own usage rows apart, by its time and then by its key", async () => {
@@ -852,7 +903,7 @@ describe('uptime strip', () => {
   const at = (hours: number) => BASE + hours * HOUR;
   const iso = (hours: number) => new Date(at(hours)).toISOString();
 
-  test('black for a mismatch or quarantine, red for failures, yellow for anomalies, gray without data', async () => {
+  test('black for a mismatch or quarantine, red/yellow by availability, gray without data', async () => {
     const now = at(13);
     const incident = {
       id: 'i1',
@@ -912,17 +963,17 @@ describe('uptime strip', () => {
     expect([0, 2, 4, 6, 8, 10, 12, -2].map(state)).toEqual([
       'up',
       'down',
-      'degraded',
+      'down',
       'mismatch',
       'mismatch',
-      'degraded',
+      'down',
       'none',
       'none',
     ]);
     const red = slots.find((slot) => slot.from === iso(2))!;
     expect([red.tries, red.failed]).toEqual([4, 3]);
     expect(slots.find((slot) => slot.from === iso(10))?.anomalies).toEqual(['slow']);
-    expect(slotPercent(slots)).toBeCloseTo(3 / 6);
+    expect(slotPercent(slots)).toBeCloseTo(21 / 29);
     // On the wire an empty slot is its span alone, and comes back whole.
     const packed = packSlots(slots);
     expect(packed.filter((slot) => typeof slot === 'string').length).toBe(
@@ -990,4 +1041,74 @@ test('the first-run guide shows while Magpie refuses the admin key', async () =>
   const view = await refused.overview('main');
   expect(view.setup).toBe('rejected');
   expect(view.providersError).toContain('HTTP 403');
+});
+
+test('a close call between accepted fingerprints passes without a retry', async () => {
+  const { monitor, predict, rank, probes } = await fixture(acme(), {}, async (dir) => {
+    await mkdir(join(dir, 'monitor'), { recursive: true });
+    await writeFile(
+      join(dir, 'monitor', 'settings.json'),
+      JSON.stringify({
+        version: 1,
+        lines: { 'acme/m1': { expected: ['m1', 'm1-1017'], since: '2026-12-01T00:00:00.000Z' } },
+      }),
+    );
+  });
+  predict('m1', 0.54);
+  rank([
+    ['m1', 0.54],
+    ['m1-1017', 0.45],
+  ]);
+  const check = await monitor.check('acme/m1');
+  expect(check.decision).toBe('scored');
+  expect(check.ok).toBe(true);
+  expect(probes()).toBe(1);
+  expect(monitor.snapshot().incidents).toEqual([]);
+});
+
+const slot = (
+  tries: number,
+  failed: number,
+  anomalies: string[] = [],
+  ownTries = 0,
+  ownFailed = 0,
+) => ({
+  tries,
+  failed,
+  canceled: 0,
+  ownTries,
+  ownFailed,
+  ttft: null,
+  speed: null,
+  hitRate: null,
+  checks: 0,
+  passed: 0,
+  mismatched: 0,
+  quarantined: false,
+  anomalies,
+});
+
+test('cloud bands: 99.9% is green, 99% is yellow, below 99% is red', () => {
+  expect(slotState(slot(1000, 1))).toBe('up');
+  expect(slotState(slot(1000, 2))).toBe('degraded');
+  expect(slotState(slot(100, 1))).toBe('degraded');
+  expect(slotState(slot(100, 2))).toBe('down');
+});
+
+test('an anomaly counts as one failed try in the slot', () => {
+  expect(slotState(slot(100, 0, ['slow']))).toBe('degraded');
+  expect(slotState(slot(50, 0, ['slow']))).toBe('down');
+});
+
+test('probe tries count with the line’s other requests', () => {
+  expect(slotState(slot(100, 0, [], 3, 0))).toBe('up');
+  expect(slotState(slot(100, 0, [], 3, 1))).toBe('degraded');
+});
+
+test('a slot whose only try failed is red', () => {
+  expect(slotState(slot(1, 1))).toBe('down');
+});
+
+test('3 failures in a busy two-hour slot fall under 99% and turn it red', () => {
+  expect(slotState(slot(175, 3))).toBe('down');
 });

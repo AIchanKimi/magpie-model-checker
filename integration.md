@@ -149,7 +149,10 @@ survive. Both headers are compared with the claimed line. If they are absent the
 route check is skipped, and the fingerprint verdict alone decides. The
 fingerprint verdict is the only enforcement trigger; anomalies only schedule a
 check. A probe error, a routing mismatch or a top probability under 60% is no
-verdict and is retried at once, up to three rounds per two-hour slot.
+verdict and is retried at once, up to three rounds per two-hour slot. A round
+whose requests all answered 2xx but produced no scoreable sample is the
+exception: the line answered, but unusably, so it is a fingerprint mismatch
+(quarantine and notify).
 
 Magpie's provider page shows the models the user ticked. Per-account allow
 lists written through `provider/accountmodels` are not shown there, so a model

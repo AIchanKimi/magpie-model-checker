@@ -23,7 +23,9 @@ import {
 import {
   checkOutcome,
   mergeSlots,
+  slotRate,
   unpackPageState,
+  uptimeTone,
   type CheckPage,
   type CheckTrigger,
   type ArchiveReason,
@@ -201,9 +203,9 @@ const slotLabel = (state: SlotState) =>
   state === 'up'
     ? tr('正常', 'Up')
     : state === 'degraded'
-      ? tr('指标波动', 'Degraded')
+      ? tr('偶发失败 / 异动', 'Some failures / anomaly')
       : state === 'down'
-        ? tr('接口报错', 'Failing')
+        ? tr('可用率低于 99%', 'Below 99% up')
         : state === 'mismatch'
           ? tr('指纹不符 / 已隔离', 'Mismatch / quarantined')
           : tr('无请求', 'No traffic');
@@ -215,6 +217,14 @@ function SlotTip({ slot }: { slot: UptimeSlot }) {
   const time = (value: Date) =>
     value.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false });
   const lines: string[] = [];
+  const rate = slotRate(slot);
+  if (rate !== null)
+    lines.push(
+      tr(
+        `可用率 ${(rate * 100).toFixed(2)}%（异动每条按一次失败计）`,
+        `${(rate * 100).toFixed(2)}% up (each anomaly counts as a failed try)`,
+      ),
+    );
   if (slot.tries || slot.canceled)
     lines.push(
       tr(
@@ -276,8 +286,7 @@ function Uptime({ value, slots }: { value: number | null; slots: UptimeSlot[] })
     setPlace({ left, top: above >= 8 ? above : hover.rect.bottom + 8 });
   }, [hover]);
   const percent = value === null ? null : value * 100;
-  const tone: Tone =
-    percent === null ? 'muted' : percent >= 99.5 ? 'green' : percent >= 95 ? 'amber' : 'red';
+  const tone = uptimeTone(value);
   const slot = hover ? slots[hover.index] : null;
   return (
     <div className="uptime" onMouseLeave={() => setHover(null)}>
@@ -1016,8 +1025,8 @@ function App() {
 function Legend() {
   const items: [SlotState, string][] = [
     ['up', tr('正常', 'Up')],
-    ['degraded', tr('指标波动', 'Degraded')],
-    ['down', tr('接口报错', 'Failing')],
+    ['degraded', tr('偶发失败 / 异动（99%–99.9%）', 'Some failures (99–99.9%)')],
+    ['down', tr('可用率低于 99%', 'Below 99% up')],
     ['mismatch', tr('指纹不符 / 隔离', 'Mismatch')],
     ['none', tr('无请求', 'No traffic')],
   ];
@@ -1443,6 +1452,7 @@ function CheckHistory({
   const [until, setUntil] = useState<string | undefined>();
   const [loading, setLoading] = useState(false);
   const [problem, setProblem] = useState('');
+  const [open, setOpen] = useState<Set<string>>(new Set());
   useEffect(() => {
     setPage(1);
     setUntil(undefined);
@@ -1472,6 +1482,13 @@ function CheckHistory({
     setPage(next);
   };
   const checks = data?.checks || [];
+  const toggle = (key: string) =>
+    setOpen((before) => {
+      const next = new Set(before);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
   if (!checks.length)
     return (
       <p className="history-empty">
@@ -1498,40 +1515,75 @@ function CheckHistory({
         <tbody>
           {checks.map((check) => {
             const outcome = checkOutcome(check);
+            const key = `${check.line}@${check.at}`;
+            const expanded = open.has(key);
+            const truncated =
+              check.sampleStates?.filter((sample) => sample.state === 'truncated').length || 0;
             return (
-              <tr key={`${check.line}@${check.at}`}>
-                <td className="time">
-                  <span>{ago(check.at)}</span>
-                  <small>{clock(check.at)}</small>
-                </td>
-                {showLine && <td className="line">{check.line}</td>}
-                <td>{triggerLabel(check.trigger)}</td>
-                <td>
-                  <Badge
-                    tone={outcome === 'pass' ? 'green' : outcome === 'mismatch' ? 'black' : 'amber'}
-                  >
-                    {decisionLabel(check)}
-                  </Badge>
-                </td>
-                <td className="prediction">
-                  <span>
-                    {check.prediction || '—'}
-                    {check.prediction ? percentText(check.probability) : ''}
-                  </span>
-                  {check.candidates && check.candidates.length > 1 && (
-                    <small>
-                      {tr('其次', 'then')} {check.candidates[1].model}
-                      {percentText(check.candidates[1].probability)}
-                    </small>
+              <React.Fragment key={key}>
+                <tr
+                  className={`check-row ${expanded ? 'open' : ''}`}
+                  aria-expanded={expanded}
+                  title={tr(
+                    '点击展开这条检测的请求与样本',
+                    'Click for this check’s requests and samples',
                   )}
-                </td>
-                <td className="expected">{check.expected?.join(' / ') || '—'}</td>
-                <td>
-                  {tr(`${check.samples} 个`, `${check.samples}`)}
-                  {check.durationMs ? ` · ${(check.durationMs / 1000).toFixed(1)}s` : ''}
-                </td>
-                <td className="error">{check.error || ''}</td>
-              </tr>
+                  onClick={() => toggle(key)}
+                >
+                  <td className="time">
+                    <span className="when">
+                      <CaretRight size={10} weight="bold" className={expanded ? 'rot' : ''} />
+                      {ago(check.at)}
+                    </span>
+                    <small>{clock(check.at)}</small>
+                  </td>
+                  {showLine && <td className="line">{check.line}</td>}
+                  <td>{triggerLabel(check.trigger)}</td>
+                  <td>
+                    <Badge
+                      tone={
+                        outcome === 'pass' ? 'green' : outcome === 'mismatch' ? 'black' : 'amber'
+                      }
+                    >
+                      {decisionLabel(check)}
+                    </Badge>
+                  </td>
+                  <td className="prediction">
+                    <span>
+                      {check.prediction || '—'}
+                      {check.prediction ? percentText(check.probability) : ''}
+                    </span>
+                    {check.candidates && check.candidates.length > 1 && (
+                      <small>
+                        {tr('其次', 'then')} {check.candidates[1].model}
+                        {percentText(check.candidates[1].probability)}
+                      </small>
+                    )}
+                  </td>
+                  <td className="expected">{check.expected?.join(' / ') || '—'}</td>
+                  <td>
+                    {tr(`${check.samples} 个`, `${check.samples}`)}
+                    {check.durationMs ? ` · ${(check.durationMs / 1000).toFixed(1)}s` : ''}
+                    {truncated > 0 && (
+                      <small className="truncated">
+                        {tr(` · 截断 ${truncated}`, ` · ${truncated} truncated`)}
+                      </small>
+                    )}
+                  </td>
+                  <td className="error" title={check.error || ''}>
+                    {check.error && check.error.length > 42
+                      ? `${check.error.slice(0, 42)}…`
+                      : check.error || ''}
+                  </td>
+                </tr>
+                {expanded && (
+                  <tr className="check-detail-row">
+                    <td colSpan={showLine ? 8 : 7}>
+                      <CheckDetails check={check} />
+                    </td>
+                  </tr>
+                )}
+              </React.Fragment>
             );
           })}
         </tbody>
@@ -1558,6 +1610,89 @@ function CheckHistory({
 }
 
 const HISTORY_PAGE = 20;
+
+/** What one check's probe actually saw: each request, each reply, and the verdict. */
+function CheckDetails({ check }: { check: LineCheck }) {
+  const states = check.sampleStates || [];
+  const count = (state: string) => states.filter((sample) => sample.state === state).length;
+  const stopText = (stop: string) =>
+    stop === 'max_tokens' || stop === 'length'
+      ? tr('max_tokens（被截断）', 'max_tokens (truncated)')
+      : stop;
+  return (
+    <div className="check-detail">
+      <section>
+        <h4>{tr('探针请求', 'Probe requests')}</h4>
+        {check.requests?.length ? (
+          <ul>
+            {check.requests.map((request, index) => (
+              <li key={index}>
+                <span className="num">#{index + 1}</span>
+                <span className={request.status >= 200 && request.status < 300 ? 'ok' : 'bad'}>
+                  {request.status ? `HTTP ${request.status}` : tr('连接失败', 'No connection')}
+                </span>
+                {request.stop ? ` · ${tr('停止原因', 'stop')} ${stopText(request.stop)}` : ''}
+                {(request.provider || request.model) &&
+                  ` · ${request.provider || '?'}/${request.model || '?'}`}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="muted">
+            {tr('旧记录没有逐请求明细。', 'This older check kept no request detail.')}
+          </p>
+        )}
+      </section>
+      <section>
+        <h4>{tr('回复样本', 'Reply samples')}</h4>
+        {states.length ? (
+          <>
+            <p>
+              {tr(
+                `完整 ${count('complete')} · 截断 ${count('truncated')} · 失败 ${count('failed')}`,
+                `${count('complete')} complete · ${count('truncated')} truncated · ${count('failed')} failed`,
+              )}
+            </p>
+            <ul>
+              {states.map((sample, index) => (
+                <li key={index}>
+                  <span className="num">#{index + 1}</span>
+                  {sample.state}
+                  {sample.expected
+                    ? tr(
+                        `（${sample.count}/${sample.expected} 个数字）`,
+                        ` (${sample.count}/${sample.expected} numbers)`,
+                      )
+                    : ''}
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : (
+          <p className="muted">{tr('没有样本明细。', 'No sample detail.')}</p>
+        )}
+      </section>
+      <section>
+        <h4>{tr('判定', 'Verdict')}</h4>
+        <p>
+          {decisionLabel(check)}
+          {` · ${tr('目标', 'expected')} ${check.expected?.join(' / ') || '—'}`}
+        </p>
+        {check.candidates?.length ? (
+          <ul>
+            {check.candidates.slice(0, 3).map((candidate) => (
+              <li key={candidate.model}>
+                {candidate.model}
+                {percentText(candidate.probability)}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        {check.error && <p className="detail-error">{check.error}</p>}
+      </section>
+    </div>
+  );
+}
 
 /** The page numbers to show: the first, the last, and two either side of the current. */
 function pageList(page: number, pages: number): (number | null)[] {
@@ -1679,7 +1814,7 @@ function SetupGuide({ state }: { state: PageState }) {
       <ol className="setup-steps">
         {[
           tr(
-            '在 Magpie 左侧点「网关」，把共享方式从「本机」切到「局域网」。',
+            '在 Magpie 左侧点「网关」，把「局域网共享」从「本机」切到「局域网」。',
             'In Magpie, click 「Gateway」 on the left and switch sharing from 「This computer」 to 「Local network」.',
           ),
           tr(

@@ -28,6 +28,10 @@ export interface LineCheck {
   expected?: string[];
   probability?: number | null;
   candidates?: { model: string; score: number; probability: number | null }[];
+  /** What each probe request got back (HTTP status, stop reason), when known. */
+  requests?: { status: number; provider?: string; model?: string; stop?: string }[];
+  /** The state of every reply the SDK collected: complete, truncated, failed… */
+  sampleStates?: { state: string; count: number; expected: number }[];
   trigger?: CheckTrigger;
   error?: string;
 }
@@ -169,31 +173,65 @@ export interface UptimeSlot {
   anomalies: string[];
 }
 
-/** RED: at least three failed tries and half of them or more (probes included). */
-export const DOWN_FAILED = 3;
-export const DOWN_SHARE = 0.5;
-/** YELLOW by failures alone: at least two, and a tenth of the tries or more. */
-export const DEGRADED_FAILED = 2;
-export const DEGRADED_SHARE = 0.1;
+/**
+ * Cloud-grade availability bands, by tries: 99.9% or better is green, 99% or
+ * better is yellow, anything under 99% is red. An anomaly counts as one
+ * failed try, so a slot is judged by its requests, not by the check alone.
+ */
+export const UPTIME_GREEN = 0.999;
+export const UPTIME_YELLOW = 0.99;
 
 export function slotState(slot: Omit<UptimeSlot, 'state' | 'from' | 'to'>): SlotState {
   if (slot.mismatched > 0 || slot.quarantined) return 'mismatch';
-  const tries = slot.tries + slot.ownTries;
-  const failed = slot.failed + slot.ownFailed;
-  if (tries > 0 && failed >= DOWN_FAILED && failed / tries >= DOWN_SHARE) return 'down';
-  if (slot.anomalies.length) return 'degraded';
-  if (tries > 0 && failed >= DEGRADED_FAILED && failed / tries >= DEGRADED_SHARE) return 'degraded';
-  if (tries > 0 || slot.passed > 0) return 'up';
-  return 'none';
+  const anomalies = slot.anomalies.length;
+  const tries = slot.tries + slot.ownTries + anomalies;
+  if (!tries) return slot.passed > 0 ? 'up' : 'none';
+  const failed = slot.failed + slot.ownFailed + anomalies;
+  const rate = (tries - failed) / tries;
+  if (rate < UPTIME_YELLOW) return 'down';
+  if (rate < UPTIME_GREEN) return 'degraded';
+  return 'up';
 }
 
-/** Share of the slots with data that were green or yellow; null with none. */
+/**
+ * One slot's availability: successful tries over all tries, anomalies counted
+ * as failures. A fingerprint mismatch or quarantine is 0: the line could not
+ * be used, whatever its transport said. A pass-only slot is 1.
+ */
+export function slotRate(
+  slot: Pick<
+    UptimeSlot,
+    'state' | 'tries' | 'failed' | 'ownTries' | 'ownFailed' | 'anomalies' | 'passed'
+  >,
+): number | null {
+  if (slot.state === 'mismatch') return 0;
+  const anomalies = slot.anomalies.length;
+  const tries = slot.tries + slot.ownTries + anomalies;
+  if (tries) return Math.max(0, (tries - slot.failed - slot.ownFailed - anomalies) / tries);
+  if (slot.state === 'none') return null;
+  return slot.passed > 0 ? 1 : 0;
+}
+
+/** The seven days' availability, weighted by tries; null without data. */
 export function slotPercent(slots: UptimeSlot[]): number | null {
-  const known = slots.filter((slot) => slot.state !== 'none');
-  if (!known.length) return null;
-  return (
-    known.filter((slot) => slot.state === 'up' || slot.state === 'degraded').length / known.length
-  );
+  let tries = 0;
+  let up = 0;
+  for (const slot of slots) {
+    const rate = slotRate(slot);
+    if (rate === null) continue;
+    const weight = slot.tries + slot.ownTries + slot.anomalies.length || Math.max(1, slot.checks);
+    tries += weight;
+    up += weight * rate;
+  }
+  return tries ? up / tries : null;
+}
+
+/** Whether a slot's availability is green: 99.9% or better. */
+export function uptimeTone(rate: number | null): 'green' | 'amber' | 'red' | 'muted' {
+  if (rate === null) return 'muted';
+  if (rate >= UPTIME_GREEN) return 'green';
+  if (rate >= UPTIME_YELLOW) return 'amber';
+  return 'red';
 }
 
 /** Folds several lines' strips into one: each slot takes the worst line's state, and the sums. */

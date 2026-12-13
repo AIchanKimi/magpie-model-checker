@@ -6,7 +6,14 @@ import { boundedText } from './http';
 const equal = (a: string, b: string) =>
   a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
-type Observed = { provider?: string; model?: string };
+type Observed = {
+  status: number;
+  provider?: string;
+  model?: string;
+  stop?: string;
+  /** Reading the reply's copy for its stop reason; awaited before the verdict is read. */
+  captured?: Promise<void>;
+};
 type Ticket = {
   secret: string;
   remaining: number;
@@ -35,8 +42,15 @@ export interface ProbeResult {
   expected?: string[];
   /** Closed-set probability of the prediction, when the bank is calibrated. */
   probability?: number | null;
+  /** Every plausible answer is one of the accepted models, so which of them
+   * won changes nothing: no confidence retry. */
+  settled?: boolean;
   /** The best-ranked reference models, so a near tie can be seen. */
   candidates?: Candidate[];
+  /** What each request the SDK sent got back, for the check's history. */
+  requests?: ProbeRequest[];
+  /** The state of every sample the SDK collected. */
+  sampleStates?: ProbeSampleState[];
   error?: string;
 }
 
@@ -46,8 +60,45 @@ export interface Candidate {
   probability: number | null;
 }
 
+export interface ProbeRequest {
+  status: number;
+  provider?: string;
+  model?: string;
+  /** The vendor's stop_reason / finish_reason, when the reply named one. */
+  stop?: string;
+}
+
+export interface ProbeSampleState {
+  state: string;
+  count: number;
+  expected: number;
+}
+
 const scoreable = (samples: { state: string }[]) =>
   samples.filter((sample) => sample.state === 'complete' || sample.state === 'truncated').length;
+
+const PROBE_REPLY_MAX = 1_000_000;
+
+/** The stop reason a reply names, read from a copy so the SDK's stream is not delayed. */
+async function stopReason(response: Response): Promise<string | undefined> {
+  try {
+    const reader = response.body?.getReader();
+    if (!reader) return undefined;
+    const decoder = new TextDecoder();
+    let text = '';
+    let size = 0;
+    while (size < PROBE_REPLY_MAX) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      text += decoder.decode(value, { stream: true });
+    }
+    await reader.cancel().catch(() => {});
+    return /"(?:stop_reason|finish_reason)"\s*:\s*"([^"]+)"/.exec(text)?.[1];
+  } catch {
+    return undefined;
+  }
+}
 
 const API_PATH: Record<Api, string> = {
   responses: 'responses',
@@ -126,6 +177,7 @@ export class ProbeTransport {
         timeout: false,
       });
     } catch (error) {
+      ticket.observations.push({ status: 0 });
       return new Response(
         JSON.stringify({
           error: {
@@ -135,10 +187,16 @@ export class ProbeTransport {
         { status: 502, headers: { 'content-type': 'application/json' } },
       );
     }
-    ticket.observations.push({
+    const observation: Observed = {
+      status: upstream.status,
       provider: upstream.headers.get('x-magpie-provider') || undefined,
       model: upstream.headers.get('x-magpie-model') || undefined,
-    });
+    };
+    ticket.observations.push(observation);
+    if (upstream.status >= 200 && upstream.status < 300 && upstream.body)
+      observation.captured = stopReason(upstream.clone()).then((stop) => {
+        if (stop) observation.stop = stop;
+      });
     const responseHeaders = new Headers();
     const type = upstream.headers.get('content-type');
     if (type) responseHeaders.set('content-type', type);
@@ -207,26 +265,53 @@ export async function fingerprint(
       { signal },
     );
     const observed = endpoint.observed();
+    // The SDK has read every reply by now; give the copies a moment to finish.
+    await Promise.race([
+      Promise.all(observed.map((item) => item.captured)),
+      new Promise((resolve) => setTimeout(resolve, 1000)),
+    ]).catch(() => {});
     const analysis = result.analysis;
     const durationMs = Date.now() - started;
-    if (!analysis)
-      return {
-        ok: false,
-        decision: 'error',
-        prediction: '',
-        predictionName: '',
-        family: '',
-        routeMismatch: false,
-        samples: scoreable(result.samples),
-        durationMs,
-        error: result.error || 'The probe produced no scoreable replies.',
-      };
+    const requests: ProbeRequest[] = observed.map((item) => ({
+      status: item.status,
+      ...(item.provider ? { provider: item.provider } : {}),
+      ...(item.model ? { model: item.model } : {}),
+      ...(item.stop ? { stop: item.stop } : {}),
+    }));
+    const sampleStates: ProbeSampleState[] = (result.samples || []).map((sample) => ({
+      state: sample.state,
+      count: sample.count || 0,
+      expected: sample.expected_count || 0,
+    }));
     const line = `${target.provider}/${target.model}`;
     const routeMismatch = observed.some(
       (item) =>
         Boolean(item.provider && item.provider.toLowerCase() !== target.provider.toLowerCase()) ||
         Boolean(item.model && !sameModel(item.model, line) && !sameModel(item.model, target.model)),
     );
+    // A request that never reached the gateway says nothing about the line;
+    // one that answered 2xx but could not be scored says the line answered
+    // in a way no real model reply does: a fingerprint failure.
+    const answered =
+      observed.length > 0 && observed.every((item) => item.status >= 200 && item.status < 300);
+    if (!analysis)
+      return {
+        ok: false,
+        decision: routeMismatch ? 'route_mismatch' : answered ? 'unscorable' : 'error',
+        prediction: '',
+        predictionName: '',
+        family: '',
+        routeMismatch,
+        samples: scoreable(result.samples),
+        durationMs,
+        requests,
+        sampleStates,
+        error: routeMismatch
+          ? 'Magpie 把探针路由到了别的 provider/模型，本次不作判定'
+          : answered
+            ? `${result.error || 'The probe produced no scoreable replies.'} 上游 ${observed.length} 个请求都返回 2xx，但回复无法用于指纹判定（疑似规避检测）。`
+            : result.error || 'The probe produced no scoreable replies.',
+      };
     const prediction = analysis.prediction || '';
     const expected = target.expected?.length ? target.expected : [target.model];
     const exact =
@@ -236,8 +321,18 @@ export async function fingerprint(
       score: item.score,
       probability: item.probability ?? null,
     }));
+    // A close call between two models we accept is still a pass: the line
+    // answered as one of the models it claims, and a retry could only toss a
+    // coin again. Every plausible candidate has to be accepted, though.
+    const plausible = candidates.filter(
+      (item) => typeof item.probability === 'number' && item.probability >= 0.1,
+    );
+    const settled =
+      plausible.length >= 2 &&
+      plausible.every((item) => expected.some((model) => sameModel(item.model, model)));
     return {
       ok: exact && !routeMismatch,
+      settled: settled && !routeMismatch,
       decision: routeMismatch ? 'route_mismatch' : analysis.decision,
       prediction,
       predictionName: analysis.prediction_name || prediction,
@@ -248,6 +343,8 @@ export async function fingerprint(
       expected,
       probability: analysis.probability ?? null,
       candidates,
+      requests,
+      sampleStates,
     };
   } finally {
     transport.closeTicket(session);
