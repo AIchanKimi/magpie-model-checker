@@ -1,7 +1,48 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-/** What the user decided for one provider/model line. */
+/**
+ * When a quarantined line stops being retested and stays off for good.
+ * Both rules count two-hour slots of the last seven days: a bad slot is one
+ * with a mismatch verdict, a judged slot one with any verdict. A line set
+ * to always watch is never off for good.
+ */
+export interface Policy {
+  /** Off for good after this many bad slots. */
+  slots: { on: boolean; count: number };
+  /** Off for good when bad slots are this share of the judged ones, once there are `minSlots` judged. */
+  share: { on: boolean; share: number; minSlots: number };
+}
+
+export const DEFAULT_POLICY: Policy = {
+  slots: { on: true, count: 6 },
+  share: { on: true, share: 0.5, minSlots: 6 },
+};
+
+const clamp = (value: unknown, low: number, high: number, fallback: number) => {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.min(high, Math.max(low, number)) : fallback;
+};
+
+export function cleanPolicy(raw: unknown, base: Policy = DEFAULT_POLICY): Policy {
+  const input = (raw && typeof raw === 'object' ? raw : {}) as {
+    slots?: Partial<Policy['slots']>;
+    share?: Partial<Policy['share']>;
+  };
+  return {
+    slots: {
+      on: typeof input.slots?.on === 'boolean' ? input.slots.on : base.slots.on,
+      count: Math.round(clamp(input.slots?.count, 1, 84, base.slots.count)),
+    },
+    share: {
+      on: typeof input.share?.on === 'boolean' ? input.share.on : base.share.on,
+      share: clamp(input.share?.share, 0.05, 1, base.share.share),
+      minSlots: Math.round(clamp(input.share?.minSlots, 1, 84, base.share.minSlots)),
+    },
+  };
+}
+
+/** What the user decided for one provider/key/model line. */
 export interface LineSetting {
   /**
    * The reference models its fingerprint may match. Written once from the
@@ -32,14 +73,16 @@ export interface ProviderSetting {
 }
 
 interface Stored {
-  version: 2;
+  version: 3;
   lines: Record<string, LineSetting>;
   providers: Record<string, ProviderSetting>;
+  policy: Policy;
 }
 
 export class LineSettings {
   private lines = new Map<string, LineSetting>();
   private providers = new Map<string, ProviderSetting>();
+  private rules: Policy = DEFAULT_POLICY;
   private writing = Promise.resolve();
 
   constructor(readonly dir: string) {}
@@ -53,7 +96,9 @@ export class LineSettings {
       const data = JSON.parse(await readFile(this.path, 'utf8')) as {
         lines?: Record<string, LineSetting & { expected?: unknown }>;
         providers?: Record<string, ProviderSetting>;
+        policy?: unknown;
       };
+      this.rules = cleanPolicy(data.policy);
       for (const [line, setting] of Object.entries(data.lines || {}))
         if (setting && typeof setting === 'object') {
           const next = clean(setting);
@@ -96,6 +141,23 @@ export class LineSettings {
     await this.save();
   }
 
+  policy(): Policy {
+    return this.rules;
+  }
+
+  async setPolicy(patch: unknown) {
+    const input = (patch && typeof patch === 'object' ? patch : {}) as Partial<Policy>;
+    this.rules = cleanPolicy(
+      {
+        slots: { ...this.rules.slots, ...(input.slots || {}) },
+        share: { ...this.rules.share, ...(input.share || {}) },
+      },
+      this.rules,
+    );
+    await this.save();
+    return this.rules;
+  }
+
   async setProvider(id: string, patch: ProviderSetting) {
     const next = { ...this.provider(id), ...patch };
     if (next.archived) this.providers.set(id, { archived: true });
@@ -106,9 +168,10 @@ export class LineSettings {
 
   private save() {
     const data: Stored = {
-      version: 2,
+      version: 3,
       lines: Object.fromEntries(this.lines),
       providers: Object.fromEntries(this.providers),
+      policy: this.rules,
     };
     this.writing = this.writing
       .catch(() => {})

@@ -47,38 +47,50 @@
     const id = ++next;
     return new Promise((resolve, reject) => {
       waiting.set(id, { resolve, reject });
-      parent.postMessage({ magpie: 1, id, method, params }, "*");
+      parent.postMessage({ magpie: 1, id, method, params }, '*');
     });
   }
   function paint(theme) {
     const root = document.documentElement;
-    root.dataset.theme = theme.dark ? "dark" : "light";
+    root.dataset.theme = theme.dark ? 'dark' : 'light';
     // the frame's canvas matches the window's, not a white sheet in dark
-    root.style.colorScheme = theme.dark ? "dark" : "light";
-    root.lang = theme.lang || "en";
-    for (const [k, v] of Object.entries(theme.tokens || {})) root.style.setProperty("--magpie-" + k, v);
+    root.style.colorScheme = theme.dark ? 'dark' : 'light';
+    root.lang = theme.lang || 'en';
+    for (const [k, v] of Object.entries(theme.tokens || {}))
+      root.style.setProperty('--magpie-' + k, v);
   }
-  addEventListener("message", (e) => {
+  addEventListener('message', (e) => {
     if (e.source !== parent) return;
     const m = e.data;
     if (!m || m.magpie !== 1) return;
-    if (m.event === "theme") {
+    if (m.event === 'theme') {
       api.theme = m.data;
       paint(m.data);
-      for (const fn of themed) { try { fn(m.data); } catch (err) { report(err); } }
+      for (const fn of themed) {
+        try {
+          fn(m.data);
+        } catch (err) {
+          report(err);
+        }
+      }
       return;
     }
-    if (m.event === "action") {
-      if (acting) act(m.data); else acted.push(m.data);
+    if (m.event === 'action') {
+      if (acting) act(m.data);
+      else acted.push(m.data);
       return;
     }
     const w = waiting.get(m.id);
     if (!w) return;
     waiting.delete(m.id);
-    if (m.error) w.reject(new Error(m.error)); else w.resolve(m.result);
+    if (m.error) w.reject(new Error(m.error));
+    else w.resolve(m.result);
   });
   function report(err) {
-    parent.postMessage({ magpie: 1, method: "error", params: { message: String(err?.message || err) } }, "*");
+    parent.postMessage(
+      { magpie: 1, method: 'error', params: { message: String(err?.message || err) } },
+      '*',
+    );
   }
   // a script's error reaches a sandboxed page only as "Script error." (its
   // files are another origin's to it); the window then says "The page hit
@@ -90,34 +102,47 @@
   // and WebKit hands it to a sandboxed page as a bare "Script error." with
   // no file, so one that comes while the watch has just run is let go
   let measuring = false;
-  addEventListener("error", (e) => {
-    if (/ResizeObserver loop/.test(e.message) || (measuring && !e.error && !e.filename)) { e.preventDefault(); return; }
-    report(e.error || (e.message === "Script error." ? "" : e.message));
+  addEventListener('error', (e) => {
+    if (/ResizeObserver loop/.test(e.message) || (measuring && !e.error && !e.filename)) {
+      e.preventDefault();
+      return;
+    }
+    report(e.error || (e.message === 'Script error.' ? '' : e.message));
   });
-  addEventListener("unhandledrejection", (e) => report(e.reason));
+  addEventListener('unhandledrejection', (e) => report(e.reason));
   function act(data) {
-    try { Promise.resolve(acting(data)).catch(report); } catch (err) { report(err); }
+    try {
+      Promise.resolve(acting(data)).catch(report);
+    } catch (err) {
+      report(err);
+    }
   }
   const api = {
     theme: null,
     context: {},
-    service: "",
-    onTheme(fn) { themed.push(fn); },
+    service: '',
+    onTheme(fn) {
+      themed.push(fn);
+    },
     onAction(fn) {
       acting = fn;
       for (const d of acted.splice(0)) act(d);
     },
     options: {
-      get: () => call("options.get"),
-      set: (options) => call("options.set", { options }),
+      get: () => call('options.get'),
+      set: (options) => call('options.set', { options }),
     },
-    read: (name, params) => call("read", { name, params }),
+    read: (name, params) => call('read', { name, params }),
   };
-  api.ready = call("hello").then(({ context, service, ...theme }) => {
+  api.ready = call('hello').then(({ context, service, ...theme }) => {
     api.theme = theme;
     api.context = context || {};
-    api.service = "";
-    try { if (service) api.service = new URL(service, location.href).href; } catch { /* none */ }
+    api.service = '';
+    try {
+      if (service) api.service = new URL(service, location.href).href;
+    } catch {
+      /* none */
+    }
     paint(theme);
     return theme;
   });
@@ -128,22 +153,28 @@
     const h = Math.ceil(document.documentElement.getBoundingClientRect().height);
     if (h === told) return;
     told = h;
-    parent.postMessage({ magpie: 1, method: "size", params: { height: h } }, "*");
+    parent.postMessage({ magpie: 1, method: 'size', params: { height: h } }, '*');
   };
   const watch = () => {
     new ResizeObserver(() => {
-      if (!measuring) { measuring = true; setTimeout(() => { measuring = false; }); }
+      if (!measuring) {
+        measuring = true;
+        setTimeout(() => {
+          measuring = false;
+        });
+      }
       size();
     }).observe(document.documentElement);
     size();
   };
-  if (document.readyState === "loading") addEventListener("DOMContentLoaded", watch); else watch();
+  if (document.readyState === 'loading') addEventListener('DOMContentLoaded', watch);
+  else watch();
   // magpie's look for what the page leaves unstyled: its font, colours,
   // headings, buttons, fields and tables, so a page with no stylesheet of
   // its own reads as part of the window, not a browser's default sheet.
   // Every rule is :where(), of no weight: any rule of the page's wins.
-  const base = document.createElement("style");
-  base.dataset.magpie = "base";
+  const base = document.createElement('style');
+  base.dataset.magpie = 'base';
   base.textContent = `
 :where(html) { background: var(--magpie-bg, Canvas); color: var(--magpie-fg, CanvasText); font: 13px/1.45 var(--magpie-font, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif); -webkit-font-smoothing: antialiased; }
 :where(body) { margin: 0; padding: 20px 24px; }

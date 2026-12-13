@@ -14,8 +14,15 @@ export interface Incident {
   id: string;
   line: string;
   provider: string;
+  /** The key's id or the account's login: the one key this incident narrowed. */
+  ref: string;
   model: string;
-  kind: 'model' | 'provider';
+  /**
+   * model: the model left out of the key's allow list; key: the key (or
+   * account) off, the model being all it served; provider: the provider
+   * off, the key being its only one and serving nothing else.
+   */
+  kind: 'model' | 'key' | 'provider';
   reason: string;
   detail?: string;
   decision?: string;
@@ -24,11 +31,19 @@ export interface Incident {
   updatedAt: string;
   retryAt: string;
   cooldownMs: number;
-  snapshots: AllowSnapshot[];
+  /** The key's allow list before the incident: what a pass writes back. */
+  snapshot: AllowSnapshot;
   /** The picker's list, kept for the writes that restore or narrow a line. */
   offered: string[];
-  /** False when the line was already off and this plugin changed nothing. */
-  owned: boolean;
+  /** An account's agent, for login/on and login/off. */
+  agent?: string;
+  /** The model is put back on the key for a retest right now: a crash leaves it to be narrowed again. */
+  lifted?: boolean;
+  /**
+   * Off for good by the permanent-quarantine policy: no retest of its own
+   * accord. Cleared by a release by hand, or by turning always-watch on.
+   */
+  permanent?: { at: string; reason: string };
   active: boolean;
   restoredAt?: string;
   groupRefs: string[];

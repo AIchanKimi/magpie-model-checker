@@ -66,7 +66,7 @@ test('serves the overview and refuses line actions while monitoring is off', asy
   expect(state.reason).toContain('Admin Key');
   expect(state.setup).toBe('missing');
   expect(state.providers).toEqual([]);
-  expect(await (await api('lines/checks?line=acme/m1')).json()).toEqual({
+  expect(await (await api('lines/checks?line=acme/K1/m1')).json()).toEqual({
     checks: [],
     more: false,
     total: 0,
@@ -83,15 +83,21 @@ test('serves the overview and refuses line actions while monitoring is off', asy
   });
   expect(state.bank.state).toBe('missing');
 
+  expect(await (await api('policy')).json()).toEqual({
+    slots: { on: true, count: 6 },
+    share: { on: true, share: 0.5, minSlots: 6 },
+  });
+
   const snapshot = await (await api('lines')).json();
   expect(snapshot.enabled).toBe(false);
   expect(Array.isArray(snapshot.lines)).toBe(true);
 
   for (const [path, body] of [
-    ['lines/check', { line: 'acme/m1' }],
-    ['lines/check', { lines: ['acme/m1'] }],
-    ['lines/config', { line: 'acme/m1', always: true }],
+    ['lines/check', { line: 'acme/K1/m1' }],
+    ['lines/check', { lines: ['acme/K1/m1'] }],
+    ['lines/config', { line: 'acme/K1/m1', always: true }],
     ['providers/config', { id: 'acme', archived: true }],
+    ['policy', { slots: { on: false } }],
   ] as const) {
     const response = await api(path, { method: 'POST', body: JSON.stringify(body) });
     expect(response.status).toBe(409);
@@ -101,7 +107,7 @@ test('serves the overview and refuses line actions while monitoring is off', asy
 
   const release = await api('lines/unquarantine', {
     method: 'POST',
-    body: JSON.stringify({ line: 'acme/m1' }),
+    body: JSON.stringify({ line: 'acme/K1/m1' }),
   });
   expect(release.status).toBe(400);
   expect((await release.json()).ok).toBe(false);

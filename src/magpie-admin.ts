@@ -56,10 +56,38 @@ export const decideOnly = (provider: AdminProvider) =>
   !provider.gemini;
 
 export interface AdminLogin {
+  /** The agent the login is of ("codex", "plugin:opendesign"), as login/off takes it. */
+  agent?: string;
   user?: string;
   on?: boolean;
   lapsed?: string;
 }
+
+/**
+ * One key or signed-in account of a provider, as Magpie's accounts list
+ * (/v1/magpie/accounts?models=1) tells it: never the key itself.
+ */
+export interface AccountEntry {
+  provider: string;
+  providerName?: string;
+  /** A key's fingerprint, or a login's id. */
+  id: string;
+  /** "<provider>/<id>": what X-Magpie-Account takes to pin a request to it. */
+  pin: string;
+  kind: 'key' | 'account';
+  /** The user's name for it, an account's email, or a masked key. */
+  label: string;
+  user?: string;
+  plan?: string;
+  /** Routing may send to it: the provider and it are both on. */
+  on: boolean;
+  /** Every model it can be asked for now, its allow list applied. */
+  models?: string[];
+}
+
+/** The ref a line and an account-model list name an entry by. */
+export const entryRef = (entry: Pick<AccountEntry, 'kind' | 'id' | 'user'>) =>
+  entry.kind === 'account' ? (entry.user || entry.id).toLowerCase() : entry.id;
 
 export interface AdminGroup {
   id: string;
@@ -128,6 +156,19 @@ export class MagpieAdmin {
     }
   }
 
+  /** Every key and account of every provider, with the models each can be asked for. */
+  async accounts(): Promise<AccountEntry[]> {
+    const data = await this.call<{ data?: AccountEntry[] }>('accounts?models=1', {}, '');
+    return Array.isArray(data.data)
+      ? data.data.map((entry) => ({
+          ...entry,
+          models: Array.isArray(entry.models)
+            ? entry.models.filter((item): item is string => typeof item === 'string')
+            : undefined,
+        }))
+      : [];
+  }
+
   async providers(): Promise<AdminProvider[]> {
     const data = await this.call<{ providers?: AdminProvider[] }>('providers');
     return Array.isArray(data.providers) ? data.providers : [];
@@ -151,6 +192,24 @@ export class MagpieAdmin {
       method: 'POST',
       body: JSON.stringify({ id }),
     });
+  }
+
+  /** One key off for `hours` (Magpie turns it on again), or until turned on. Refused for a provider's only key. */
+  async keyOff(id: string, ref: string, hours: number): Promise<void> {
+    await this.call('keys/off', { method: 'POST', body: JSON.stringify({ id, ref, hours }) });
+  }
+
+  async keyOn(id: string, ref: string): Promise<void> {
+    await this.call('keys/on', { method: 'POST', body: JSON.stringify({ id, ref }) });
+  }
+
+  /** One signed-in account off for `hours`, by its agent and login. */
+  async loginOff(agent: string, user: string, hours: number): Promise<void> {
+    await this.call('login/off', { method: 'POST', body: JSON.stringify({ agent, user, hours }) });
+  }
+
+  async loginOn(agent: string, user: string): Promise<void> {
+    await this.call('login/on', { method: 'POST', body: JSON.stringify({ agent, user }) });
   }
 
   /**

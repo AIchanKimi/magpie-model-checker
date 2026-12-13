@@ -332,7 +332,7 @@ export async function startServer(input: Options = {}, hooks: ServerHooks = {}) 
             const limit = Number(url.searchParams.get('limit') || 20);
             const page = Number(url.searchParams.get('page') || 1);
             response = json(
-              monitor.checks({
+              await monitor.namedChecks({
                 line: url.searchParams.get('line') || undefined,
                 before: url.searchParams.get('before') || undefined,
                 until: url.searchParams.get('until') || undefined,
@@ -345,6 +345,12 @@ export async function startServer(input: Options = {}, hooks: ServerHooks = {}) 
             if (!line) return json({ error: 'line is required' }, 400, cors);
             const result = await monitor.release(line);
             response = json(result, result.ok ? 200 : 400);
+          } else if (path === '/api/policy' && req.method === 'GET') {
+            response = json(monitor.policy());
+          } else if (path === '/api/policy' && req.method === 'POST') {
+            if (!monitor.enabled)
+              return json({ error: monitor.reason || 'Monitoring is off.' }, 409, cors);
+            response = json(await monitor.setPolicy(await bodyOf<unknown>(req)));
           } else return json({ error: 'Not found' }, 404, cors);
           for (const [k, v] of Object.entries(cors)) response.headers.set(k, v);
           return response;

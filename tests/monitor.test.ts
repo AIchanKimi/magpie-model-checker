@@ -3,7 +3,13 @@ import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Detector } from '../vendor/lmfpd-sdk/index.js';
-import { LineMonitor, SHORT_GRACE_MS, SHORT_MS, type MonitorOptions } from '../src/monitor';
+import {
+  LineMonitor,
+  permanentReason,
+  SHORT_GRACE_MS,
+  SHORT_MS,
+  type MonitorOptions,
+} from '../src/monitor';
 import { LineSettings } from '../src/line-settings';
 import { slotStart, type LineStats } from '../src/line-stats';
 import type { AdminProvider } from '../src/magpie-admin';
@@ -16,7 +22,7 @@ import {
   type UptimeSlot,
 } from '../src/monitor-types';
 
-type Call = { path: string; body: any; query?: string };
+type Call = { path: string; body: any; query?: string; pin?: string };
 let cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
   for (const cleanup of cleanups.reverse()) await cleanup();
@@ -60,7 +66,59 @@ async function fixture(
     fetch: async (req) => {
       const url = new URL(req.url);
       const body = req.method === 'POST' ? await req.json().catch(() => ({})) : undefined;
-      calls.push({ path: url.pathname, body, query: url.search });
+      calls.push({
+        path: url.pathname,
+        body,
+        query: url.search,
+        ...(req.headers.get('x-magpie-account')
+          ? { pin: req.headers.get('x-magpie-account')! }
+          : {}),
+      });
+      if (url.pathname === '/v1/magpie/accounts')
+        return Response.json({
+          object: 'list',
+          data: providers.flatMap((provider) => {
+            const all = (provider.models || []).map((model) => model.id);
+            const allow = (ref: string) => {
+              const list = provider.accountModels?.[ref.toLowerCase()];
+              return list && list.length ? all.filter((id) => list.includes(id)) : all;
+            };
+            return [
+              ...(provider.keyList || []).map((key) => ({
+                provider: provider.id,
+                id: key.id,
+                pin: `${provider.id}/${key.id}`,
+                kind: 'key',
+                label: key.name || key.id,
+                on: !provider.off && key.on !== false,
+                models: allow(key.id),
+              })),
+              ...(provider.account?.logins || []).map((login) => ({
+                provider: provider.id,
+                id: `id-${login.user}`,
+                pin: `${provider.id}/id-${login.user}`,
+                kind: 'account',
+                label: login.user,
+                user: login.user,
+                on: !provider.off && login.on !== false,
+                models: allow(login.user || ''),
+              })),
+            ];
+          }),
+        });
+      if (url.pathname === '/v1/magpie/admin/keys/off') {
+        const provider = providers.find((item) => item.id === body?.id);
+        if ((provider?.keyList || []).filter((key) => key.on !== false).length < 2)
+          return Response.json(
+            { error: "that's the only key in use; turn another on first" },
+            { status: 500 },
+          );
+      }
+      if (
+        url.pathname.startsWith('/v1/magpie/admin/keys/') ||
+        url.pathname.startsWith('/v1/magpie/admin/login/')
+      )
+        return Response.json({ ok: true });
       if (url.pathname === '/v1/models')
         return Response.json({
           data: [{ id: 'acme/m1', native_endpoints: ['/v1/responses'] }],
@@ -96,10 +154,35 @@ async function fixture(
   let fails = false;
   let truncated = false;
   let probes = 0;
+  let probeRows: Record<string, unknown>[] = [];
+  const usage: unknown[] = [];
+  const writeUsage = () =>
+    writeFile(
+      join(dir, 'usage.jsonl'),
+      usage.map((item) => JSON.stringify(item)).join('\n') + '\n',
+    );
   const detector = {
     builtAt: 'test',
     detect: async (config: any) => {
       probes++;
+      if (probeRows.length) {
+        usage.push(
+          ...probeRows.map((extra) => ({
+            t: new Date().toISOString(),
+            agent: 'magpie',
+            callerKeyId: 'probe-key',
+            provider: 'acme',
+            providerKeyId: 'K1',
+            model: 'm1',
+            status: 200,
+            out: 200,
+            ttft_ms: 100,
+            ms: 400,
+            ...extra,
+          })),
+        );
+        await writeUsage();
+      }
       if (fails) throw new Error('network down');
       if (truncated) {
         await Promise.all(
@@ -141,6 +224,8 @@ async function fixture(
       adminKey: 'admin',
       dataDir: dir,
       usagePath: join(dir, 'usage.jsonl'),
+      online: async () => true,
+      probeSettleMs: 0,
       notify: async (title, message) => {
         notifications.push(`${title}: ${message}`);
         return true;
@@ -151,7 +236,6 @@ async function fixture(
   );
   await monitor.init();
   cleanups.push(() => monitor.stop());
-  const usage: unknown[] = [];
   return {
     dir,
     monitor,
@@ -171,16 +255,17 @@ async function fixture(
     truncateProbe: (value = true) => {
       truncated = value;
     },
+    /** Usage rows Magpie logs for the probe's own requests, written while it runs. */
+    logProbe: (...rows: Record<string, unknown>[]) => {
+      probeRows = rows;
+    },
     swap: (count: number) => {
       swapped = count;
     },
     /** Appends usage rows and reads them in. */
     use: async (...rows: Record<string, unknown>[]) => {
       usage.push(...rows);
-      await writeFile(
-        join(dir, 'usage.jsonl'),
-        usage.map((row) => JSON.stringify(row)).join('\n') + '\n',
-      );
+      await writeUsage();
       await inner(monitor).poll();
     },
   };
@@ -190,6 +275,7 @@ const row = (at: number, extra: Record<string, unknown> = {}) => ({
   t: new Date(at).toISOString(),
   agent: 'codex',
   provider: 'acme',
+  providerKeyId: 'K1',
   model: 'm1',
   status: 200,
   in: 100,
@@ -207,7 +293,7 @@ describe('line monitor', () => {
   test('narrows the key and restores it after a manual release', async () => {
     const { monitor, calls, notifications, predict } = await fixture(acme());
     predict('m2');
-    const check = await monitor.check('acme/m1');
+    const check = await monitor.check('acme/K1/m1');
     expect(check.ok).toBe(false);
     expect(check.expected).toEqual(['m1']);
 
@@ -221,7 +307,7 @@ describe('line monitor', () => {
     expect(monitor.snapshot().incidents.length).toBe(1);
     expect(notifications[0]).toContain('模型指纹警告');
 
-    const release = await monitor.release('acme/m1');
+    const release = await monitor.release('acme/K1/m1');
     expect(release.ok).toBe(true);
     const restore = calls.filter((call) => call.path.endsWith('/accountmodels')).at(-1);
     expect(restore?.body).toEqual({ id: 'acme', account: 'K1', allow: [], offered: ['m1', 'm2'] });
@@ -231,7 +317,7 @@ describe('line monitor', () => {
   test('a line that answers 2xx but cannot be scored is quarantined as a mismatch', async () => {
     const { monitor, calls, notifications, truncateProbe } = await fixture(acme());
     truncateProbe();
-    const check = await monitor.check('acme/m1');
+    const check = await monitor.check('acme/K1/m1');
     expect(check.decision).toBe('unscorable');
     expect(check.ok).toBe(false);
     expect(check.requests?.map((request) => request.status)).toEqual([200, 200, 200]);
@@ -244,7 +330,7 @@ describe('line monitor', () => {
 
   test("tells the probe's own usage rows apart, by its time and then by its key", async () => {
     const { monitor, use } = await fixture(acme());
-    expect((await monitor.check('acme/m1')).ok).toBe(true);
+    expect((await monitor.check('acme/K1/m1')).ok).toBe(true);
     const now = Date.now();
     // Logged as they end, just before now.
     const quick = { ttft_ms: 100, ms: 300 };
@@ -255,44 +341,137 @@ describe('line monitor', () => {
       row(now + 10 * 60_000, { agent: 'magpie', callerKeyId: 'probe-key' }),
     );
     await Bun.sleep(2);
-    const line = monitor.snapshot().lines.find((item) => item.line === 'acme/m1');
+    const line = monitor.snapshot().lines.find((item) => item.line === 'acme/K1/m1');
     const stats = (monitor as unknown as { stats: LineStats }).stats;
-    expect(stats.window('acme/m1', now - HOUR, now + HOUR).tries).toBe(1);
+    expect(stats.window('acme/K1/m1', now - HOUR, now + HOUR).tries).toBe(1);
     expect(line?.week.tries).toBe(2);
     const slot = (await monitor.overview()).providers[0].models[0].slots.at(-1)!;
     expect(slot.tries).toBe(1);
     expect(slot.ownTries).toBeGreaterThanOrEqual(1);
   });
 
-  test('turns the provider off until a little past the next slot when the model is all a key serves', async () => {
+  test('turns the key off until a little past the next slot when the model is all it serves', async () => {
     const clock = BASE + 30 * 60_000;
     const { monitor, calls, predict } = await fixture(
       [
         {
           id: 'acme',
-          models: [{ id: 'm1' }],
-          keyList: [{ id: 'K1', on: true }],
+          models: [{ id: 'm1' }, { id: 'm2' }],
+          keyList: [
+            { id: 'K1', on: true },
+            { id: 'K2', on: true },
+          ],
           accountModels: { k1: ['m1'] },
         },
       ],
       { now: () => clock },
     );
     predict('m2');
-    await monitor.check('acme/m1');
-    const off = calls.find((call) => call.path.endsWith('/provider/off'));
-    expect(off?.body).toEqual({ id: 'acme', hours: 1.75 });
+    await monitor.check('acme/K1/m1');
+    const off = calls.find((call) => call.path.endsWith('/keys/off'));
+    expect(off?.body).toEqual({ id: 'acme', ref: 'K1', hours: 1.75 });
+    expect(calls.some((call) => call.path.endsWith('/provider/off'))).toBe(false);
     const incident = monitor.snapshot().incidents[0];
-    expect(incident?.kind).toBe('provider');
+    expect(incident?.kind).toBe('key');
     expect(incident?.retryAt).toBe(new Date(BASE + 2 * HOUR).toISOString());
+    // The retest turns that key alone back on, pinned to it.
+    predict('m1');
+    await monitor.check('acme/K1/m1');
+    expect(calls.filter((call) => call.path.endsWith('/keys/on')).map((call) => call.body)).toEqual(
+      [{ id: 'acme', ref: 'K1' }],
+    );
+    expect(monitor.snapshot().incidents).toEqual([]);
+  });
+
+  test('turns the provider off only when the key is its only one and serves just the model', async () => {
+    const { monitor, calls, predict } = await fixture([
+      {
+        id: 'acme',
+        models: [{ id: 'm1' }],
+        keyList: [{ id: 'K1', on: true }],
+        accountModels: { k1: ['m1'] },
+      },
+    ]);
+    predict('m2');
+    await monitor.check('acme/K1/m1');
+    expect(calls.some((call) => call.path.endsWith('/provider/off'))).toBe(true);
+    expect(monitor.snapshot().incidents[0]?.kind).toBe('provider');
+  });
+
+  test('pins every probe request to the line’s key', async () => {
+    const { monitor, calls, truncateProbe } = await fixture(acme());
+    truncateProbe();
+    await monitor.check('acme/K1/m1');
+    const sent = calls.filter((call) => call.path === '/v1/chat/completions');
+    expect(sent.length).toBe(3);
+    expect(sent.every((call) => call.pin === 'acme/K1')).toBe(true);
+  });
+
+  test('a probe Magpie sent through another key reaches no verdict', async () => {
+    const { monitor, calls, predict, logProbe, use } = await fixture(acme());
+    await use(row(Date.now() - HOUR, { providerKeyId: 'K2' }));
+    logProbe({ providerKeyId: 'K2' }, { providerKeyId: 'K2' }, { providerKeyId: 'K2' });
+    predict('m2');
+    const check = await monitor.check('acme/K1/m1');
+    expect(check.decision).toBe('route_mismatch');
+    expect(check.error).toContain('K2');
+    expect(monitor.snapshot().incidents.length).toBe(0);
+    expect(calls.some((call) => call.path.endsWith('/accountmodels'))).toBe(false);
+  });
+
+  test('a probe whose requests failed upstream reaches no verdict, and keeps the replies', async () => {
+    const { monitor, calls, predict, logProbe } = await fixture(acme());
+    logProbe({ status: 502, err: 'bad gateway', out: 0 }, {}, {});
+    predict('m2');
+    const check = await monitor.check('acme/K1/m1');
+    expect(check.decision).toBe('error');
+    expect(check.error).toContain('502');
+    expect(check.tries?.map((item) => item.status).sort()).toEqual([200, 200, 502]);
+    expect(monitor.snapshot().incidents.length).toBe(0);
+    expect(calls.some((call) => call.path.endsWith('/accountmodels'))).toBe(false);
+  });
+
+  test('offline, nothing is probed and the check says so', async () => {
+    const { monitor, probes } = await fixture(acme(), { online: async () => false });
+    await monitor.readNetwork();
+    expect(monitor.online).toBe(false);
+    const check = await monitor.check('acme/K1/m1');
+    expect(check.decision).toBe('offline');
+    expect(probes()).toBe(0);
+  });
+
+  test('the policy puts a line off for good; always watch takes it back', async () => {
+    const { monitor, calls, notifications, predict } = await fixture(acme());
+    await monitor.setPolicy({ slots: { on: true, count: 1 } });
+    predict('m2');
+    await monitor.check('acme/K1/m1');
+    const [incident] = monitor.snapshot().incidents;
+    expect(incident.permanent?.reason).toContain('1 个时段');
+    expect(incident.retryAt).toBe('');
+    expect(notifications.some((item) => item.includes('永久隔离'))).toBe(true);
+    expect(calls.some((call) => call.path.endsWith('/accountmodels'))).toBe(true);
+    await monitor.configure('acme/K1/m1', { always: true });
+    const [after] = monitor.snapshot().incidents;
+    expect(after.permanent).toBeUndefined();
+    expect(after.retryAt).not.toBe('');
+  });
+
+  test('a line set to always watch is never off for good', async () => {
+    const { monitor, predict } = await fixture(acme());
+    await monitor.setPolicy({ slots: { on: true, count: 1 } });
+    await monitor.configure('acme/K1/m1', { always: true });
+    predict('m2');
+    await monitor.check('acme/K1/m1');
+    expect(monitor.snapshot().incidents[0].permanent).toBeUndefined();
   });
 
   test('lifts its own quarantine for the retest and releases after a pass', async () => {
     const { monitor, calls, notifications, predict } = await fixture(acme());
     predict('m2');
-    await monitor.check('acme/m1');
+    await monitor.check('acme/K1/m1');
     expect(monitor.snapshot().incidents.length).toBe(1);
     predict('m1');
-    const retest = await monitor.check('acme/m1');
+    const retest = await monitor.check('acme/K1/m1');
     expect(retest.ok).toBe(true);
     expect(monitor.snapshot().incidents.length).toBe(0);
     const restores = calls.filter((call) => call.path.endsWith('/accountmodels'));
@@ -303,12 +482,12 @@ describe('line monitor', () => {
   test('a probe error is retried at once, three tries a slot, and changes nothing', async () => {
     const { monitor, calls, notifications, breakProbe, probes } = await fixture(acme());
     breakProbe();
-    const check = await monitor.check('acme/m1');
+    const check = await monitor.check('acme/K1/m1');
     expect(check.decision).toBe('error');
     await until(() => probes() >= 3 && !monitor.snapshot().lines.length);
     await Bun.sleep(30);
     expect(probes()).toBe(3);
-    expect(monitor.checks({ line: 'acme/m1' }).checks.map((item) => item.decision)).toEqual([
+    expect(monitor.checks({ line: 'acme/K1/m1' }).checks.map((item) => item.decision)).toEqual([
       'error',
       'error',
       'error',
@@ -321,11 +500,11 @@ describe('line monitor', () => {
   test('an unsure verdict is retried and the last try of the slot stands', async () => {
     const { monitor, predict, probes } = await fixture(acme());
     predict('m2', 0.4);
-    const first = await monitor.check('acme/m1');
+    const first = await monitor.check('acme/K1/m1');
     expect(first.decision).toBe('uncertain');
     expect(monitor.snapshot().incidents).toEqual([]);
     await until(() => probes() >= 3 && monitor.snapshot().incidents.length > 0);
-    const history = monitor.checks({ line: 'acme/m1' }).checks.map((item) => item.decision);
+    const history = monitor.checks({ line: 'acme/K1/m1' }).checks.map((item) => item.decision);
     expect(history).toEqual(['scored', 'uncertain', 'uncertain']);
     expect(monitor.snapshot().incidents.length).toBe(1);
   });
@@ -339,10 +518,10 @@ describe('line monitor', () => {
     expect(auto.expected).toEqual(['m1']);
     expect(auto.autoClaims).toBe('m1');
     const saved = JSON.parse(await readFile(join(dir, 'monitor', 'settings.json'), 'utf8'));
-    expect(saved.lines['acme/m1-max'].expected).toEqual(['m1']);
+    expect(saved.lines['acme/K1/m1-max'].expected).toEqual(['m1']);
 
     predict('m3');
-    await monitor.configure('acme/m1-max', { expected: ['M3'] });
+    await monitor.configure('acme/K1/m1-max', { expected: ['M3'] });
     expect((await monitor.overview()).providers[0].models[0].expected).toEqual(['m3']);
     // Picking a fingerprint judges the line again against it at once.
     await until(() => monitor.checks({}).checks.length > 0);
@@ -352,29 +531,29 @@ describe('line monitor', () => {
     expect(recheck?.trigger).toBe('config');
 
     predict('m1');
-    expect((await monitor.check('acme/m1-max')).ok).toBe(false);
+    expect((await monitor.check('acme/K1/m1-max')).ok).toBe(false);
     expect(calls.some((call) => call.path.endsWith('/accountmodels'))).toBe(true);
-    await monitor.configure('acme/m1-max', { expected: ['m1', 'm3'] });
+    await monitor.configure('acme/K1/m1-max', { expected: ['m1', 'm3'] });
     await until(() => monitor.snapshot().incidents.length === 0);
     expect(monitor.checks({}).checks[0].ok).toBe(true);
 
-    await monitor.configure('acme/m1-max', { expected: [] });
+    await monitor.configure('acme/K1/m1-max', { expected: [] });
     const none = (await monitor.overview()).providers[0].models[0];
     expect(none.expected).toEqual([]);
     expect(none.judgeable).toBe(false);
-    await monitor.configure('acme/m1-max', { expected: null });
+    await monitor.configure('acme/K1/m1-max', { expected: null });
     expect((await monitor.overview()).providers[0].models[0].expected).toEqual(['m1']);
   });
 
   test('offers the version a mismatch pointed to, without adopting it', async () => {
     const { monitor, predict } = await fixture(acme());
     predict('m1-1017');
-    await monitor.check('acme/m1');
+    await monitor.check('acme/K1/m1');
     const line = (await monitor.overview()).providers[0].models[0];
     expect(line.suggestion).toBe('m1-1017');
     expect(line.expected).toEqual(['m1']);
     predict('m3');
-    await monitor.check('acme/m1');
+    await monitor.check('acme/K1/m1');
     expect((await monitor.overview()).providers[0].models[0].suggestion).toBeNull();
   });
 
@@ -386,6 +565,7 @@ describe('line monitor', () => {
           id: 'judge',
           decide: 'https://judge.example/v1',
           models: [{ id: 'decision-model-preview', on: true }],
+          keyList: [{ id: 'K1', on: true }],
         },
         {
           id: 'acme',
@@ -396,8 +576,22 @@ describe('line monitor', () => {
             { id: 'm2', on: true },
             { id: 'm3', on: true },
           ],
+          keyList: [{ id: 'K1', on: true }],
         },
-        { id: 'sleepy', off: true, models: [{ id: 'm1', on: true }] },
+        {
+          id: 'sleepy',
+          off: true,
+          models: [{ id: 'm1', on: true }],
+          keyList: [{ id: 'K1', on: true }],
+        },
+        {
+          id: 'duo',
+          models: [{ id: 'm1', on: true }],
+          keyList: [
+            { id: 'K1', on: true },
+            { id: 'K2', on: false },
+          ],
+        },
       ],
       { now: () => clock },
     );
@@ -406,8 +600,13 @@ describe('line monitor', () => {
       row(clock - 60_000, { provider: 'judge', model: 'decision-model-preview' }),
       row(clock - 9 * 24 * HOUR, { model: 'm3' }),
       row(clock - 60_000, { provider: 'gone', model: 'm1' }),
+      row(clock - 60_000, { providerKeyId: 'OLD' }),
+      row(clock - 60_000, { provider: 'duo' }),
+      row(clock - 60_000, { provider: 'duo', providerKeyId: 'K2' }),
+      // No key named: no line's.
+      row(clock - 60_000, { providerKeyId: undefined }),
     );
-    await monitor.configure('acme/m2', { archived: true });
+    await monitor.configure('acme/K1/m2', { archived: true });
     const overview = await monitor.overview();
     const reasons = Object.fromEntries(
       overview.providers.flatMap((provider) =>
@@ -415,33 +614,42 @@ describe('line monitor', () => {
       ),
     );
     expect(reasons).toEqual({
-      'judge/decision-model-preview': 'undetectable',
-      'acme/m1': null,
-      'acme/m2': 'manual',
-      'acme/m3': 'inactive',
-      'sleepy/m1': 'off',
-      'gone/m1': 'missing',
+      'judge/K1/decision-model-preview': 'undetectable',
+      'acme/K1/m1': null,
+      'acme/K1/m2': 'manual',
+      'acme/K1/m3': 'inactive',
+      'acme/OLD/m1': 'missing',
+      'sleepy/K1/m1': 'off',
+      'gone/K1/m1': 'missing',
+      'duo/K1/m1': null,
+      'duo/K2/m1': 'off',
     });
+    expect(overview.providers.find((item) => item.id === 'duo')!.keys).toEqual([
+      { ref: 'K1', label: 'K1', kind: 'key', on: true, missing: false },
+      { ref: 'K2', label: 'K2', kind: 'key', on: false, missing: false },
+    ]);
     // Each tab asks for its own lines; the counts cover them all.
     const lines = async (scope: 'main' | 'archive' | 'none') =>
       (await monitor.overview(scope)).providers.flatMap((provider) =>
         provider.models.map((model) => model.line),
       );
-    expect(await lines('main')).toEqual(['acme/m1']);
+    expect((await lines('main')).sort()).toEqual(['acme/K1/m1', 'duo/K1/m1']);
     expect((await lines('archive')).sort()).toEqual([
-      'acme/m2',
-      'acme/m3',
-      'gone/m1',
-      'judge/decision-model-preview',
-      'sleepy/m1',
+      'acme/K1/m2',
+      'acme/K1/m3',
+      'acme/OLD/m1',
+      'duo/K2/m1',
+      'gone/K1/m1',
+      'judge/K1/decision-model-preview',
+      'sleepy/K1/m1',
     ]);
     expect(await lines('none')).toEqual([]);
     expect((await monitor.overview('none')).summary).toEqual({
-      providers: 1,
-      lines: 1,
-      active: 1,
+      providers: 2,
+      lines: 2,
+      active: 2,
       quarantined: 0,
-      archived: 5,
+      archived: 7,
     });
     const archive = (await monitor.overview('archive')).providers.find(
       (item) => item.id === 'acme',
@@ -450,12 +658,12 @@ describe('line monitor', () => {
     await monitor.configureProvider('acme', { archived: true });
     const archived = (await monitor.overview()).providers.find((item) => item.id === 'acme')!;
     expect(archived.archived).toBe(true);
-    expect(archived.models.find((model) => model.line === 'acme/m1')?.archived).toBe('provider');
+    expect(archived.models.find((model) => model.line === 'acme/K1/m1')?.archived).toBe('provider');
 
     // Kept by hand, a line stays in the list whatever would archive it by itself.
     await monitor.configureProvider('acme', { archived: false });
-    await monitor.configure('acme/m3', { archived: false });
-    await monitor.configure('acme/m2', { archived: false });
+    await monitor.configure('acme/K1/m3', { archived: false });
+    await monitor.configure('acme/K1/m2', { archived: false });
     await monitor.configureProvider('sleepy', { archived: false, all: true });
     const kept = async () =>
       Object.fromEntries(
@@ -464,31 +672,31 @@ describe('line monitor', () => {
         ),
       );
     expect(await kept()).toMatchObject({
-      'acme/m2': null,
-      'acme/m3': null,
-      'sleepy/m1': null,
+      'acme/K1/m2': null,
+      'acme/K1/m3': null,
+      'sleepy/K1/m1': null,
     });
     // m2 was archived by hand, and unused besides: keeping it covers both.
-    expect(monitor.settingsOf('acme/m2')).toMatchObject({ kept: true });
-    expect(monitor.settingsOf('acme/m2').archived).toBeUndefined();
-    expect(monitor.settingsOf('acme/m3')).toMatchObject({ kept: true });
-    await monitor.configure('acme/m3', { archived: true });
-    expect(monitor.settingsOf('acme/m3')).toMatchObject({ archived: true });
-    expect(monitor.settingsOf('acme/m3').kept).toBeUndefined();
+    expect(monitor.settingsOf('acme/K1/m2')).toMatchObject({ kept: true });
+    expect(monitor.settingsOf('acme/K1/m2').archived).toBeUndefined();
+    expect(monitor.settingsOf('acme/K1/m3')).toMatchObject({ kept: true });
+    await monitor.configure('acme/K1/m3', { archived: true });
+    expect(monitor.settingsOf('acme/K1/m3')).toMatchObject({ archived: true });
+    expect(monitor.settingsOf('acme/K1/m3').kept).toBeUndefined();
     // A line in use returns without being pinned.
-    await monitor.configure('acme/m1', { archived: true });
-    await monitor.configure('acme/m1', { archived: false });
-    expect(monitor.settingsOf('acme/m1').kept).toBeUndefined();
+    await monitor.configure('acme/K1/m1', { archived: true });
+    await monitor.configure('acme/K1/m1', { archived: false });
+    expect(monitor.settingsOf('acme/K1/m1').kept).toBeUndefined();
     await monitor.configureProvider('sleepy', { archived: true });
-    expect((await kept())['sleepy/m1']).toBe('provider');
+    expect((await kept())['sleepy/K1/m1']).toBe('provider');
     // Watching an archived line always brings it back to the main list.
-    await monitor.configure('acme/m2', { always: true, archived: false });
-    expect((await kept())['acme/m2']).toBeNull();
+    await monitor.configure('acme/K1/m2', { always: true, archived: false });
+    expect((await kept())['acme/K1/m2']).toBeNull();
   });
 
   test('refuses a fingerprint the reference bank does not have', async () => {
     const { monitor } = await fixture([{ id: 'acme', models: [{ id: 'm1', on: true }] }]);
-    await expect(monitor.configure('acme/m1', { expected: ['nope'] })).rejects.toThrow(
+    await expect(monitor.configure('acme/K1/m1', { expected: ['nope'] })).rejects.toThrow(
       '参考库没有',
     );
     await expect(monitor.configure('no-slash', { always: true })).rejects.toThrow('线路格式无效');
@@ -496,9 +704,9 @@ describe('line monitor', () => {
 
   test('a line set not to quarantine only notifies', async () => {
     const { monitor, calls, notifications, predict } = await fixture(acme());
-    await monitor.configure('acme/m1', { enforce: false });
+    await monitor.configure('acme/K1/m1', { enforce: false });
     predict('m2');
-    const check = await monitor.check('acme/m1');
+    const check = await monitor.check('acme/K1/m1');
     expect(check.ok).toBe(false);
     expect(monitor.snapshot().incidents).toEqual([]);
     expect(calls.some((call) => call.path.startsWith('/v1/magpie/admin/provider/'))).toBe(false);
@@ -507,9 +715,9 @@ describe('line monitor', () => {
 
   test('a request is queued and answered at once', async () => {
     const { monitor } = await fixture(acme());
-    expect(monitor.request(['acme/m1', 'acme/unknown', 'bad'])).toEqual({ queued: 1 });
+    expect(monitor.request(['acme/K1/m1', 'acme/K1/unknown', 'bad'])).toEqual({ queued: 1 });
     await until(() => monitor.checks({}).checks.length > 0);
-    expect(monitor.checks({}).checks[0]?.line).toBe('acme/m1');
+    expect(monitor.checks({}).checks[0]?.line).toBe('acme/K1/m1');
     expect(monitor.checks({}).checks[0]?.trigger).toBe('manual');
   });
 });
@@ -551,13 +759,13 @@ describe('line monitor anomalies', () => {
   test('a window whose median speed or first token leaves its stretch’s percentiles', async () => {
     const { monitor, use, setClock } = await passed();
     await use(...stretch(END - 10 * MIN));
-    expect((await monitor.check('acme/m1')).ok).toBe(true);
+    expect((await monitor.check('acme/K1/m1')).ok).toBe(true);
     setClock(END + 30_000);
     await use(...windowRows(END, 4, { out: 200, ttft_ms: 5000, ms: 10000 }));
-    const found = monitor.windowAnomalies('acme/m1', END, END + 30_000);
+    const found = monitor.windowAnomalies('acme/K1/m1', END, END + 30_000);
     expect(kinds(found)).toEqual(['speed', 'ttft']);
     expect(found[0][1]).toContain('低于参考段 p5–p95');
-    const view = monitor.snapshot().lines.find((line) => line.line === 'acme/m1')!;
+    const view = monitor.snapshot().lines.find((line) => line.line === 'acme/K1/m1')!;
     expect(view.reference?.speedN).toBe(40);
     expect(view.reference?.to).toBe(new Date(END - 10 * MIN).toISOString());
   });
@@ -565,41 +773,41 @@ describe('line monitor anomalies', () => {
   test('a window inside its stretch’s spread, or short of samples, raises nothing', async () => {
     const { monitor, use, setClock } = await passed();
     await use(...stretch(END - 10 * MIN));
-    await monitor.check('acme/m1');
+    await monitor.check('acme/K1/m1');
     setClock(END + 30_000);
     await use(...windowRows(END, 4, { out: 480, ttft_ms: 1000, ms: 6000 }));
-    expect(monitor.windowAnomalies('acme/m1', END, END + 30_000)).toEqual([]);
+    expect(monitor.windowAnomalies('acme/K1/m1', END, END + 30_000)).toEqual([]);
     await use(...windowRows(END + 5 * MIN, 2, { out: 100, ttft_ms: 9000, ms: 12000 }));
-    expect(monitor.windowAnomalies('acme/m1', END + 5 * MIN, END + 5 * MIN)).toEqual([]);
+    expect(monitor.windowAnomalies('acme/K1/m1', END + 5 * MIN, END + 5 * MIN)).toEqual([]);
   });
 
   test('the stretch is the requests before the last pass, not past a mismatch', async () => {
     const { monitor, use, setClock, predict } = await passed();
-    await monitor.configure('acme/m1', { enforce: false });
+    await monitor.configure('acme/K1/m1', { enforce: false });
     // 300 tok/s before a mismatch, 100 after it, then a pass.
     await use(...stretch(END - 60 * MIN, { out: 1500 }));
     setClock(END - 55 * MIN);
     predict('m2');
-    await monitor.check('acme/m1');
+    await monitor.check('acme/K1/m1');
     predict('m1');
     await use(...stretch(END - 10 * MIN).filter((item) => Date.parse(item.t) > END - 54 * MIN));
     setClock(END - 10 * MIN);
-    await monitor.check('acme/m1');
+    await monitor.check('acme/K1/m1');
     setClock(END + 30_000);
     await use(...windowRows(END, 4, { out: 1500 }));
-    expect(kinds(monitor.windowAnomalies('acme/m1', END, END + 30_000))).toEqual(['speed']);
+    expect(kinds(monitor.windowAnomalies('acme/K1/m1', END, END + 30_000))).toEqual(['speed']);
   });
 
   test('tiers are judged apart', async () => {
     const { monitor, use, setClock } = await passed();
     await use(...stretch(END - 10 * MIN, { tier_served: 'priority', out: 1500 }));
-    await monitor.check('acme/m1');
+    await monitor.check('acme/K1/m1');
     setClock(END + 30_000);
     // No stretch at the default tier, so a slow default window says nothing.
     await use(...windowRows(END, 4, { out: 500 }));
-    expect(monitor.windowAnomalies('acme/m1', END, END + 30_000)).toEqual([]);
+    expect(monitor.windowAnomalies('acme/K1/m1', END, END + 30_000)).toEqual([]);
     await use(...windowRows(END, 4, { out: 500, tier_served: 'priority' }));
-    const found = monitor.windowAnomalies('acme/m1', END, END + 30_000);
+    const found = monitor.windowAnomalies('acme/K1/m1', END, END + 30_000);
     expect(kinds(found)).toEqual(['speed']);
     expect(found[0][1]).toContain('priority 档');
   });
@@ -607,16 +815,16 @@ describe('line monitor anomalies', () => {
   test('a short stretch takes in lines of the same fingerprint, unless their speed is far off', async () => {
     const providers: AdminProvider[] = [
       ...acme(),
-      { id: 'beta', models: [{ id: 'm1', on: true }], keyList: [{ id: 'K2', on: true }] },
+      { id: 'beta', models: [{ id: 'm1', on: true }], keyList: [{ id: 'K1', on: true }] },
     ];
     const { monitor, use, setClock } = await passed({}, providers);
     await use(...stretch(END - 10 * MIN, {}, 'beta'));
-    await monitor.check('beta/m1');
+    await monitor.check('beta/K1/m1');
     setClock(END + 30_000);
     await use(...windowRows(END, 4, { out: 200 }));
-    const found = monitor.windowAnomalies('acme/m1', END, END + 30_000);
+    const found = monitor.windowAnomalies('acme/K1/m1', END, END + 30_000);
     expect(kinds(found)).toEqual(['speed']);
-    expect(found[0][1]).toContain('并入 beta/m1');
+    expect(found[0][1]).toContain('并入 beta/K1/m1');
 
     // A week of acme at three times beta's speed: beta no longer stands in.
     await use(
@@ -624,7 +832,7 @@ describe('line monitor anomalies', () => {
         row(END - 2 * 24 * HOUR - index * MIN, { out: 1500 }),
       ),
     );
-    expect(monitor.windowAnomalies('acme/m1', END, END + 30_000)).toEqual([]);
+    expect(monitor.windowAnomalies('acme/K1/m1', END, END + 30_000)).toEqual([]);
   });
 
   test('each window is judged once after it ends, and not if a check ran since it began', async () => {
@@ -659,7 +867,7 @@ describe('line monitor micro cycle', () => {
     expect(monitor.checks({}).checks[0].trigger).toBe('anomaly');
     expect(monitor.snapshot().incidents).toEqual([]);
     const saved = JSON.parse(await readFile(join(dir, 'monitor', 'settings.json'), 'utf8'));
-    expect(saved.lines['acme/m1'].served).toEqual(['m2']);
+    expect(saved.lines['acme/K1/m1'].served).toEqual(['m2']);
     await use(row(Date.now() - 500, { served: 'm2' }));
     await Bun.sleep(30);
     expect(monitor.snapshot().incidents).toEqual([]);
@@ -698,7 +906,7 @@ describe('line monitor micro cycle', () => {
 
   test('an archived line is neither quarantined nor notified for a swap', async () => {
     const { monitor, use, notifications } = await fixture(acme());
-    await monitor.configure('acme/m1', { archived: true });
+    await monitor.configure('acme/K1/m1', { archived: true });
     await use(row(Date.now() - 1000, { served: 'm2' }));
     await inner(monitor).tick();
     await Bun.sleep(50);
@@ -709,7 +917,7 @@ describe('line monitor micro cycle', () => {
 
   test('a line set not to quarantine only notifies of a swap, and checks it', async () => {
     const { monitor, use, notifications } = await fixture(acme());
-    await monitor.configure('acme/m1', { enforce: false });
+    await monitor.configure('acme/K1/m1', { enforce: false });
     await use(row(Date.now() - 1000, { served: 'm2' }));
     await until(() => monitor.checks({}).checks.length > 0);
     expect(notifications[0]).toContain('未隔离');
@@ -718,7 +926,7 @@ describe('line monitor micro cycle', () => {
 
   test('two cold misses in a conversation check the line', async () => {
     const { monitor, use } = await fixture(acme());
-    expect((await monitor.check('acme/m1')).ok).toBe(true);
+    expect((await monitor.check('acme/K1/m1')).ok).toBe(true);
     const now = Date.now();
     const warm = { session: 's1', in: 1000, cache_read: 20000, ms: 3000 };
     const cold = { session: 's1', in: 22000, cache_read: 0, ms: 3000 };
@@ -732,7 +940,9 @@ describe('line monitor micro cycle', () => {
     await use(row(now - 10_000, { ...warm, in: 2000, cache_read: 22000 }), row(now - 5000, cold));
     await until(() => monitor.checks({}).checks.length > 1);
     expect(monitor.checks({}).checks[0].trigger).toBe('anomaly');
-    const anomalies = monitor.snapshot().lines.find((line) => line.line === 'acme/m1')!.anomalies;
+    const anomalies = monitor
+      .snapshot()
+      .lines.find((line) => line.line === 'acme/K1/m1')!.anomalies;
     expect(anomalies[0]).toContain('缓存连续冷掉 2 次');
   });
 });
@@ -758,7 +968,7 @@ describe('line monitor schedule', () => {
     expect(triggers()).toEqual(['periodic', 'periodic']);
 
     await tick(5);
-    inner(monitor).slots.addAnomaly('acme/m1', slotStart(clock), 'ttft', 'slow', clock);
+    inner(monitor).slots.addAnomaly('acme/K1/m1', slotStart(clock), 'ttft', 'slow', clock);
     await tick(1);
     expect(triggers()).toEqual(['anomaly', 'periodic', 'periodic']);
     // Twenty minutes from the anomaly's check, not from the last periodic one.
@@ -777,7 +987,7 @@ describe('line monitor schedule', () => {
       await Bun.sleep(30);
     };
     const count = () => monitor.checks({ limit: 200 }).checks.length;
-    await monitor.configure('acme/m1', { always: true });
+    await monitor.configure('acme/K1/m1', { always: true });
     await tick();
     expect(count()).toBe(1);
     await tick(30);
@@ -787,7 +997,7 @@ describe('line monitor schedule', () => {
     expect(count()).toBe(2);
 
     predict('m2');
-    await monitor.check('acme/m1');
+    await monitor.check('acme/K1/m1');
     expect(monitor.snapshot().incidents.length).toBe(1);
     await tick(1);
     expect(count()).toBe(3);
@@ -807,7 +1017,7 @@ describe('line monitor schedule', () => {
       [off, false],
     ] as const) {
       const { monitor, use } = await fixture(providers, { now: () => clock });
-      if (hide) await monitor.configure('acme/m1', { archived: true });
+      if (hide) await monitor.configure('acme/K1/m1', { archived: true });
       const count = () => monitor.checks({ limit: 200 }).checks.length;
       for (let minute = 0; minute < 45; minute += 5) {
         clock += 5 * 60_000;
@@ -816,7 +1026,7 @@ describe('line monitor schedule', () => {
         await Bun.sleep(30);
       }
       expect(count()).toBe(0);
-      monitor.request(['acme/m1']);
+      monitor.request(['acme/K1/m1']);
       await Bun.sleep(50);
       expect(count()).toBe(1);
     }
@@ -827,13 +1037,13 @@ describe('line monitor persistence', () => {
   test('moves the old check log into month files and keeps every check', async () => {
     const legacy = [
       {
-        line: 'acme/m1',
+        line: 'acme/K1/m1',
         at: '2026-11-30T17:00:00.000Z',
         ok: true,
         decision: 'scored',
         expected: 'm1',
       },
-      { line: 'acme/m1', at: '2026-12-01T01:00:00.000Z', ok: false, decision: 'error' },
+      { line: 'acme/K1/m1', at: '2026-12-01T01:00:00.000Z', ok: false, decision: 'error' },
     ];
     const { dir, monitor } = await fixture(acme(), {}, async (dir) => {
       await mkdir(join(dir, 'monitor'), { recursive: true });
@@ -845,21 +1055,21 @@ describe('line monitor persistence', () => {
         join(dir, 'monitor', 'settings.json'),
         JSON.stringify({
           version: 1,
-          lines: { 'acme/m1': { expected: 'm3', since: '2026-12-01T00:00:00.000Z' } },
+          lines: { 'acme/K1/m1': { expected: 'm3', since: '2026-12-01T00:00:00.000Z' } },
         }),
       );
     });
     expect((await readdir(join(dir, 'monitor', 'checks'))).sort()).toEqual(['2026-12.jsonl']);
     expect((await readdir(join(dir, 'monitor'))).includes('checks.jsonl.migrated')).toBe(true);
-    const page = monitor.checks({ line: 'acme/m1', limit: 1 });
+    const page = monitor.checks({ line: 'acme/K1/m1', limit: 1 });
     expect(page.checks[0].decision).toBe('error');
     expect(page.more).toBe(true);
-    const older = monitor.checks({ line: 'acme/m1', before: page.checks[0].at });
+    const older = monitor.checks({ line: 'acme/K1/m1', before: page.checks[0].at });
     expect(older.checks[0].expected).toEqual(['m1']);
     expect(older.more).toBe(false);
     expect((await monitor.overview()).providers[0].models[0].expected).toEqual(['m3']);
 
-    await monitor.check('acme/m1');
+    await monitor.check('acme/K1/m1');
     await monitor.stop();
     const again = new LineMonitor(
       {
@@ -874,27 +1084,27 @@ describe('line monitor persistence', () => {
     );
     await again.init();
     cleanups.push(() => again.stop());
-    expect(again.checks({ line: 'acme/m1' }).total).toBe(3);
+    expect(again.checks({ line: 'acme/K1/m1' }).total).toBe(3);
   });
 
   test('settings keep lists, archived lines and providers, and drop empty entries', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'magpie-settings-'));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
     const settings = new LineSettings(dir);
-    await settings.set('acme/m1', {
+    await settings.set('acme/K1/m1', {
       expected: ['m1', 'm1', 'm1-1017'],
       always: true,
       enforce: true,
     });
-    await settings.set('acme/m2', { always: true });
-    await settings.set('acme/m2', { always: false });
-    await settings.set('acme/m3', { archived: true, expected: [] });
+    await settings.set('acme/K1/m2', { always: true });
+    await settings.set('acme/K1/m2', { always: false });
+    await settings.set('acme/K1/m3', { archived: true, expected: [] });
     await settings.setProvider('acme', { archived: true });
     const again = new LineSettings(dir);
     await again.load();
-    expect(again.get('acme/m1')).toEqual({ expected: ['m1', 'm1-1017'], always: true });
-    expect(again.get('acme/m3')).toEqual({ expected: [], archived: true });
-    expect(again.entries().map(([line]) => line)).toEqual(['acme/m1', 'acme/m3']);
+    expect(again.get('acme/K1/m1')).toEqual({ expected: ['m1', 'm1-1017'], always: true });
+    expect(again.get('acme/K1/m3')).toEqual({ expected: [], archived: true });
+    expect(again.entries().map(([line]) => line)).toEqual(['acme/K1/m1', 'acme/K1/m3']);
     expect(again.provider('acme').archived).toBe(true);
   });
 });
@@ -907,7 +1117,7 @@ describe('uptime strip', () => {
     const now = at(13);
     const incident = {
       id: 'i1',
-      line: 'acme/m1',
+      line: 'acme/K1/m1',
       provider: 'acme',
       model: 'm1',
       kind: 'model',
@@ -929,9 +1139,9 @@ describe('uptime strip', () => {
       await writeFile(
         join(dir, 'monitor', 'checks.jsonl'),
         [
-          { line: 'acme/m1', at: iso(0.5), ok: true, decision: 'scored' },
-          { line: 'acme/m1', at: iso(6.5), ok: false, decision: 'scored', prediction: 'm2' },
-          { line: 'acme/m1', at: iso(10.5), ok: false, decision: 'error' },
+          { line: 'acme/K1/m1', at: iso(0.5), ok: true, decision: 'scored' },
+          { line: 'acme/K1/m1', at: iso(6.5), ok: false, decision: 'scored', prediction: 'm2' },
+          { line: 'acme/K1/m1', at: iso(10.5), ok: false, decision: 'error' },
         ]
           .map((item) => JSON.stringify(item))
           .join('\n') + '\n',
@@ -954,7 +1164,7 @@ describe('uptime strip', () => {
       // 22:00 an anomaly, 00:00 a probe error alone
       row(at(10.2)),
     );
-    inner(monitor).slots.addAnomaly('acme/m1', at(10), 'ttft', 'slow', at(10.2));
+    inner(monitor).slots.addAnomaly('acme/K1/m1', at(10), 'ttft', 'slow', at(10.2));
     await inner(monitor).tick();
     const slots = (await monitor.overview()).providers[0].models[0].slots;
     expect(slots).toHaveLength(84);
@@ -1050,7 +1260,7 @@ test('a close call between accepted fingerprints passes without a retry', async 
       join(dir, 'monitor', 'settings.json'),
       JSON.stringify({
         version: 1,
-        lines: { 'acme/m1': { expected: ['m1', 'm1-1017'], since: '2026-12-01T00:00:00.000Z' } },
+        lines: { 'acme/K1/m1': { expected: ['m1', 'm1-1017'], since: '2026-12-01T00:00:00.000Z' } },
       }),
     );
   });
@@ -1059,7 +1269,7 @@ test('a close call between accepted fingerprints passes without a retry', async 
     ['m1', 0.54],
     ['m1-1017', 0.45],
   ]);
-  const check = await monitor.check('acme/m1');
+  const check = await monitor.check('acme/K1/m1');
   expect(check.decision).toBe('scored');
   expect(check.ok).toBe(true);
   expect(probes()).toBe(1);
@@ -1118,4 +1328,36 @@ test('a slot whose only try failed is yellow', () => {
 
 test('3 failures in a busy two-hour slot stay green', () => {
   expect(slotState(slot(175, 3))).toBe('up');
+});
+
+describe('permanent policy', () => {
+  const at = (hour: number) => new Date(BASE + hour * HOUR).toISOString();
+  const verdict = (hour: number, ok: boolean, decision = 'scored'): any => ({
+    at: at(hour),
+    line: 'acme/K1/m1',
+    ok,
+    decision,
+    prediction: ok ? 'm1' : 'm2',
+    expected: ['m1'],
+  });
+
+  test('counts bad slots, not checks, and leaves inconclusive ones out', () => {
+    const policy = { slots: { on: true, count: 3 }, share: { on: false, share: 0.5, minSlots: 6 } };
+    const checks = [
+      verdict(0, false),
+      verdict(0.5, false),
+      verdict(2, false),
+      verdict(4, true, 'error'),
+    ];
+    expect(permanentReason(checks, policy)).toBeNull();
+    expect(permanentReason(checks, policy, slotStart(BASE + 6 * HOUR))).toContain('3 个时段');
+  });
+
+  test('a share of judged slots once there are enough of them', () => {
+    const policy = { slots: { on: false, count: 6 }, share: { on: true, share: 0.5, minSlots: 4 } };
+    const three = [verdict(0, false), verdict(2, true), verdict(4, false)];
+    expect(permanentReason(three, policy)).toBeNull();
+    expect(permanentReason([...three, verdict(6, true)], policy)).toContain('50%');
+    expect(permanentReason([...three, verdict(6, true), verdict(8, true)], policy)).toBeNull();
+  });
 });

@@ -9,8 +9,8 @@ import {
   Check,
   CircleNotch,
   ClockCounterClockwise,
-  Gear,
   Info,
+  Key,
   Moon,
   Monitor,
   Play,
@@ -29,11 +29,13 @@ import {
   type CheckPage,
   type CheckTrigger,
   type ArchiveReason,
+  type KeyView,
   type LineCheck,
   type LineMetrics,
   type ReferenceView,
   type ModelView,
   type PageState,
+  type Policy,
   type SlotState,
   type UptimeSlot,
   type OverviewScope,
@@ -140,6 +142,8 @@ function decisionLabel(check: Pick<LineCheck, 'decision' | 'ok'>) {
       return tr('没有目标指纹', 'No fingerprint set');
     case 'busy':
       return tr('正在检测', 'Checking');
+    case 'offline':
+      return tr('本机离线', 'Offline');
     default:
       return tr('探针出错', 'Probe failed');
   }
@@ -164,7 +168,10 @@ const unreachable = (reason: ArchiveReason | null) =>
 
 const unreachableText = (reason: ArchiveReason | null) =>
   reason === 'missing'
-    ? tr('Magpie 中已不存在，无法检测', 'Gone from Magpie; it cannot be checked')
+    ? tr(
+        'provider 或这把 Key 在 Magpie 中已不存在，无法检测',
+        'The provider or this key is gone from Magpie; it cannot be checked',
+      )
     : tr('Magpie 的内部决策模型，无法检测', 'Magpie’s decision model; it cannot be checked');
 
 const archiveLabel = (reason: ArchiveReason) =>
@@ -177,7 +184,7 @@ const archiveLabel = (reason: ArchiveReason) =>
         : reason === 'missing'
           ? tr('Magpie 中已不存在', 'Gone from Magpie')
           : reason === 'off'
-            ? tr('provider 已关闭', 'Provider is off')
+            ? tr('provider 或 Key 已关闭', 'Provider or key is off')
             : tr('7 天未使用', 'Unused for 7 days');
 
 type Tone = 'green' | 'amber' | 'red' | 'blue' | 'muted' | 'black';
@@ -185,7 +192,10 @@ type Tone = 'green' | 'amber' | 'red' | 'blue' | 'muted' | 'black';
 function rowStatus(row: ModelView): { tone: Tone; label: string } {
   if (row.checking) return { tone: 'blue', label: tr('检测中', 'Checking') };
   if (row.queued) return { tone: 'blue', label: tr('排队中', 'Queued') };
-  if (row.incident) return { tone: 'black', label: tr('已隔离', 'Quarantined') };
+  if (row.incident)
+    return row.incident.permanent
+      ? { tone: 'black', label: tr('永久隔离', 'Off for good') }
+      : { tone: 'black', label: tr('已隔离', 'Quarantined') };
   if (!row.judgeable) return { tone: 'muted', label: tr('未设目标指纹', 'No fingerprint') };
   const check = row.check;
   if (!check) return { tone: 'muted', label: tr('未检测', 'Not checked') };
@@ -486,13 +496,15 @@ function metricsText(label: string, metrics: LineMetrics) {
 }
 
 type Row = ModelView & { providerName: string; providerOff: boolean; providerArchived: boolean };
-/** How the lines are grouped; the archive and the check log are tabs of their own. */
+/** How the lines are grouped; the archive, the check log and the settings are tabs of their own. */
 type View = 'provider' | 'fingerprint';
-type Tab = View | 'archive' | 'history';
+type Tab = View | 'archive' | 'history' | 'settings';
 interface Group {
   key: string;
   /** The provider's id, in the provider view. */
   provider?: string;
+  /** The provider's keys, in the provider view. */
+  keys: KeyView[];
   title: string;
   sub: string;
   off: boolean;
@@ -508,11 +520,53 @@ const average = (values: (number | null)[]) => {
   return known.length ? known.reduce((sum, value) => sum + value, 0) / known.length : null;
 };
 
+/**
+ * The rows of an open card, in sections: by key in the provider view (when
+ * the provider has more than one), by provider in the fingerprint view.
+ */
+function sectionsOf(group: Group, view: View) {
+  const sections: { key: string; head: React.ReactNode | null; rows: Row[] }[] = [];
+  const by = (row: Row) => (view === 'provider' ? row.ref.toLowerCase() : row.provider);
+  for (const row of group.rows) {
+    const id = by(row);
+    let section = sections.find((item) => item.key === id);
+    if (!section) sections.push((section = { key: id, head: null, rows: [] }));
+    section.rows.push(row);
+  }
+  if (view === 'provider' && sections.length < 2 && group.keys.length < 2) return sections;
+  for (const section of sections) {
+    const first = section.rows[0];
+    if (view === 'provider') {
+      const key = group.keys.find((item) => item.ref.toLowerCase() === section.key);
+      section.head = (
+        <>
+          <Key size={13} />
+          <strong>{first.keyLabel}</strong>
+          {first.keyLabel !== first.ref && <small>{first.ref}</small>}
+          {key && !key.on && !key.missing && (
+            <Badge tone="muted">{tr('Key 已关闭', 'Key off')}</Badge>
+          )}
+          {key?.missing && (
+            <Badge tone="muted">{tr('Magpie 中已不存在', 'Gone from Magpie')}</Badge>
+          )}
+        </>
+      );
+    } else
+      section.head = (
+        <>
+          <strong>{first.providerName}</strong>
+          {first.providerName !== first.provider && <small>{first.provider}</small>}
+        </>
+      );
+  }
+  return sections;
+}
+
 function groupsOf(state: PageState, view: View, query: string, archived: boolean) {
   const needle = query.trim().toLowerCase();
   const matches = (row: Row) =>
     !needle ||
-    [row.provider, row.providerName, row.model, ...row.expected]
+    [row.provider, row.providerName, row.keyLabel, row.ref, row.model, ...row.expected]
       .join(' ')
       .toLowerCase()
       .includes(needle);
@@ -528,6 +582,7 @@ function groupsOf(state: PageState, view: View, query: string, archived: boolean
   const groups = new Map<string, Group>();
   const blank = (key: string, title: string, sub = ''): Group => ({
     key,
+    keys: [],
     title,
     sub,
     off: false,
@@ -545,13 +600,20 @@ function groupsOf(state: PageState, view: View, query: string, archived: boolean
               `provider:${row.provider}`,
               () => {
                 const provider = state.providers.find((item) => item.id === row.provider);
+                const single = provider && provider.keys.length === 1 ? provider.keys[0] : null;
                 return {
                   ...blank(
                     `provider:${row.provider}`,
                     row.providerName,
-                    row.providerName !== row.provider ? row.provider : '',
+                    [
+                      row.providerName !== row.provider ? row.provider : '',
+                      single ? `Key ${single.label}` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · '),
                   ),
                   provider: row.provider,
+                  keys: provider?.keys ?? [],
                   off: Boolean(provider?.off),
                   missing: Boolean(provider?.missing),
                   archived: Boolean(provider?.archived),
@@ -583,6 +645,13 @@ function groupsOf(state: PageState, view: View, query: string, archived: boolean
     if (view !== 'provider' && !archived) {
       group.uptime = average(group.rows.map((row) => row.uptime));
       group.slots = mergeSlots(group.rows.map((row) => row.slots));
+      // Fingerprint → provider → key.
+      group.rows.sort(
+        (a, b) =>
+          a.providerName.localeCompare(b.providerName) ||
+          a.keyLabel.localeCompare(b.keyLabel) ||
+          a.model.localeCompare(b.model),
+      );
     }
   const rank = (group: Group) =>
     group.rows.some((row) => row.incident)
@@ -618,7 +687,10 @@ function App() {
   const [tab, setTab] = useState<Tab>(() => {
     try {
       const saved = localStorage.getItem('mc-view');
-      return saved === 'fingerprint' || saved === 'archive' || saved === 'history'
+      return saved === 'fingerprint' ||
+        saved === 'archive' ||
+        saved === 'history' ||
+        saved === 'settings'
         ? saved
         : 'provider';
     } catch {
@@ -630,7 +702,7 @@ function App() {
     () => new Set(boot().initialProvider ? [`provider:${boot().initialProvider}`] : []),
   );
   const [query, setQuery] = useState('');
-  const [dialog, setDialog] = useState<'settings' | 'about' | null>(null);
+  const [dialog, setDialog] = useState<'about' | null>(null);
   const [pending, setPending] = useState<Set<string>>(new Set());
   const focus = useRef(boot().initialProvider || '');
 
@@ -681,7 +753,8 @@ function App() {
     return () => window.removeEventListener('message', onMessage);
   }, []);
 
-  const scope: OverviewScope = tab === 'archive' ? 'archive' : tab === 'history' ? 'none' : 'main';
+  const scope: OverviewScope =
+    tab === 'archive' ? 'archive' : tab === 'history' || tab === 'settings' ? 'none' : 'main';
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
   const load = useCallback(async () => {
@@ -809,6 +882,7 @@ function App() {
                   : tr('归档', 'Archive'),
               ],
               ['history', tr('检测记录', 'Checks')],
+              ['settings', tr('设置', 'Settings')],
             ] as const
           ).map(([value, label]) => (
             <button
@@ -823,14 +897,18 @@ function App() {
         </nav>
         <div className="page-status">
           <span className="service-dot" role="status">
-            <i className={state?.enabled && !error ? '' : 'bad'} />
+            <i
+              className={!state?.enabled || error ? 'bad' : state.online === false ? 'warn' : ''}
+            />
             {!state
               ? error
                 ? tr('服务离线', 'Offline')
                 : tr('正在连接…', 'Connecting…')
-              : state.enabled
-                ? tr('监控运行中', 'Monitoring')
-                : tr('监控未启动', 'Monitoring off')}
+              : !state.enabled
+                ? tr('监控未启动', 'Monitoring off')
+                : state.online
+                  ? tr('监控运行中', 'Monitoring')
+                  : tr('本机离线，检测暂停', 'Offline; checks paused')}
           </span>
           <button
             className="icon icon-button"
@@ -838,13 +916,6 @@ function App() {
             aria-label={tr('刷新', 'Refresh')}
           >
             <ArrowClockwise size={15} />
-          </button>
-          <button
-            className="icon icon-button"
-            onClick={() => setDialog('settings')}
-            aria-label={tr('设置', 'Settings')}
-          >
-            <Gear size={15} />
           </button>
           <button
             className="icon icon-button"
@@ -903,7 +974,7 @@ function App() {
             </span>
           </div>
         )}
-        {state && !setup && (
+        {state && !setup && tab !== 'settings' && (
           <div className="summary">
             <span>
               {tr(
@@ -938,7 +1009,7 @@ function App() {
             </span>
           </div>
         )}
-        {state && !setup && tab !== 'history' && (
+        {state && !setup && tab !== 'history' && tab !== 'settings' && (
           <div className="filters">
             <input
               type="search"
@@ -971,7 +1042,9 @@ function App() {
             </span>
           </div>
         )}
-        {state && !setup && !loaded && <div className="empty">{tr('加载中…', 'Loading…')}</div>}
+        {state && !setup && !loaded && tab !== 'settings' && (
+          <div className="empty">{tr('加载中…', 'Loading…')}</div>
+        )}
         {state && !setup && loaded && (tab === 'provider' || tab === 'fingerprint') && (
           <>
             {!groups.length && (
@@ -1011,10 +1084,10 @@ function App() {
             <CheckHistory showLine stamp={state.lastTailAt || ''} />
           </section>
         )}
+        {state && !setup && tab === 'settings' && (
+          <SettingsPage state={state} onPolicy={() => void load()} />
+        )}
       </main>
-      {dialog === 'settings' && state && (
-        <SettingsDialog state={state} onClose={() => setDialog(null)} />
-      )}
       {dialog === 'about' && (
         <AboutDialog version={state?.version} onClose={() => setDialog(null)} />
       )}
@@ -1107,8 +1180,8 @@ function GroupCard({
                   `${group.rows.length} model${group.rows.length === 1 ? '' : 's'}`,
                 )
               : tr(
-                  `${group.rows.length} 个 provider`,
-                  `${group.rows.length} provider${group.rows.length === 1 ? '' : 's'}`,
+                  `${new Set(group.rows.map((row) => row.provider)).size} 个 provider · ${group.rows.length} 条线路`,
+                  `${new Set(group.rows.map((row) => row.provider)).size} providers · ${group.rows.length} lines`,
                 )}
           </span>
         </button>
@@ -1162,17 +1235,22 @@ function GroupCard({
       )}
       {open && (
         <div className="group-rows">
-          {group.rows.map((row) => (
-            <ModelRow
-              key={row.line}
-              row={row}
-              view={view}
-              archiveList={archiveList}
-              enabled={enabled}
-              pending={pending}
-              references={references}
-              actions={actions}
-            />
+          {sectionsOf(group, view).map((section) => (
+            <React.Fragment key={section.key}>
+              {section.head && <div className="group-section">{section.head}</div>}
+              {section.rows.map((row) => (
+                <ModelRow
+                  key={row.line}
+                  row={row}
+                  view={view}
+                  archiveList={archiveList}
+                  enabled={enabled}
+                  pending={pending}
+                  references={references}
+                  actions={actions}
+                />
+              ))}
+            </React.Fragment>
           ))}
         </div>
       )}
@@ -1200,8 +1278,8 @@ function ModelRow({
   const [history, setHistory] = useState(false);
   const status = rowStatus(row);
   const check = row.check;
-  const title = view === 'provider' ? row.model : row.providerName;
-  const sub = view === 'provider' ? '' : row.model;
+  const title = row.model;
+  const sub = view === 'provider' ? '' : `Key ${row.keyLabel}`;
   const configuring = pending.has(`config:${row.line}`);
   const options = useMemo(() => {
     const known = new Set(references.map((option) => option.value));
@@ -1383,9 +1461,27 @@ function ModelRow({
             `quarantined ${ago(row.incident.createdAt)}`,
           )}
           {' · '}
-          {tr(`${ago(row.incident.retryAt)}复测`, `retest ${ago(row.incident.retryAt)}`)}
-          {row.incident.kind === 'provider' &&
-            tr('（已关闭整个 provider）', ' (the whole provider is off)')}
+          {row.incident.kind === 'model'
+            ? tr(
+                `已从 Key ${row.keyLabel} 的模型列表移除`,
+                `taken off key ${row.keyLabel}'s models`,
+              )
+            : row.incident.kind === 'key'
+              ? tr(
+                  `这个模型是 Key ${row.keyLabel} 唯一的模型，已关闭这把 Key`,
+                  `the key ${row.keyLabel} served only this model, so it is off`,
+                )
+              : tr(
+                  `Key ${row.keyLabel} 是这个 provider 唯一的 Key，已关闭 provider`,
+                  `key ${row.keyLabel} is the provider's only one, so the provider is off`,
+                )}
+          {' · '}
+          {row.incident.permanent
+            ? tr(
+                `永久隔离：${row.incident.permanent.reason}。不再自动复测；打开常态监测或手动解除隔离可恢复复测`,
+                `off for good: ${row.incident.permanent.reason}. No retest of its own accord; turn on always-watch or release it by hand`,
+              )
+            : tr(`${ago(row.incident.retryAt)}复测`, `retest ${ago(row.incident.retryAt)}`)}
         </div>
       )}
       {row.anomalies.length > 0 && !row.incident && (
@@ -1537,7 +1633,7 @@ function CheckHistory({
                     </span>
                     <small>{clock(check.at)}</small>
                   </td>
-                  {showLine && <td className="line">{check.line}</td>}
+                  {showLine && <td className="line">{check.name || check.line}</td>}
                   <td>{triggerLabel(check.trigger)}</td>
                   <td>
                     <Badge
@@ -1643,6 +1739,26 @@ function CheckDetails({ check }: { check: LineCheck }) {
           </p>
         )}
       </section>
+      {check.tries?.length ? (
+        <section>
+          <h4>{tr('用量日志里的探针请求', 'Probe tries in the usage log')}</h4>
+          <ul>
+            {check.tries.map((item, index) => (
+              <li key={index}>
+                <span className="num">#{index + 1}</span>
+                <span className={item.ok ? 'ok' : 'bad'}>
+                  {item.status ? `HTTP ${item.status}` : tr('无状态码', 'No status')}
+                  {item.ok ? '' : tr(' · 失败', ' · failed')}
+                </span>
+                {item.out !== undefined
+                  ? tr(` · 输出 ${item.out} token`, ` · ${item.out} out`)
+                  : ''}
+                {item.err && <span className="detail-error"> · {item.err}</span>}
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
       <section>
         <h4>{tr('回复样本', 'Reply samples')}</h4>
         {states.length ? (
@@ -1854,15 +1970,185 @@ function SetupGuide({ state }: { state: PageState }) {
   );
 }
 
-function SettingsDialog({ state, onClose }: { state: PageState; onClose: () => void }) {
+/** The settings tab: the plugin's connection and the permanent-quarantine policy, each a card. */
+function SettingsPage({ state, onPolicy }: { state: PageState; onPolicy: () => void }) {
   return (
-    <Dialog title={tr('设置', 'Settings')} onClose={onClose}>
-      <SettingsForm state={state} onCancel={onClose} />
-    </Dialog>
+    <div className="settings-page">
+      <section className="group set-card">
+        <header className="set-head">
+          <h2>{tr('连接', 'Connection')}</h2>
+          <p>
+            {tr(
+              '保存在 Magpie 为本插件保存的选项里。保存后 Magpie 会重启插件服务，页面随后自动重新连接。',
+              'Kept in the options Magpie stores for this plugin. Saving restarts the plugin service, and this page reconnects.',
+            )}
+          </p>
+        </header>
+        <SettingsForm state={state} />
+      </section>
+      <PolicyCard policy={state.policy} enabled={state.enabled} onSaved={onPolicy} />
+    </div>
   );
 }
 
-function SettingsForm({ state, onCancel }: { state: PageState; onCancel?: () => void }) {
+function SetRow({
+  title,
+  hint,
+  children,
+}: {
+  title: string;
+  hint?: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="set-row">
+      <div className="set-label">
+        <strong>{title}</strong>
+        {hint && <small>{hint}</small>}
+      </div>
+      <div className="set-control">{children}</div>
+    </div>
+  );
+}
+
+/** A whole number field that saves on blur or Enter. */
+function NumberField({
+  value,
+  min,
+  max,
+  suffix,
+  disabled,
+  onSave,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  suffix: string;
+  disabled?: boolean;
+  onSave: (value: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(value));
+  useEffect(() => setDraft(String(value)), [value]);
+  const commit = () => {
+    const next = Math.round(Number(draft));
+    if (!Number.isFinite(next) || next < min || next > max) return setDraft(String(value));
+    if (next !== value) onSave(next);
+  };
+  return (
+    <span className="set-number">
+      <input
+        inputMode="numeric"
+        value={draft}
+        disabled={disabled}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={commit}
+        onKeyDown={(event) => event.key === 'Enter' && (event.target as HTMLInputElement).blur()}
+      />
+      <span>{suffix}</span>
+    </span>
+  );
+}
+
+function PolicyCard({
+  policy,
+  enabled,
+  onSaved,
+}: {
+  policy: Policy;
+  enabled: boolean;
+  onSaved: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState('');
+  const save = async (patch: Record<string, unknown>) => {
+    setBusy(true);
+    setProblem('');
+    try {
+      await api('api/policy', patch);
+      onSaved();
+    } catch (e) {
+      setProblem(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const off = !enabled || busy;
+  return (
+    <section className="group set-card">
+      <header className="set-head">
+        <h2>{tr('永久隔离', 'Off for good')}</h2>
+        <p>
+          {tr(
+            '隔离的线路每 2 小时复测一次。满足下面任一条件时改为永久隔离：这把 Key 的这个模型保持关闭，不再自动复测。按 7 天内的 2 小时时段计算。开了常态监测的线路不会永久隔离；对永久隔离的线路打开常态监测，或手动解除隔离，都会恢复复测。',
+            'A quarantined line is retested every two hours. Meeting either rule below turns it off for good: the model stays off this key and is not retested of its own accord. Rules count the two-hour slots of the last seven days. A line set to always watch is never off for good; turning always-watch on, or releasing it by hand, brings the retests back.',
+          )}
+        </p>
+      </header>
+      <SetRow
+        title={tr('按不符时段数', 'By bad slots')}
+        hint={tr(
+          '7 天内累计这么多个时段的检测结果是指纹不符。',
+          'This many slots in seven days had a mismatch verdict.',
+        )}
+      >
+        <NumberField
+          value={policy.slots.count}
+          min={1}
+          max={84}
+          suffix={tr('个时段', 'slots')}
+          disabled={off || !policy.slots.on}
+          onSave={(count) => void save({ slots: { count } })}
+        />
+        <Toggle
+          on={policy.slots.on}
+          label={tr('启用', 'On')}
+          hint={tr('按不符时段数永久隔离', 'Off for good by bad slots')}
+          disabled={off}
+          onChange={(on) => void save({ slots: { on } })}
+        />
+      </SetRow>
+      <SetRow
+        title={tr('按不符比例', 'By share')}
+        hint={tr(
+          '7 天内有检测结论的时段里，不符的占比达到这个比例；检测过的时段太少时不算。',
+          'Of the slots with a verdict in seven days, this share or more were mismatches; too few judged slots do not count.',
+        )}
+      >
+        <NumberField
+          value={Math.round(policy.share.share * 100)}
+          min={5}
+          max={100}
+          suffix="%"
+          disabled={off || !policy.share.on}
+          onSave={(share) => void save({ share: { share: share / 100 } })}
+        />
+        <NumberField
+          value={policy.share.minSlots}
+          min={1}
+          max={84}
+          suffix={tr('个时段起算', 'slots at least')}
+          disabled={off || !policy.share.on}
+          onSave={(minSlots) => void save({ share: { minSlots } })}
+        />
+        <Toggle
+          on={policy.share.on}
+          label={tr('启用', 'On')}
+          hint={tr('按不符比例永久隔离', 'Off for good by share')}
+          disabled={off}
+          onChange={(on) => void save({ share: { on } })}
+        />
+      </SetRow>
+      {problem && (
+        <div className="notice error set-notice">
+          <WarningCircle size={16} />
+          <span>{problem}</span>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function SettingsForm({ state }: { state: PageState }) {
   const [values, setValues] = useState({ apiKey: '', adminKey: '', port: '' });
   const [phase, setPhase] = useState<'loading' | 'ready' | 'unavailable' | 'saving' | 'saved'>(
     'loading',
@@ -1928,17 +2214,24 @@ function SettingsForm({ state, onCancel }: { state: PageState; onCancel?: () => 
     }
   };
   const editable = phase === 'ready' || phase === 'saving';
+  const status = (set: boolean) =>
+    set ? tr('当前服务：已设置', 'Service: set') : tr('当前服务：未设置', 'Service: not set');
   return (
     <div className="settings">
-      <p className="hint">
-        {tr(
-          '这些设置保存在 Magpie 为本插件保存的选项里。保存后 Magpie 会重启插件服务，页面随后自动重新连接。',
-          'These settings are kept in the options Magpie stores for this plugin. Saving restarts the plugin service, and this page reconnects.',
-        )}
-      </p>
-      <label>
-        <span>Admin Key</span>
+      <SetRow
+        title="Admin Key"
+        hint={
+          <>
+            {tr(
+              '开了管理 API 的网关密钥。读取 provider 和 Key、隔离和恢复模型；不设置则监控不启动。',
+              'A gateway key with the management API on. Reads providers and keys, quarantines and restores models; monitoring stays off without it.',
+            )}{' '}
+            {status(state.config.adminKey)}
+          </>
+        }
+      >
         <input
+          className="set-input"
           type={reveal ? 'text' : 'password'}
           value={values.adminKey}
           disabled={!editable}
@@ -1946,90 +2239,81 @@ function SettingsForm({ state, onCancel }: { state: PageState; onCancel?: () => 
           placeholder={tr('开了管理 API 的网关密钥', 'A gateway key with the management API on')}
           onChange={(event) => setValues({ ...values, adminKey: event.target.value })}
         />
-        <small>
-          {tr(
-            '用于读取 provider、隔离和恢复模型；不设置则监控不启动。',
-            'Reads providers and quarantines or restores models; monitoring stays off without it.',
-          )}
-          {state.config.adminKey
-            ? tr('当前服务：已设置', ' Service: set')
-            : tr('当前服务：未设置', ' Service: not set')}
-        </small>
-      </label>
-      <label>
-        <span>API Key</span>
+      </SetRow>
+      <SetRow
+        title="API Key"
+        hint={
+          <>
+            {tr(
+              '发指纹探针用，要能请求被检测的 Key 和模型；留空就用 Admin Key。',
+              'Sends the fingerprint probes and must reach the keys and models checked; empty uses the Admin Key.',
+            )}{' '}
+            {status(state.config.apiKey)}
+          </>
+        }
+      >
         <input
+          className="set-input"
           type={reveal ? 'text' : 'password'}
           value={values.apiKey}
           disabled={!editable}
           autoComplete="off"
-          placeholder={tr('留空则用上面的 Admin Key', 'Empty: the Admin Key above')}
+          placeholder={tr('留空则用 Admin Key', 'Empty: the Admin Key')}
           onChange={(event) => setValues({ ...values, apiKey: event.target.value })}
         />
-        <small>
-          {tr(
-            '用于发指纹探针请求，要能请求被检测的 provider/模型；留空就用 Admin Key 发。',
-            'Sends the fingerprint probes and must reach the providers checked; empty uses the Admin Key.',
-          )}
-          {state.config.apiKey
-            ? tr('当前服务：已设置', ' Service: set')
-            : tr('当前服务：未设置', ' Service: not set')}
-        </small>
-      </label>
-      <label>
-        <span>{tr('端口', 'Port')}</span>
+      </SetRow>
+      <SetRow
+        title={tr('端口', 'Port')}
+        hint={tr(
+          `插件本地服务的端口，留空用默认 ${DEFAULT_PORT}。当前服务：${state.config.port}`,
+          `The plugin service's local port; empty uses ${DEFAULT_PORT}. Service: ${state.config.port}`,
+        )}
+      >
         <input
+          className="set-input short"
           inputMode="numeric"
           value={values.port}
           disabled={!editable}
           placeholder={String(DEFAULT_PORT)}
           onChange={(event) => setValues({ ...values, port: event.target.value })}
         />
-        <small>
-          {tr(
-            `插件本地服务的端口，留空用默认 ${DEFAULT_PORT}。当前服务：${state.config.port}`,
-            `The plugin service's local port; empty uses ${DEFAULT_PORT}. Service: ${state.config.port}`,
-          )}
-        </small>
-      </label>
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={reveal}
-          onChange={(event) => setReveal(event.target.checked)}
-        />
-        {tr('显示密钥', 'Show keys')}
-      </label>
+      </SetRow>
       {phase === 'unavailable' && (
-        <div className="notice warn">
+        <div className="notice warn set-notice">
           <WarningCircle size={16} />
           <span>
             {tr(
-              '只有在 Magpie 窗口里打开本页时才能修改设置；单独运行服务时用环境变量 MAGPIE_FINGERPRINT_API_KEY、MAGPIE_FINGERPRINT_ADMIN_KEY、MAGPIE_FINGERPRINT_PORT。',
-              'Settings can be changed only with this page open in Magpie; a standalone service reads MAGPIE_FINGERPRINT_API_KEY, MAGPIE_FINGERPRINT_ADMIN_KEY and MAGPIE_FINGERPRINT_PORT.',
+              '只有在 Magpie 窗口里打开本页时才能修改连接设置；单独运行服务时用环境变量 MAGPIE_FINGERPRINT_API_KEY、MAGPIE_FINGERPRINT_ADMIN_KEY、MAGPIE_FINGERPRINT_PORT。',
+              'Connection settings can be changed only with this page open in Magpie; a standalone service reads MAGPIE_FINGERPRINT_API_KEY, MAGPIE_FINGERPRINT_ADMIN_KEY and MAGPIE_FINGERPRINT_PORT.',
             )}
           </span>
         </div>
       )}
       {problem && (
-        <div className="notice error">
+        <div className="notice error set-notice">
           <WarningCircle size={16} />
           <span>{problem}</span>
         </div>
       )}
       {phase === 'saved' && (
-        <div className="notice ok">
+        <div className="notice ok set-notice">
           <CircleNotch size={16} className="spin" />
           <span>{tr('已保存，插件服务正在重启…', 'Saved; the plugin service is restarting…')}</span>
         </div>
       )}
-      <div className="dialog-actions">
-        {onCancel && (
-          <button className="text" onClick={onCancel}>
-            {tr('取消', 'Cancel')}
-          </button>
-        )}
-        <button className="text primary" disabled={phase !== 'ready'} onClick={() => void save()}>
+      <div className="set-foot">
+        <Toggle
+          on={reveal}
+          label={tr('显示密钥', 'Show keys')}
+          hint={tr('显示输入框里的密钥', 'Show the keys in the fields')}
+          onChange={setReveal}
+        />
+        <button
+          type="button"
+          className="ctl primary"
+          disabled={phase !== 'ready'}
+          onClick={() => void save()}
+        >
           {phase === 'saving' ? tr('保存中…', 'Saving…') : tr('保存', 'Save')}
         </button>
       </div>

@@ -8,7 +8,7 @@ import {
   lineKey,
   normalizeModel,
   planQuarantine,
-  planRestore,
+  refOf,
   sameModel,
   splitLine,
 } from '../src/lines';
@@ -27,7 +27,10 @@ describe('line identity', () => {
     expect(normalizeModel('GPT_5__mini')).toBe('gpt-5-mini');
     expect(sameModel('claude-opus-5.5', 'claude-opus-5-5')).toBe(true);
     expect(sameModel('claude-opus-5-5', 'claude-sonnet-5-5')).toBe(false);
-    expect(lineKey('acme', 'm1')).toBe('acme/m1');
+    expect(lineKey('acme', 'K1', 'm1')).toBe('acme/K1/m1');
+    expect(refOf({ providerKeyId: ' K1 ', providerAccount: 'A@x' })).toBe('K1');
+    expect(refOf({ providerAccount: 'Bob@X.com' })).toBe('bob@x.com');
+    expect(refOf({})).toBe('');
   });
 
   test('resolves the model a relay id claims, and nothing looser', () => {
@@ -41,121 +44,71 @@ describe('line identity', () => {
     expect(claimedModel('gpt-6.2-sol-max', bank)).toBeNull();
   });
 
-  test('splits only on the first slash and rejects fragments', () => {
-    expect(splitLine('acme/vendor/model')).toEqual({ provider: 'acme', model: 'vendor/model' });
+  test('splits on the first two slashes and rejects fragments', () => {
+    expect(splitLine('acme/K1/vendor/model')).toEqual({
+      provider: 'acme',
+      ref: 'K1',
+      model: 'vendor/model',
+    });
+    expect(splitLine('acme/model')).toBeNull();
     expect(splitLine('acme')).toBeNull();
-    expect(splitLine('/model')).toBeNull();
-    expect(splitLine('acme/')).toBeNull();
+    expect(splitLine('/K1/model')).toBeNull();
+    expect(splitLine('acme//model')).toBeNull();
+    expect(splitLine('acme/K1/')).toBeNull();
   });
 });
 
 describe('quarantine plans', () => {
-  test('narrows each active key to every other model', () => {
-    const plan = planQuarantine(provider(), 'm1');
+  test('narrows only the named key to every other model', () => {
+    const plan = planQuarantine(provider(), 'KEY1', 'm1');
     expect(plan.kind).toBe('model');
     expect(plan.alreadyOff).toBe(false);
-    expect(plan.snapshots).toEqual([{ ref: 'KEY1', allow: null }]);
-    expect(plan.updates).toEqual([{ ref: 'KEY1', allow: ['m2'] }]);
+    expect(plan.snapshot).toEqual({ ref: 'KEY1', allow: null });
+    expect(plan.allow).toEqual(['m2']);
+  });
+
+  test('bases a full key on what Magpie says it serves', () => {
+    const plan = planQuarantine(provider({ models: [] }), 'KEY1', 'm1', ['m1', 'm3']);
+    expect(plan.allow).toEqual(['m3']);
   });
 
   test('remembers an existing allow list exactly', () => {
-    const plan = planQuarantine(provider({ accountModels: { key1: ['m1', 'm2'] } }), 'm1');
-    expect(plan.snapshots).toEqual([{ ref: 'KEY1', allow: ['m1', 'm2'] }]);
-    expect(plan.updates).toEqual([{ ref: 'KEY1', allow: ['m2'] }]);
+    const plan = planQuarantine(provider({ accountModels: { key1: ['m1', 'm2'] } }), 'KEY1', 'm1');
+    expect(plan.snapshot).toEqual({ ref: 'KEY1', allow: ['m1', 'm2'] });
+    expect(plan.allow).toEqual(['m2']);
   });
 
-  test('falls back to the provider when excluding the model leaves nothing', () => {
-    const plan = planQuarantine(provider({ accountModels: { key1: ['m1'] } }), 'm1');
-    expect(plan.kind).toBe('provider');
-    expect(plan.updates).toEqual([]);
-    expect(plan.snapshots).toEqual([]);
-    expect(plan.alreadyOff).toBe(false);
+  test('leaves other keys alone', () => {
+    const plan = planQuarantine(
+      provider({ keyList: [{ id: 'KEY1' }, { id: 'KEY2' }], accountModels: { key2: ['m1'] } }),
+      'KEY1',
+      'm1',
+    );
+    expect(plan.snapshot.ref).toBe('KEY1');
+    expect(plan.allow).toEqual(['m2']);
+  });
+
+  test('switches the key off when the model is all it served', () => {
+    const plan = planQuarantine(provider({ accountModels: { key1: ['m1'] } }), 'KEY1', 'm1');
+    expect(plan.kind).toBe('key');
+    expect(plan.allow).toEqual([]);
+    expect(plan.snapshot).toEqual({ ref: 'KEY1', allow: ['m1'] });
   });
 
   test('does not claim work when the model is already excluded', () => {
-    const plan = planQuarantine(provider({ accountModels: { key1: ['m2'] } }), 'm1');
+    const plan = planQuarantine(provider({ accountModels: { key1: ['m2'] } }), 'KEY1', 'm1');
     expect(plan.kind).toBe('model');
     expect(plan.alreadyOff).toBe(true);
-    expect(plan.updates).toEqual([]);
   });
 
-  test('an off provider is already off and must not be adopted', () => {
-    const plan = planQuarantine(provider({ off: true }), 'm1');
-    expect(plan.kind).toBe('provider');
-    expect(plan.alreadyOff).toBe(true);
-    expect(plan.snapshots).toEqual([]);
-  });
-
-  test('a provider without keys still gets a model-level attempt', () => {
-    const plan = planQuarantine(provider({ keyList: [], account: { user: 'bob' } }), 'm1');
-    expect(plan.kind).toBe('model');
-    expect(plan.updates).toEqual([{ ref: 'bob', allow: ['m2'] }]);
-  });
-
-  test('narrows every known account, not only the active one', () => {
+  test('an account is named by its login, lowercased', () => {
     const plan = planQuarantine(
-      provider({
-        keyList: [],
-        account: { user: 'alice' },
-        accountModels: { bob: ['m1', 'm2'], carol: [] },
-      }),
+      provider({ keyList: [], accountModels: { bob: ['m1', 'm2'] } }),
+      'bob',
       'm1',
     );
-    expect(plan.kind).toBe('model');
-    expect(plan.updates).toEqual([
-      { ref: 'alice', allow: ['m2'] },
-      { ref: 'bob', allow: ['m2'] },
-      { ref: 'carol', allow: ['m2'] },
-    ]);
-    expect(plan.snapshots).toEqual([
-      { ref: 'alice', allow: null },
-      { ref: 'bob', allow: ['m1', 'm2'] },
-      { ref: 'carol', allow: null },
-    ]);
-  });
-
-  test('narrows every remembered sign-in, not only the active account', () => {
-    const plan = planQuarantine(
-      provider({
-        keyList: [],
-        account: {
-          user: 'alice',
-          logins: [{ user: 'alice', on: true }, { user: 'bob', on: false }, { user: 'Carol' }],
-        },
-      }),
-      'm1',
-    );
-    expect(plan.kind).toBe('model');
-    expect(plan.updates).toEqual([
-      { ref: 'alice', allow: ['m2'] },
-      { ref: 'bob', allow: ['m2'] },
-      { ref: 'Carol', allow: ['m2'] },
-    ]);
-  });
-
-  test('a sign-in already narrowed is not narrowed twice', () => {
-    const plan = planQuarantine(
-      provider({
-        keyList: [],
-        account: { user: 'Alice', logins: [{ user: 'alice' }] },
-        accountModels: { alice: ['m2'] },
-      }),
-      'm1',
-    );
-    expect(plan.updates).toEqual([]);
-    expect(plan.alreadyOff).toBe(true);
-  });
-
-  test('restore writes back null as an empty allow list', () => {
-    expect(
-      planRestore([
-        { ref: 'K', allow: null },
-        { ref: 'J', allow: ['m2'] },
-      ]),
-    ).toEqual([
-      { ref: 'K', allow: [] },
-      { ref: 'J', allow: ['m2'] },
-    ]);
+    expect(plan.snapshot).toEqual({ ref: 'bob', allow: ['m1', 'm2'] });
+    expect(plan.allow).toEqual(['m2']);
   });
 });
 
@@ -193,10 +146,10 @@ describe('routing groups', () => {
 
   test('finds every group that can route a line', () => {
     expect(
-      groupsUsing(groups, 'acme/m2')
+      groupsUsing(groups, 'acme/K1/m2')
         .map((item) => item.group.id)
         .sort(),
     ).toEqual(['inner', 'outer']);
-    expect(groupsUsing(groups, 'acme/m9')).toEqual([]);
+    expect(groupsUsing(groups, 'acme/K1/m9')).toEqual([]);
   });
 });

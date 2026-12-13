@@ -1,4 +1,4 @@
-import { lineKey } from './lines';
+import { lineKey, refOf } from './lines';
 import type { UsageRow } from './usage-tail';
 import {
   isMagpieProbe,
@@ -56,6 +56,12 @@ export interface Sample {
   tier: string;
   /** A cold miss in its conversation (COLD). */
   cold: boolean;
+  /** Output tokens the row counted. */
+  out: number;
+  /** Magpie's error text for a failed try, cut short. */
+  err?: string;
+  /** A failure while this machine was offline: counted nowhere. */
+  forgiven?: boolean;
 }
 
 /** One line's tries inside one slot, as the strip and the charts read them. */
@@ -89,6 +95,7 @@ export interface WindowStats {
 
 interface LineEntry {
   provider: string;
+  ref: string;
   model: string;
   samples: Sample[];
   /** Each conversation's latest request, for cold misses. */
@@ -121,7 +128,11 @@ export class LineStats {
   /** Slots changed since the last drain, as `line\nstart`. */
   private touched = new Set<string>();
 
-  /** Takes one usage row; returns its line and sample, or nothing for a row that is no line's. */
+  /**
+   * Takes one usage row; returns its line and sample, or nothing for a row
+   * that is no line's. A row that names no key or account (Magpie's older
+   * rows, and tries turned away before any key was picked) is no line's.
+   */
   ingest(
     row: UsageRow,
     own: boolean,
@@ -131,14 +142,16 @@ export class LineStats {
     if (isMagpieProbe(row)) return;
     const provider = row.provider.trim();
     const model = row.model.trim();
-    if (!provider || !model) return;
+    const ref = refOf(row);
+    if (!provider || !model || !ref || provider.includes('/') || ref.includes('/')) return;
     const parsed = row.t ? Date.parse(row.t) : now;
     const at = Number.isFinite(parsed) ? parsed : now;
-    const key = lineKey(provider, model);
+    const key = lineKey(provider, ref, model);
     let line = this.lines.get(key);
     if (!line) {
       line = {
         provider,
+        ref,
         model,
         samples: [],
         sessions: new Map(),
@@ -160,7 +173,10 @@ export class LineStats {
       session: typeof row.session === 'string' ? row.session : '',
       tier: tierOf(row),
       cold: false,
+      out: Number.isFinite(Number(row.out)) ? Number(row.out) : 0,
     };
+    if (sample.try.failed && typeof row.err === 'string' && row.err)
+      sample.err = row.err.slice(0, 300);
     if (!own && sample.session && sample.try.counted && !sample.try.failed) {
       const before = line.sessions.get(sample.session);
       if (!before || before.at <= at) {
@@ -206,6 +222,34 @@ export class LineStats {
     }
     this.touched.add(`${key}\n${start}`);
     return { line: key, sample };
+  }
+
+  /**
+   * Failures that ended inside a span this machine was offline: not the
+   * line's fault, so they leave the slot totals and every window. Returns
+   * how many were forgiven.
+   */
+  forgive(from: number, to: number) {
+    let count = 0;
+    for (const [key, line] of this.lines)
+      for (const sample of line.samples) {
+        if (sample.forgiven || !sample.try.failed || sample.end < from || sample.end > to) continue;
+        sample.forgiven = true;
+        count++;
+        const start = slotStart(sample.at);
+        const slot = line.slots.get(start);
+        if (slot) {
+          if (sample.own) {
+            slot.ownTries = Math.max(0, slot.ownTries - 1);
+            slot.ownFailed = Math.max(0, slot.ownFailed - 1);
+          } else {
+            slot.tries = Math.max(0, slot.tries - 1);
+            slot.failed = Math.max(0, slot.failed - 1);
+          }
+          this.touched.add(`${key}\n${start}`);
+        }
+      }
+    return count;
   }
 
   /** Drops per-request samples past the baseline's reach; slot totals stay. */
@@ -292,6 +336,7 @@ export class LineStats {
       if (sample.own && !options.own) continue;
       if (options.tier !== undefined && sample.tier !== options.tier) continue;
       if (options.skip?.(sample.at)) continue;
+      if (sample.forgiven) continue;
       const item = sample.try;
       if (item.canceled) canceledCount++;
       else if (item.counted) {

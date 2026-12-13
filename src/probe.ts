@@ -19,12 +19,20 @@ type Ticket = {
   remaining: number;
   observations: Observed[];
   session: string;
+  /** X-Magpie-Account: the key or account every request is pinned to. */
+  pin?: string;
 };
 
 export interface ProbeTarget {
   provider: string;
   model: string;
   api: Api;
+  /**
+   * The key or account to send through ("<provider>/<id>", Magpie's
+   * X-Magpie-Account): nothing else is tried in its place, so the verdict
+   * is that key's. A key turned off is still reached this way.
+   */
+  pin?: string;
   /** The reference models a reply may match; the model's own id when unset or empty. */
   expected?: string[];
 }
@@ -151,6 +159,7 @@ export class ProbeTransport {
     const headers = new Headers({ 'content-type': 'application/json' });
     if (this.gateway.key) headers.set('authorization', `Bearer ${this.gateway.key}`);
     headers.set('x-magpie-session', ticket.session);
+    if (ticket.pin) headers.set('x-magpie-account', ticket.pin);
     // A keyed caller is one the gateway is "shared with": Magpie strips
     // X-Magpie-Provider and X-Magpie-Model from its replies
     // (internal/gateway/routing_untold.go). Another Magpie is still told them,
@@ -207,6 +216,7 @@ export class ProbeTransport {
   open(
     session: string,
     requests = 3,
+    pin?: string,
   ): { baseUrl: string; apiKey: string; observed: () => Observed[] } {
     const server = this.ensure();
     const id = crypto.randomUUID();
@@ -217,6 +227,7 @@ export class ProbeTransport {
       remaining: Math.max(1, requests),
       observations: [],
       session,
+      ...(pin ? { pin } : {}),
     };
     this.tickets.set(id, ticket);
     return {
@@ -246,7 +257,7 @@ export async function fingerprint(
 ): Promise<ProbeResult> {
   const started = Date.now();
   const session = `mc-${crypto.randomUUID()}`;
-  const endpoint = transport.open(session);
+  const endpoint = transport.open(session, 3, target.pin);
   try {
     const result = await detector.detect(
       {

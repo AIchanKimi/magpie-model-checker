@@ -1,7 +1,22 @@
 import type { AdminGroup, AdminProvider } from './magpie-admin';
 
-/** A line is one provider serving one model: what an incident quarantines. */
-export const lineKey = (provider: string, model: string) => `${provider}/${model}`;
+/**
+ * A line is one key (or signed-in account) of a provider serving one model:
+ * what is watched, checked and quarantined. Keys of one relay can sit in
+ * different upstream groups, so each is its own line. `ref` is how Magpie's
+ * account-model lists name it: a key's id, or an account's login lowercased.
+ */
+export const lineKey = (provider: string, ref: string, model: string) =>
+  `${provider}/${ref}/${model}`;
+
+/** The key or account a usage row went through, as `lineKey` takes it. */
+export function refOf(row: { providerKeyId?: unknown; providerAccount?: unknown }): string {
+  if (typeof row.providerKeyId === 'string' && row.providerKeyId.trim())
+    return row.providerKeyId.trim();
+  if (typeof row.providerAccount === 'string' && row.providerAccount.trim())
+    return row.providerAccount.trim().toLowerCase();
+  return '';
+}
 
 /** Vendor ids differ in punctuation ("claude-opus-5.5" and "-5-5"). */
 export function normalizeModel(id: string): string {
@@ -35,93 +50,85 @@ export function claimedModel(model: string, bank: { has(id: string): boolean }):
   return null;
 }
 
-export function splitLine(line: string): { provider: string; model: string } | null {
-  const at = line.indexOf('/');
-  if (at <= 0 || at >= line.length - 1) return null;
-  return { provider: line.slice(0, at), model: line.slice(at + 1) };
+export interface LineParts {
+  provider: string;
+  ref: string;
+  model: string;
 }
 
+/** provider and ref never hold a slash; a model id may. */
+export function splitLine(line: string): LineParts | null {
+  const first = line.indexOf('/');
+  if (first <= 0) return null;
+  const second = line.indexOf('/', first + 1);
+  if (second <= first + 1 || second >= line.length - 1) return null;
+  return {
+    provider: line.slice(0, first),
+    ref: line.slice(first + 1, second),
+    model: line.slice(second + 1),
+  };
+}
+
+/** `provider/model`, as routing groups and the gateway's catalog name a line. */
+export const routeOf = (parts: LineParts) => `${parts.provider}/${parts.model}`;
+
 /**
- * Quarantine plan for a provider/model. Model level narrows each account or key
- * to every model but the bad one; the provider is switched off only when that
- * would leave nothing served. `snapshots` keep what the account served before,
- * so a passing retest can put it back exactly.
+ * Quarantine plan for one key's (or account's) model: the key's allow list
+ * without the model, or, when the model is all it served, the key off. The
+ * provider's other keys and the key's other models are left alone. The
+ * snapshot keeps what the key served before, so a pass puts it back exactly.
  */
 export interface AllowSnapshot {
-  /** The account's or key's ref, as the management API takes it. */
+  /** The key's or account's ref, as the management API takes it. */
   ref: string;
   /** Its allow list before the incident; null when it served every model. */
   allow: string[] | null;
 }
 
 export interface QuarantinePlan {
-  kind: 'model' | 'provider';
-  snapshots: AllowSnapshot[];
-  updates: { ref: string; allow: string[] }[];
-  /** The model was already off for every account; nothing needs writing. */
+  /** model: the allow list narrowed; key: the key (or account) switched off. */
+  kind: 'model' | 'key';
+  snapshot: AllowSnapshot;
+  /** The allow list to write, for `model`. */
+  allow: string[];
+  /** The key does not serve the model already: nothing needs writing. */
   alreadyOff: boolean;
 }
 
 const unique = (values: string[]) => [...new Set(values.filter(Boolean))];
 
-function accountRefs(provider: AdminProvider): string[] {
-  const keys = (provider.keyList || []).filter((key) => key.on !== false).map((key) => key.id);
-  const refs = [
-    ...keys,
-    // Subscription accounts: the active one, every sign-in Magpie remembers,
-    // and any account the user already narrowed (accountModels). A model
-    // stays reachable through any account that was left alone, so all of
-    // them are narrowed.
-    ...(provider.account?.user ? [provider.account.user] : []),
-    ...(provider.account?.logins || []).flatMap((login) => (login.user ? [login.user] : [])),
-    ...Object.keys(provider.accountModels || {}),
-  ];
-  // accountModels keys are lowercase; keep the first spelling of each ref.
-  const seen = new Set<string>();
-  return refs.filter((ref) => {
-    const key = ref.trim().toLowerCase();
-    if (!key || seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+/** The allow list Magpie keeps for a ref, undefined when it serves every model. */
+export function allowOf(provider: AdminProvider, ref: string): string[] | undefined {
+  const list = provider.accountModels?.[ref.toLowerCase()] ?? provider.accountModels?.[ref];
+  return list && list.length ? list : undefined;
 }
 
-export function planQuarantine(provider: AdminProvider, model: string): QuarantinePlan {
-  const refs = accountRefs(provider);
-  if (!refs.length || provider.off) {
-    return { kind: 'provider', snapshots: [], updates: [], alreadyOff: Boolean(provider.off) };
-  }
-  const offered = unique([
+/**
+ * `served` is what the key can be asked for now (Magpie's accounts list),
+ * the base of an allow list for a key that served every model.
+ */
+export function planQuarantine(
+  provider: AdminProvider,
+  ref: string,
+  model: string,
+  served: string[] = [],
+): QuarantinePlan {
+  const current = allowOf(provider, ref);
+  const snapshot: AllowSnapshot = { ref, allow: current ? [...current] : null };
+  if (current && !current.some((id) => sameModel(id, model)))
+    return { kind: 'model', snapshot, allow: current, alreadyOff: true };
+  const base = current ?? unique([...served, ...(provider.models || []).map((item) => item.id)]);
+  const allow = base.filter((id) => !sameModel(id, model));
+  return { kind: allow.length ? 'model' : 'key', snapshot, allow, alreadyOff: false };
+}
+
+/** The picker's list for a provider, so a model the vendor adds later is not taken for one removed. */
+export function offeredOf(provider: AdminProvider, ...more: string[]) {
+  return unique([
     ...(provider.models || []).map((item) => item.id),
-    model,
     ...Object.values(provider.accountModels || {}).flat(),
+    ...more,
   ]);
-  const snapshots: AllowSnapshot[] = [];
-  const updates: { ref: string; allow: string[] }[] = [];
-  for (const ref of refs) {
-    const current = provider.accountModels?.[ref.toLowerCase()];
-    const serves =
-      current === undefined || current.length === 0 || current.some((id) => sameModel(id, model));
-    if (!serves) continue;
-    // An empty allow list means every model; Magpie deletes the entry rather
-    // than storing [], but treat both as "served every model".
-    const snapshot = current === undefined || current.length === 0 ? null : [...current];
-    const allow = (snapshot ?? offered).filter((id) => !sameModel(id, model));
-    if (!allow.length) return { kind: 'provider', snapshots: [], updates: [], alreadyOff: false };
-    snapshots.push({ ref, allow: snapshot });
-    updates.push({ ref, allow });
-  }
-  return {
-    kind: 'model',
-    snapshots,
-    updates,
-    alreadyOff: updates.length === 0,
-  };
-}
-
-/** What a passing retest (or a manual release) writes back. */
-export function planRestore(snapshots: AllowSnapshot[]): { ref: string; allow: string[] }[] {
-  return snapshots.map(({ ref, allow }) => ({ ref, allow: allow ? [...allow] : [] }));
 }
 
 type GroupLike = Pick<AdminGroup, 'id' | 'ref' | 'members' | 'matched'>;
@@ -142,7 +149,7 @@ export function groupIndex(groups: GroupLike[]): Map<string, GroupLike> {
   return index;
 }
 
-/** Every provider/model a group reaches, nested groups included. */
+/** Every provider/model a group reaches, nested groups included (keys are not named). */
 export function groupMembers(
   group: GroupLike,
   index: Map<string, GroupLike>,
@@ -174,12 +181,16 @@ export function groupIsDead(
   return { dead: members.length > 0 && members.every(quarantined), members };
 }
 
+/** The groups that reach a line's provider/model. */
 export function groupsUsing(
   groups: GroupLike[],
   line: string,
 ): { group: GroupLike; members: string[] }[] {
+  const parts = splitLine(line);
+  if (!parts) return [];
+  const route = routeOf(parts);
   const index = groupIndex(groups);
   return groups
     .map((group) => ({ group, members: groupMembers(group, index) }))
-    .filter((item) => item.members.some((member) => sameModel(member, line)));
+    .filter((item) => item.members.some((member) => sameModel(member, route)));
 }

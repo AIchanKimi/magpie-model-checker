@@ -1053,31 +1053,136 @@ label.check small {
   font-size: 12px;
   line-height: 1.55;
 }
-.settings > label:not(.check) {
+.settings-page {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  margin-bottom: 12px;
-  font-size: 12px;
+  gap: 12px;
 }
-.settings > label > span {
+.set-head {
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid var(--line-2);
+}
+.set-head h2 {
+  margin: 0 0 4px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.set-head p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.set-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 24px;
+  padding: 12px 16px;
+}
+.set-row + .set-row {
+  border-top: 1px solid var(--line-2);
+}
+.set-label {
+  flex: 1 1 280px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.set-label strong {
+  font-size: 12.5px;
   font-weight: 500;
 }
-.settings input:not([type='checkbox']) {
-  height: 30px;
+.set-label small {
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.set-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.set-input,
+.set-number input {
+  height: 28px;
   padding: 0 9px;
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 7px;
   background: var(--bg);
   color: var(--fg);
+  font: inherit;
+  font-size: 12px;
+}
+.set-input {
+  width: 340px;
+  max-width: 100%;
   font-family: var(--code, ui-monospace, monospace);
 }
-.settings small {
+.set-input.short {
+  width: 120px;
+}
+.set-input:focus,
+.set-number input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.set-number {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.set-number input {
+  width: 56px;
+  text-align: right;
+}
+.set-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--line-2);
+  background: var(--card-2);
+}
+.set-notice {
+  margin: 0 16px 12px;
+}
+.setup .settings {
+  margin: 14px -18px -16px;
+  border-top: 1px solid var(--line);
+}
+.group-section {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 14px 7px 33px;
+  border-top: 1px solid var(--line-2);
+  background: var(--card-2);
+  color: var(--fg-2);
+  font-size: 12px;
+}
+.group-rows > .group-section:first-child {
+  border-top: 0;
+}
+.group-section strong {
+  font-weight: 600;
+}
+.group-section small {
   color: var(--muted);
   font-size: 11px;
 }
-.settings .notice {
-  margin-top: 12px;
+.group-section + .model-row {
+  border-top: 1px solid var(--line-2);
+}
+.service-dot i.warn {
+  background: var(--amber);
 }
 .dialog-actions {
   display: flex;
@@ -1155,11 +1260,6 @@ label.check small {
 }
 .setup-steps li + li {
   margin-top: 4px;
-}
-.setup .settings {
-  margin-top: 14px;
-  padding-top: 14px;
-  border-top: 1px solid var(--line);
 }
 .setup-steps .ui-label {
   display: inline-block;

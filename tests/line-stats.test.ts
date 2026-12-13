@@ -10,6 +10,7 @@ const BASE = Date.parse('2026-12-10T04:00:00.000Z');
 const row = (at: number, extra: Record<string, unknown> = {}) => ({
   t: new Date(at).toISOString(),
   provider: 'acme',
+  providerKeyId: 'K1',
   model: 'm1',
   status: 200,
   out: 500,
@@ -38,18 +39,18 @@ describe('line stats', () => {
     stats.ingest(row(now - 60_000), false, now);
     stats.ingest(row(now - 50_000, { status: 500, err: 'x', out: 0 }), true, now);
     stats.ingest(row(now - 40_000, { source: 'probe' }), false, now);
-    const slot = stats.slot('acme/m1', BASE)!;
+    const slot = stats.slot('acme/K1/m1', BASE)!;
     expect([slot.tries, slot.failed, slot.ownTries, slot.ownFailed]).toEqual([1, 0, 1, 1]);
-    expect(stats.window('acme/m1', now - HOUR, now).tries).toBe(1);
-    expect(stats.window('acme/m1', now - HOUR, now, { own: true })).toMatchObject({
+    expect(stats.window('acme/K1/m1', now - HOUR, now).tries).toBe(1);
+    expect(stats.window('acme/K1/m1', now - HOUR, now, { own: true })).toMatchObject({
       tries: 2,
       failed: 1,
     });
     stats.ingest(row(now - 30_000, { ttft_ms: 900 }), true, now);
-    expect(stats.window('acme/m1', now - HOUR, now).ttftN).toBe(1);
-    expect(stats.window('acme/m1', now - HOUR, now, { own: true }).ttftN).toBe(2);
-    expect(stats.lastSeen('acme/m1')).toBe(now - 60_000);
-    expect(stats.drainTouched()).toEqual([{ line: 'acme/m1', start: BASE }]);
+    expect(stats.window('acme/K1/m1', now - HOUR, now).ttftN).toBe(1);
+    expect(stats.window('acme/K1/m1', now - HOUR, now, { own: true }).ttftN).toBe(2);
+    expect(stats.lastSeen('acme/K1/m1')).toBe(now - 60_000);
+    expect(stats.drainTouched()).toEqual([{ line: 'acme/K1/m1', start: BASE }]);
     expect(stats.drainTouched()).toEqual([]);
   });
 
@@ -57,9 +58,37 @@ describe('line stats', () => {
     const stats = new LineStats();
     const edge = BASE + HOUR;
     stats.ingest(row(edge - 60_000, { ms: 120_000 }), false, edge + HOUR);
-    expect(stats.window('acme/m1', edge - 15 * 60_000, edge).tries).toBe(0);
-    expect(stats.window('acme/m1', edge, edge + 15 * 60_000).tries).toBe(1);
-    expect(stats.slot('acme/m1', BASE)?.tries).toBe(1);
+    expect(stats.window('acme/K1/m1', edge - 15 * 60_000, edge).tries).toBe(0);
+    expect(stats.window('acme/K1/m1', edge, edge + 15 * 60_000).tries).toBe(1);
+    expect(stats.slot('acme/K1/m1', BASE)?.tries).toBe(1);
+  });
+
+  test('rows that name no key or account are not counted', () => {
+    const stats = new LineStats();
+    stats.ingest(row(BASE, { providerKeyId: undefined }), false, BASE);
+    expect([...stats.keys()]).toEqual([]);
+    expect(stats.slot('acme/K1/m1', BASE)).toBeUndefined();
+  });
+
+  test('an account row is its own line, by login lowercased', () => {
+    const stats = new LineStats();
+    stats.ingest(
+      row(BASE, { providerKeyId: undefined, providerAccount: 'Bob@X.com' }),
+      false,
+      BASE,
+    );
+    expect(stats.slot('acme/bob@x.com/m1', BASE)?.tries).toBe(1);
+  });
+
+  test('failures that ended while offline are forgiven, once', () => {
+    const stats = new LineStats();
+    stats.ingest(row(BASE + 60_000, { status: 502, err: 'bad gateway', out: 0 }), false, BASE);
+    stats.ingest(row(BASE + 120_000), false, BASE);
+    expect(stats.slot('acme/K1/m1', BASE)).toMatchObject({ tries: 2, failed: 1 });
+    expect(stats.forgive(BASE, BASE + HOUR)).toBe(1);
+    expect(stats.forgive(BASE, BASE + HOUR)).toBe(0);
+    expect(stats.slot('acme/K1/m1', BASE)).toMatchObject({ tries: 1, failed: 0 });
+    expect(stats.window('acme/K1/m1', BASE, BASE + HOUR).failed).toBe(0);
   });
 
   test('samples older than eight days are dropped, slot totals stay', () => {
@@ -67,8 +96,8 @@ describe('line stats', () => {
     const now = BASE + 9 * 24 * HOUR;
     stats.ingest(row(BASE), false, BASE);
     stats.prune(now);
-    expect(stats.window('acme/m1', 0, now).tries).toBe(0);
-    expect(stats.slot('acme/m1', BASE)?.tries).toBe(1);
+    expect(stats.window('acme/K1/m1', 0, now).tries).toBe(0);
+    expect(stats.slot('acme/K1/m1', BASE)?.tries).toBe(1);
   });
 });
 
@@ -77,19 +106,19 @@ describe('slot store', () => {
     const dir = await mkdtemp(join(tmpdir(), 'magpie-slots-'));
     dirs.push(dir);
     const store = new SlotStore(dir);
-    expect(store.addAnomaly('acme/m1', BASE, 'ttft', 'slow', BASE + 60_000)).toBe(true);
-    expect(store.addAnomaly('acme/m1', BASE, 'ttft', 'slower', BASE + 120_000)).toBe(false);
-    store.put('acme/m1', BASE, { ...emptyRecord(), tries: 5 });
-    store.put('acme/m1', Date.parse('2026-11-30T15:00:00.000Z'), { ...emptyRecord(), tries: 1 });
+    expect(store.addAnomaly('acme/K1/m1', BASE, 'ttft', 'slow', BASE + 60_000)).toBe(true);
+    expect(store.addAnomaly('acme/K1/m1', BASE, 'ttft', 'slower', BASE + 120_000)).toBe(false);
+    store.put('acme/K1/m1', BASE, { ...emptyRecord(), tries: 5 });
+    store.put('acme/K1/m1', Date.parse('2026-11-30T15:00:00.000Z'), { ...emptyRecord(), tries: 1 });
     await store.flush();
     expect((await readdir(dir)).sort()).toEqual(['2026-11.json', '2026-12.json']);
     const again = new SlotStore(dir);
     await again.load();
-    expect(again.get('acme/m1', BASE)).toMatchObject({
+    expect(again.get('acme/K1/m1', BASE)).toMatchObject({
       tries: 5,
       anomalies: { ttft: 'slow' },
       anomalyAt: new Date(BASE + 60_000).toISOString(),
     });
-    expect(again.lines()).toEqual(['acme/m1']);
+    expect(again.lines()).toEqual(['acme/K1/m1']);
   });
 });

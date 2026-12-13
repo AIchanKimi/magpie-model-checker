@@ -1,6 +1,9 @@
 /** Shapes the page reads from the service, and the strip's rules. Kept free of Node imports. */
 
 import type { Incident } from './incidents';
+import type { Policy } from './line-settings';
+
+export type { Policy } from './line-settings';
 
 /**
  * Why a check ran: by hand, for an anomaly (a swap, a cold run or a window
@@ -11,7 +14,10 @@ export type CheckTrigger = 'manual' | 'anomaly' | 'retest' | 'periodic' | 'confi
 
 export interface LineCheck {
   at: string;
+  /** provider/ref/model */
   line: string;
+  /** provider · key name · model, added for the page; never stored. */
+  name?: string;
   ok: boolean;
   /**
    * The SDK's decision (scored, partial, unscorable, not_model) or this
@@ -30,13 +36,22 @@ export interface LineCheck {
   candidates?: { model: string; score: number; probability: number | null }[];
   /** What each probe request got back (HTTP status, stop reason), when known. */
   requests?: { status: number; provider?: string; model?: string; stop?: string }[];
+  /** The probe's tries as Magpie's usage log has them: status, failure, error text, output tokens. */
+  tries?: { status: number | null; ok: boolean; err?: string; out?: number }[];
   /** The state of every reply the SDK collected: complete, truncated, failed… */
   sampleStates?: { state: string; count: number; expected: number }[];
   trigger?: CheckTrigger;
   error?: string;
 }
 
-const NO_VERDICT = new Set(['error', 'route_mismatch', 'uncertain', 'unknown_model', 'busy']);
+const NO_VERDICT = new Set([
+  'error',
+  'route_mismatch',
+  'uncertain',
+  'unknown_model',
+  'busy',
+  'offline',
+]);
 
 /** pass and mismatch are verdicts; a probe that failed, was misrouted or unsure is retried. */
 export function checkOutcome(
@@ -47,7 +62,8 @@ export function checkOutcome(
 }
 
 export interface LineIncidentView {
-  kind: 'model' | 'provider';
+  /** model: off the key's allow list; key: the key off; provider: its only key, so the provider off. */
+  kind: 'model' | 'key' | 'provider';
   reason: string;
   detail?: string;
   createdAt: string;
@@ -55,7 +71,8 @@ export interface LineIncidentView {
   attempts: number;
   decision?: string;
   prediction?: string;
-  owned: boolean;
+  /** Off for good by the policy: not retested unless set to always watch. */
+  permanent?: { at: string; reason: string };
 }
 
 /** A span's tries the way Magpie's usage page counts them. */
@@ -96,8 +113,11 @@ export interface ReferenceView {
 }
 
 export interface LineView {
+  /** provider/ref/model */
   line: string;
   provider: string;
+  /** The key's id or the account's login. */
+  ref: string;
   model: string;
   /** Used by an agent in the last ten minutes. */
   active: boolean;
@@ -290,7 +310,9 @@ export interface LineSettingView {
 export type ArchiveReason = 'manual' | 'provider' | 'undetectable' | 'missing' | 'off' | 'inactive';
 
 export interface ModelView extends LineView {
-  /** Ticked in the provider's model list in Magpie. */
+  /** The name the user gave the key, an account's email, or the masked key. */
+  keyLabel: string;
+  /** Ticked in the provider's model list in Magpie, and served by the key. */
   picked: boolean;
   /** The reference models its fingerprint may match; empty cannot be checked. */
   expected: string[];
@@ -311,6 +333,17 @@ export interface ModelView extends LineView {
   checking: boolean;
 }
 
+/** One key (or signed-in account) of a provider, as the page groups lines under it. */
+export interface KeyView {
+  ref: string;
+  label: string;
+  kind: 'key' | 'account';
+  /** Routing may send to it. */
+  on: boolean;
+  /** Lines in the log of a key Magpie no longer has. */
+  missing: boolean;
+}
+
 export interface ProviderView {
   id: string;
   name: string;
@@ -321,6 +354,8 @@ export interface ProviderView {
   archived: boolean;
   uptime: number | null;
   slots: UptimeSlot[];
+  /** Its keys that have lines in this list, in Magpie's order. */
+  keys: KeyView[];
   models: ModelView[];
 }
 
@@ -338,6 +373,8 @@ export interface Overview {
     archived: number;
   };
   enabled: boolean;
+  /** Whether the internet was reachable at the last reading; offline nothing is probed. */
+  online: boolean;
   reason?: string;
   adminReady: boolean;
   /** What the first-run guide is about: no admin key yet, or Magpie refused
@@ -348,6 +385,7 @@ export interface Overview {
   lastTailError?: string;
   providersError?: string;
   references: ReferenceModel[];
+  policy: Policy;
   providers: ProviderView[];
 }
 
