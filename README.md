@@ -314,7 +314,6 @@ bun start
 bun scripts/screenshots.ts   # 用本机运行中的服务重新生成 README 截图（自动匿名）
 ```
 
-外部依赖如何更新、管理 API 还能读到哪些数据、后续计划，见 [docs/maintenance.md](docs/maintenance.md)。
 网关认证、`magpie web`、数据文件与多宿主共享见 [integration.md](integration.md)。
 
 ## 致谢

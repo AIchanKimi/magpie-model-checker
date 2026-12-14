@@ -23,8 +23,7 @@ unchanged; this plugin adds the monitoring, quarantine and recovery around it.
 | ![Grouped by target fingerprint](docs/screenshots/en/fingerprints.png) | ![Checks: detected model, probability and target](docs/screenshots/en/history.png) |
 
 Screenshots show real local data with provider names, keys and emails anonymized.
-Some reason texts still appear in Chinese in the English UI; see
-[docs/maintenance.md](docs/maintenance.md).
+Some reason texts still appear in Chinese in the English UI.
 
 **Line monitoring**
 
@@ -418,8 +417,6 @@ bun start
 bun scripts/screenshots.ts   # regenerate the README screenshots from the running service, anonymized
 ```
 
-How external dependencies are updated, what else the management API exposes (in Chinese),
-and what is planned: [docs/maintenance.md](docs/maintenance.md).
 See [integration.md](integration.md) for gateway authentication, `magpie web`,
 data files and shared listeners.
 
