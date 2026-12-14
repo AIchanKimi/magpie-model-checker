@@ -194,7 +194,7 @@ The default gateway is `http://127.0.0.1:3425`. Set
 `MAGPIE_FINGERPRINT_GATEWAY` (or `MAGPIE_ADDR`) when Magpie listens elsewhere.
 The service port is controlled by `MAGPIE_FINGERPRINT_PORT` (default `47388`);
 data defaults to `~/.config/magpie/fingerprint`. Detection uses the pinned
-`lmfpd-sdk` 0.2.0 request/analyze flow. The detector reports model-family
+`lmfpd-sdk` 0.2.2 request/analyze flow. The detector reports model-family
 evidence, not identity authentication.
 
 ## Options and persistence

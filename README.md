@@ -1,6 +1,8 @@
-# Magpie Model Checker
+# 模型掺水检测 · Magpie Model Checker
 
-[English](README.md) · [Magpie](https://github.com/yetone/magpie) · [lm-detector](https://github.com/Ikaleio/lm-detector)
+[English](README.en.md) · [Magpie](https://github.com/yetone/magpie) · [lm-detector](https://github.com/Ikaleio/lm-detector)
+
+担心中转站**掺水**、**降智**（把贵模型偷换成便宜模型、旧版本或量化版）？这个 Magpie 插件替你盯着。
 
 盯住 Magpie 实际在用的模型线路，检查中转站有没有掺水。插件跟踪各个 agent 正在使用的
 线路（provider 的某把 Key 或某个登录账号上的某个模型），按回复的数字指纹复测；指纹与声称的模型
@@ -9,7 +11,13 @@
 指纹判定完全沿用 [KaranocaVe/magpie-fingerprint](https://github.com/KaranocaVe/magpie-fingerprint)
 （`lmfpd-sdk`），本插件在此之上增加线路监控、隔离与恢复。
 
-![按 provider 分组的线路页，图中为示例数据](docs/preview.png)
+![按 provider 分组的线路页：每个模型一条 7 天状态条，黑色为指纹不符 / 已隔离](docs/screenshots/zh/providers.png)
+
+| 按目标指纹分组                                          | 检测记录                                                                 |
+| ------------------------------------------------------- | ------------------------------------------------------------------------ |
+| ![按目标指纹分组](docs/screenshots/zh/fingerprints.png) | ![检测记录：检测结果、置信度与目标指纹](docs/screenshots/zh/history.png) |
+
+截图为本机真实数据，provider 名、Key 与邮箱已做匿名处理。
 
 **线路监控**
 
@@ -295,16 +303,18 @@ Magpie 的 provider 设置页显示的是用户勾选的模型列表，账号级
 
 ## 开发
 
-在仓库根目录运行以下命令。源码、测试和可安装的 `dist/` 均纳入版本控制；MIT SDK 0.2.0 固定在
-`vendor/lmfpd-sdk/`。安装插件及运行离线测试无需下载包，仅重建 UI、执行类型检查需要开发依赖。
-构建使用 Bun 1.4.5；源码更新后重建并提交 `dist/`。
+在仓库根目录运行以下命令。源码、测试和可安装的 `dist/` 均纳入版本控制。指纹 SDK 是 npm 依赖
+[`lmfpd-sdk`](https://www.npmjs.com/package/lmfpd-sdk)（0.2.2，MIT），构建时打包进 `dist/`，安装插件无需
+下载包；开发、测试和构建需先 `bun install`。构建使用 Bun 1.4.5；源码更新后重建并提交 `dist/`。
 
 ```sh
 bun run check     # 类型检查、测试、构建
 bun run rebuild   # 在隔离副本中按锁文件安装并完成上述步骤
 bun start
+bun scripts/screenshots.ts   # 用本机运行中的服务重新生成 README 截图（自动匿名）
 ```
 
+外部依赖如何更新、管理 API 还能读到哪些数据、后续计划，见 [docs/maintenance.md](docs/maintenance.md)。
 网关认证、`magpie web`、数据文件与多宿主共享见 [integration.md](integration.md)。
 
 ## 致谢

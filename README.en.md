@@ -1,6 +1,10 @@
 # Magpie Model Checker
 
-[简体中文](README.zh-CN.md) · [Magpie](https://github.com/yetone/magpie) · [lm-detector](https://github.com/Ikaleio/lm-detector)
+[简体中文](README.md) · [Magpie](https://github.com/yetone/magpie) · [lm-detector](https://github.com/Ikaleio/lm-detector)
+
+Worried that your relay is **watering down** or **nerfing** your models, quietly
+swapping an expensive model for a cheaper one, an older version or a quantized
+build? This Magpie plugin keeps watch.
 
 Keep an eye on the model lines Magpie actually serves and catch relays that water
 them down. The plugin follows the lines your agents use (one model on one key or signed-in
@@ -12,7 +16,15 @@ The verdict is the fingerprint detector (`lmfpd-sdk`) of
 [KaranocaVe/magpie-fingerprint](https://github.com/KaranocaVe/magpie-fingerprint),
 unchanged; this plugin adds the monitoring, quarantine and recovery around it.
 
-![Lines grouped by provider (illustrative data)](docs/preview.png)
+![Lines grouped by provider: a 7-day status bar per model; black means a fingerprint mismatch or quarantine](docs/screenshots/en/providers.png)
+
+| Grouped by target fingerprint                                          | Checks                                                                             |
+| ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| ![Grouped by target fingerprint](docs/screenshots/en/fingerprints.png) | ![Checks: detected model, probability and target](docs/screenshots/en/history.png) |
+
+Screenshots show real local data with provider names, keys and emails anonymized.
+Some reason texts still appear in Chinese in the English UI; see
+[docs/maintenance.md](docs/maintenance.md).
 
 **Line monitoring**
 
@@ -393,17 +405,21 @@ client IP but receive no provider credentials, model ids, prompts or replies.
 ## Development
 
 Run these from the repository root. Sources, tests and the installable `dist/`
-are tracked; MIT SDK 0.2.0 is pinned under `vendor/lmfpd-sdk/`. Installing the
-plugin and running the offline tests need no downloads; only rebuilding the UI
-and type checking need the development dependencies. Builds use Bun 1.4.5;
+are tracked. The fingerprint SDK is the npm dependency
+[`lmfpd-sdk`](https://www.npmjs.com/package/lmfpd-sdk) (0.2.2, MIT), bundled into
+`dist/` at build time, so installing the plugin downloads nothing; run
+`bun install` before developing, testing or building. Builds use Bun 1.4.5;
 rebuild and commit `dist/` after source changes.
 
 ```sh
 bun run check     # typecheck, test, build
 bun run rebuild   # the same from a lockfile install in an isolated copy
 bun start
+bun scripts/screenshots.ts   # regenerate the README screenshots from the running service, anonymized
 ```
 
+How external dependencies are updated, what else the management API exposes (in Chinese),
+and what is planned: [docs/maintenance.md](docs/maintenance.md).
 See [integration.md](integration.md) for gateway authentication, `magpie web`,
 data files and shared listeners.
 
