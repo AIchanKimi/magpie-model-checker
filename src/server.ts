@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile, mkdir, rename, unlink, access } from 'node:fs/promises';
 import { join, resolve, relative, isAbsolute, extname } from 'node:path';
-import { DEFAULT_DATA_URLS, loadDetector, type Detector } from '../vendor/lmfpd-sdk/index.js';
+import { DEFAULT_DATA_URLS, loadDetector, type Detector } from 'lmfpd-sdk';
 import { options, type Options } from './config';
 import { boundedText, BodyTooLargeError } from './http';
 import {

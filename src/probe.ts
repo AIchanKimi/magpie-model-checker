@@ -1,4 +1,4 @@
-import type { Api, Detector } from '../vendor/lmfpd-sdk/index.js';
+import type { Api, Detector } from 'lmfpd-sdk';
 import { timingSafeEqual } from 'node:crypto';
 import { sameModel } from './lines';
 import { boundedText } from './http';
@@ -107,12 +107,6 @@ async function stopReason(response: Response): Promise<string | undefined> {
     return undefined;
   }
 }
-
-const API_PATH: Record<Api, string> = {
-  responses: 'responses',
-  chat_completions: 'chat/completions',
-  messages: 'messages',
-};
 
 /**
  * A local, one-shot proxy for fingerprint requests. The SDK is given a secret

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Detector } from '../vendor/lmfpd-sdk/index.js';
+import type { Detector } from 'lmfpd-sdk';
 import {
   LineMonitor,
   failureSummary,

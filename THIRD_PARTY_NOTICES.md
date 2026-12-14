@@ -2,7 +2,7 @@
 
 The committed distribution bundles the following MIT-licensed software. Reference data is downloaded separately from lm-detector and retains its upstream provenance.
 
-## lmfpd-sdk 0.2.0
+## lmfpd-sdk 0.2.2
 
 ```text
 MIT License
@@ -136,13 +136,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## Vendored detector SDK provenance
+## Detector SDK provenance
 
-`vendor/lmfpd-sdk/index.js`, `types/`, `LICENSE`, `README.md` and `package.json`
-are copied unchanged from the npm `lmfpd-sdk@0.2.0` package, published from
-[Ikaleio/lm-detector](https://github.com/Ikaleio/lm-detector) commit
-`1e58ed83c1cde17f88cba89560ad4d083042ae92`. `index.d.ts` is a local re-export
-of the upstream declarations. Its runtime bundle includes `fzstd`; both MIT
-notices are preserved above. The SDK is vendored so repository tests and plugin
-installation require no dependency installation. The page checks for newer
-reference data automatically. `bankSource` can also point to local data.
+The fingerprint detector is the npm package `lmfpd-sdk@0.2.2` (MIT), published
+from [Ikaleio/dubias](https://github.com/Ikaleio/dubias) (formerly
+lm-detector) at `f5eab0c409da9a8253b311f84d742cb5b993cd48`. It is a regular
+dependency in `package.json` and is bundled into `dist/` at build time, so
+installing the plugin needs no dependency installation. Its runtime bundle
+includes `fzstd`; both MIT notices are preserved above. The page checks for
+newer reference data automatically. `bankSource` can also point to local data.

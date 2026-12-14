@@ -1,6 +1,6 @@
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Api, Detector } from '../vendor/lmfpd-sdk/index.js';
+import type { Api, Detector } from 'lmfpd-sdk';
 import { CheckLog } from './check-log';
 import { Connectivity } from './connectivity';
 import { Gateway } from './gateway';

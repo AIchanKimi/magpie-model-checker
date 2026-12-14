@@ -1,418 +1,318 @@
 # Magpie Model Checker
 
-[简体中文](README.zh-CN.md) · [Magpie](https://github.com/yetone/magpie) · [lm-detector](https://github.com/Ikaleio/lm-detector)
+[English](README.md) · [Magpie](https://github.com/yetone/magpie) · [lm-detector](https://github.com/Ikaleio/lm-detector)
 
-Keep an eye on the model lines Magpie actually serves and catch relays that water
-them down. The plugin follows the lines your agents use (one model on one key or signed-in
-account of a provider), re-checks them by numeric response fingerprint, and has
-that key stop serving the model through Magpie's management API when the
-fingerprint does not match the model it claims to be. Routing groups then move on to their next member.
+盯住 Magpie 实际在用的模型线路，检查中转站有没有掺水。插件跟踪各个 agent 正在使用的
+线路（provider 的某把 Key 或某个登录账号上的某个模型），按回复的数字指纹复测；指纹与声称的模型
+不符时，通过 Magpie 管理 API 让这把 Key 停止服务这个模型，路由组随之切到下一个成员。
 
-The verdict is the fingerprint detector (`lmfpd-sdk`) of
-[KaranocaVe/magpie-fingerprint](https://github.com/KaranocaVe/magpie-fingerprint),
-unchanged; this plugin adds the monitoring, quarantine and recovery around it.
+指纹判定完全沿用 [KaranocaVe/magpie-fingerprint](https://github.com/KaranocaVe/magpie-fingerprint)
+（`lmfpd-sdk`），本插件在此之上增加线路监控、隔离与恢复。
 
-![Lines grouped by provider (illustrative data)](docs/preview.png)
+![按 provider 分组的线路页，图中为示例数据](docs/preview.png)
 
-**Line monitoring**
+**线路监控**
 
-- Tails Magpie's `usage.jsonl`, counts every request, and keeps per-line (provider / key / model)
-  totals for each two-hour slot on disk. Keys of one relay can sit in different upstream
-  groups, so each key is its own line; old rows that name no key are not counted.
-- Time to first token, output speed, failures and cache hits follow the rules of
-  Magpie's own usage page.
-- A reply naming another model, a long-prompt cache that collapses, or TTFT or speed far
-  off the seven-day baseline is an anomaly and triggers a fingerprint check; lines in use
-  without anomalies are rechecked once a slot. Metrics only decide when to check; the
-  fingerprint is the only verdict.
-- A failing model is removed from **that key's (or account's)** model list alone; the
-  provider's other keys are untouched. A key left with nothing is switched off, and the
-  provider only when it is its only key. Original lists are saved and restored exactly.
-- Probes and retests are pinned to the checked key with `X-Magpie-Account`, so they never
-  drift to another key.
-- A line whose probes never get through in a slot counts as a fingerprint mismatch
-  (suspected evasion): quarantined, black on the strip. Magpie's rests (out of credit,
-  quota, rate limit) show on the row; a key Magpie rests is not probed.
-- Off for good: a line mismatched in 6 checked slots in a row, or in half of its judged
-  slots once those cover half the week, is no longer retested (adjustable, or off, in Settings).
-- Offline, probes and retests wait and the span's failures count nowhere; back online,
-  missed checks run at once.
-- A quarantined line is retested once a slot and restored when it passes; it can also be
-  released by hand.
-- macOS desktop notification on quarantine, on recovery, and when every member of a
-  routing group is out.
+- 增量读取 Magpie 的 `usage.jsonl`，全部请求都纳入统计，按线路（provider / Key / 模型）、每 2 小时一格持久化保存。
+  同一个中转的不同 Key 可能在上游被分到不同的组，所以每把 Key 各算一条线路；不带 Key 信息的旧日志行不计入。
+- 首字延迟、输出速度、失败、缓存命中都按 Magpie 用量页的同一规则计算。
+- 回复自称的模型变了、长提示缓存突然塌掉、首字或速度明显偏离近 7 天基线时，记为异动并触发指纹检测；
+  没有异动的在用线路每个时段复测一次。指标只决定何时检测，指纹是唯一判定。
+- 不符的模型只从**这一把 Key（或这个账号）**的模型列表中移除，同一 provider 的其他 Key 不受影响；
+  移除后这把 Key 什么都不剩就关掉这把 Key，只有它是 provider 唯一的 Key 时才关闭 provider。原列表会保存并原样恢复。
+- 探针和复测都用 `X-Magpie-Account` 固定在被检测的那把 Key 上，不会在多把 Key 之间漂移。
+- 一个时段内探针请求一直打不通的线路按指纹不符处理（疑似规避检测），同样隔离，状态条黑色。Magpie 的暂停状态（余额不足、额度用尽、限流）显示在线路上；Magpie 暂停这把 Key 期间不发探针。
+- 永久隔离：连续 6 个检测过的时段不符，或 7 天里有结论的时段过半后其中一半不符，就不再自动复测（可在设置里调整或关闭）。
+- 本机离线时暂停探针和复测，离线期间的失败不计入统计，恢复联网后立即补测。
+- 已隔离的线路每个时段复测一次，通过即恢复；页面可手动解除隔离。
+- 隔离、恢复、路由组全部成员失效时发 macOS 桌面通知。
 
-**Lines page**
+**线路页**
 
-- The home page lists provider → model → key: a model served by several keys folds them
-  into one row with a combined strip and opens to one row per key. It can also group by
-  target fingerprint: the same levels, the fingerprint outside and the provider second.
-  Multi-key models start folded; clicking the name opens them.
-- Every group and model has a seven-day status strip: availability bands (95% / 90%),
-  fingerprint mismatch, no requests. Hovering a slot shows its figures.
-- Per model: pick one or more acceptable fingerprints, watch it always, choose quarantine
-  or notify-only, and check it on the spot.
-- The plugin keeps its own check records, paged per model and at the bottom of the page.
+- 首页层级为 provider → 模型 → Key：同一模型有多把 Key 时合成一行，状态条合并计算，展开后每把 Key 一行；可切换为按目标指纹分组，层级相同，只是外层换成指纹、第二层换成 provider。多 Key 的模型默认折叠，点名称展开。
+- 每个分组和模型都有近 7 天的状态条：正常、指标波动、接口报错、指纹不符、无请求，悬停可看该时段的数据。
+- 每个模型可以指定一个或多个可接受的指纹、开启常态监测、选择不符时隔离还是只通知，并直接检测。
+- 检测记录由插件自己保存，可在模型行和页面底部分页查看。
 
-## Install
+## 安装
 
-Install this repository from **Plugins**, or use the CLI. Requires a current
-Magpie release with `page.service` support and Bun 1.4.2+:
+在 Magpie 的 **Plugins** 中安装此 GitHub 仓库，也可执行：
 
 ```sh
 magpie plugin add github:AIchanKimi/magpie-model-checker
 ```
 
-Open **Model Checker** in the sidebar, or choose **Check lines** from a provider's
-menu. A check sends three requests to the line and uses that provider's quota.
+需要支持 `page.service` 的当前 Magpie 版本和 Bun 1.4.2+。启用后，从侧栏「模型线路检查」或
+provider 菜单「检查线路」进入。每次检测为该线路发送三条采样请求，消耗对应通道的额度。
 
-## Settings
+## 配置
 
-Monitoring stays off until configured. Quarantine writes go through
-`/v1/magpie/admin/`, so it needs a gateway key with the management API on. Without
-one the page shows no lines, only a first-run guide:
+监控默认不启用。隔离写入走 `/v1/magpie/admin/`，所以需要一个开了管理 API 的网关密钥。没有这把密钥时，
+页面不显示线路，只显示初次设置的指引：
 
-1. In Magpie, click **Gateway** on the left and switch **Share on local network** from **This computer**
-   to **Local network**.
-2. Click **Add gateway key** and name it (for example model-checker). The default
-   sharing key cannot get the management API.
-3. On that key's row click **…** → **Advanced** → **Management API** → **From this
-   computer**; the row then shows **Manages magpie**.
-4. Copy the key, paste it as the Admin Key under the guide (or in the Settings
-   tab) and save.
+1. 在 Magpie 左侧点「网关」，把「局域网共享」从「本机」切到「局域网」。
+2. 点「添加网关密钥」，起个名字（例如 model-checker）。共享用的默认密钥开不了管理 API。
+3. 在这把密钥那一行点「⋯」→「高级」→「管理 API」→「仅限本机」，行上出现「可管理 magpie」。
+4. 复制密钥，粘到指引下方（或「设置」tab 里）的 Admin Key，保存。
 
-From a terminal: `magpie gateway-key add model-checker`, then
-`magpie gateway-key admin <id> local`. Magpie gives plugin pages no way to open its
-other pages, so the guide cannot jump to Gateway.
+命令行等价做法：`magpie gateway-key add model-checker`，再 `magpie gateway-key admin <id> local`。
+Magpie 没有给插件页面打开它其他页面的接口，所以指引里没法直接跳到「网关」页。
 
-| Field     | Meaning                                                                                                              |
-| --------- | -------------------------------------------------------------------------------------------------------------------- |
-| Admin key | A gateway key with the management API on, to read providers and write quarantines; refused keys bring the guide back |
-| API key   | The key probes use on the gateway; it must be allowed to call the checked key and model. Empty: the Admin key        |
-| Port      | The page service port, `47388` by default                                                                            |
+| 项目      | 说明                                                                             |
+| --------- | -------------------------------------------------------------------------------- |
+| Admin Key | 开了管理 API 的网关密钥，用于读取 provider 并写入隔离；Magpie 拒绝时页面回到指引 |
+| API Key   | 探针请求网关用的密钥，必须有权请求被检测的 Key 和模型；留空就用 Admin Key        |
+| 端口      | 插件页面服务的端口，默认 `47388`                                                 |
 
-Magpie's Bun host starts the plugin without your shell environment. The page saves
-through Magpie's page API into the plugin's options (`plugins.json`) and Magpie restarts
-the service with them, so the plugin declares no options for the JSON editor. When
-running `bun start` on its own, `MAGPIE_FINGERPRINT_ADMIN_KEY`,
-`MAGPIE_FINGERPRINT_API_KEY` and `MAGPIE_FINGERPRINT_PORT` work too. Keep the key
-`local` when the plugin runs on the same machine. The shared default key cannot be
-given management access; create a new one.
+插件由 Magpie 的 Bun host 启动，读不到终端里的环境变量。页面保存时通过 Magpie 的页面接口写入
+插件选项（`plugins.json`），Magpie 随后按新选项重启插件服务，所以插件不再声明需要在 JSON 编辑器里
+填写的选项。独立运行 `bun start` 时可以用 `MAGPIE_FINGERPRINT_ADMIN_KEY` /
+`MAGPIE_FINGERPRINT_API_KEY` / `MAGPIE_FINGERPRINT_PORT`。插件在本机运行时保持 `local`。
+默认共享密钥不能开管理 API，需要新建一把。
 
-## Lines page
+## 线路页
 
-Five tabs sit at the top:
+页面顶部有五个 tab：
 
-- **By provider**: each provider is a collapsible group of its models; a model served by
-  several keys is one row with a combined strip and folds open to a row per key;
-- **By target fingerprint**: lines grouped by the fingerprint they are judged against,
-  laid out as the provider tab: fingerprint → provider (its model as the subtitle) → key,
-  the group strip over that fingerprint's lines. Multi-key rows start folded. Tier and date suffixes (`-max`,
-  `-1017`, …) differ between vendors, so grouping by name would split one model; a line
-  with several target fingerprints shows in each group;
-- **Archive**: see below;
-- **Checks**: every line's check records, page by page;
-- **Settings**: the connection (Admin key, API key, port) and the off-for-good policy.
+- **按 Provider**：每个 provider 是一个可折叠的分组，展开后是它的模型；同一模型有多把 Key 时合成一行（状态条合并计算），再展开是每把 Key；
+- **按目标指纹**：按线路设定的目标指纹分组，样式和「按 Provider」相同：指纹 → provider（副标题是它的模型名）→ Key，分组状态条只算这个指纹下的线路。模型名的档位、日期后缀
+  （`-max`、`-1017` 等）各家不同，按名字分组会拆散同一个模型，所以按目标指纹分；设了多个目标指纹的
+  线路会出现在每个对应分组里；
+- **归档**：见下文；
+- **检测记录**：全部线路的检测记录，分页显示；
+- **设置**：连接（Admin Key、API Key、端口）和永久隔离策略。
 
-Each model row has its name, state and actions on top, and below them:
+每个模型行上方是名字、状态和操作，下方是：
 
-- requests, failures, TTFT, output speed and cache hits over seven days and the last
-  five minutes judged, the reference stretch's speed p5–p95 and TTFT p95, last use and
-  last check;
-- the full-width seven-day status strip and uptime;
-- the current slot's anomalies, quarantine and version suggestion.
+- 近 7 天与上个 5 分钟的请求数、失败数、首字延迟、输出速度、缓存命中，参考段的速度 p5–p95 与首字 p95，
+  最近使用与上次检测的结果；
+- 全宽的近 7 天状态条与可用率；
+- 当前时段的异动、隔离说明和版本建议。
 
-Actions:
+操作：
 
-- **Fingerprint**: searchable, multi-select. The first time a line appears, the plugin
-  looks its name up in the bank with tier and date suffixes removed and writes the result
-  into its settings, exactly as a manual pick; from then on it is yours, and a newer bank
-  does not move it. Clearing it matches again. A change rechecks at once;
-- **Always watch**: check once every two-hour slot even while no agent uses it (a line
-  in use is checked every 20 minutes anyway), and never archive it as inactive;
-- **Quarantine on mismatch**: off means a mismatch only notifies;
-- **Check**, **Release**, check records;
-- **Archive**, set apart at the far right: one click turns it into **Archive line**, a
-  second one archives; five seconds without it, or Esc, puts it back.
+- **匹配指纹**：可输入筛选，可多选。线路第一次出现时，插件按模型名去掉档位或日期后缀后在参考库中
+  查找，把结果写入设置，与手动选择完全一样；之后由用户决定，参考库更新也不会改它。清空后会重新自动匹配。
+  改动后立即按新指纹重新检测一次；
+- **常态监测**：没有 agent 在用时也每个 2 小时时段检测一次（在用时本来就每 20 分钟检测），且不会因不活跃而归档；
+- **不符即隔离**：关闭后不符只发通知，不改 Magpie 设置；
+- **检测**、**解除隔离**、检测记录；
+- 最右侧隔开的**归档**：点一次变成「确认归档线路」，再点才生效，5 秒内不点或按 Esc 就恢复原样。
 
-Check records are a table: time, line, trigger (anomaly / periodic / retest / manual /
-settings), result, detected model with probability and runner-up, target fingerprint,
-samples and duration, note. Twenty to a page with numbered pages; past page 1 the list is
-pinned where page 1 was left, so new checks do not shift it, and the footer says how many
-are newer, with a link back to page 1. Click a row to expand that round's requests:
-HTTP status, stop reason (a `max_tokens` cut, say), each reply's state and number
-progress, candidate models and the full error. Checks from older versions kept no
-request detail.
+检测记录是带列名的表格：时间、线路、触发原因（异动 / 定期 / 复测 / 手动 / 改设置）、结果、
+检测结果（预测模型与概率，以及排名第二的模型）、目标指纹、样本数与耗时、说明。每页 20 条，按页码翻页；翻到第 2 页以后列表固定在离开第 1 页时的位置，新检测
+不会把页面内容挤动，页脚会提示有几条新记录，点一下回到第 1 页。点击任一行可以展开这一轮的
+逐请求明细：HTTP 状态、停止原因（例如 `max_tokens` 截断）、每条回复的状态和数字进度、
+候选模型与完整错误。旧版本留下的记录没有逐请求明细。
 
-**Check all** on a group header queues every line in it that can be judged.
+分组头上的「全部检测」会把组内所有能判定的线路加入检测队列。
 
-### Archive
+### 归档
 
-These lines sit in the **Archive** tab, with their status strips and actions as in the
-main list, and the reason; only a group whose provider is off or gone is dimmed. In the
-main list the archive button asks first; in **Archive** unarchiving is one click:
+以下线路收在「归档」tab 里，和主列表一样显示状态条和操作，并标明原因；只有 provider 已关闭或已不存在的分组
+会弱化显示。主列表上的归档按钮需要二次确认；「归档」里的取消归档按钮点了直接生效：
 
-| Reason            | Meaning                                                                              |
-| ----------------- | ------------------------------------------------------------------------------------ |
-| Archived by hand  | Archived from the model row or the provider header                                   |
-| Provider off      | The provider is off in Magpie (not one the plugin switched off)                      |
-| Undetectable      | A provider with only a decide endpoint and no chat/responses/anthropic one           |
-| Gone from Magpie  | Seen in usage but no longer listed by the management API, such as routing-group rows |
-| Unused for 7 days | No request or check for seven days, and not always watched                           |
+| 原因              | 说明                                                                            |
+| ----------------- | ------------------------------------------------------------------------------- |
+| 手动归档          | 在模型行或 provider 头上点了归档                                                |
+| provider 已关闭   | Magpie 中该 provider 处于关闭状态（插件自己隔离关闭的除外）                     |
+| 无法检测          | 只有 decide 接口、没有 chat/responses/anthropic 接口的 provider，如百炼决策模型 |
+| Magpie 中已不存在 | 用量里出现过、但管理 API 已不再列出的 provider，如路由组的虚拟行                |
+| 7 天未使用        | 近 7 天既无请求也无检测，且未开启常态监测                                       |
 
-An archived line gets nothing of its own accord: no scheduled check, no anomaly check,
-and a reply naming another model neither quarantines it nor notifies. Its usage is still
-read, and a check by hand still runs. A quarantined line is archived only by hand, so the
-plugin's own quarantines go on being retested. A line archived by itself (provider off,
-unused for a week, …) comes back to the main list once it is used again or its provider
-is on again.
+归档的线路不做任何自动动作：不定时检测、不做异动检测，回复自称其他模型时也不隔离、不通知，只照常记录用量；
+手动点「检测」仍会执行。已隔离的线路只能手动归档，不会被自动归档，所以插件自己的隔离会照常复测。
+自动归档的线路（provider 关闭、7 天未使用等）在重新被使用或 provider 重新开启后，会自动回到主列表。
 
-Unarchiving a line archived by hand just unarchives it. Unarchiving one archived by itself
-marks it kept by hand, and it stays in the main list until archived again. Unarchiving a
-provider group unarchives the provider and all its lines; unarchiving a line archived
-with its provider unarchives the provider.
+在「归档」里点取消归档：手动归档的直接取消；因 provider 关闭、7 天未使用等自动原因归档的，会记下「手动放回」，
+之后一直留在主列表，直到再次手动归档。分组头上的取消归档会取消 provider 的归档，并把它的全部线路都放回主列表；
+因 provider 被归档而收起的单条线路，点取消归档会取消该 provider 的归档。
 
-Each tab asks for its own data and only the open tab refreshes: the main list fetches the
-lines not archived, **Archive** the archived ones, and **Checks** the header alone.
+页面按 tab 分别请求数据，只刷新当前 tab：主列表只取未归档的线路，「归档」只取归档的线路，「检测记录」只取页头信息。
 
-### Status strip
+### 状态条
 
-The strip covers seven days in two-hour slots aligned to even Shanghai hours; the
-rightmost is the current slot. A slot shows its worst case:
+状态条覆盖最近 7 天，每格 2 小时，按上海时间偶数整点对齐，最右一格是当前时段。一格里同时有多种
+情况时取最严重的一种：
 
-| Color  | Meaning                                                  |
-| ------ | -------------------------------------------------------- |
-| Black  | Fingerprint mismatch, or quarantined during the slot     |
-| Red    | Availability below 90% and at least two failed tries     |
-| Yellow | Availability 90%–95%, or below 90% with a single failure |
-| Green  | Availability 95% or better                               |
-| Gray   | No requests                                              |
+| 颜色 | 含义                                     |
+| ---- | ---------------------------------------- |
+| 黑   | 指纹不符，或该时段处于隔离               |
+| 红   | 可用率低于 90%，且至少失败 2 次          |
+| 黄   | 可用率 90%–95%；或低于 90% 但只失败 1 次 |
+| 绿   | 可用率 95% 以上                          |
+| 灰   | 无请求                                   |
 
-Availability is weighted by tries: successful tries over all tries, probe tries
-included. Each anomaly (swap, cache, speed, TTFT) counts as one failed try. The
-percentage on the right is the seven-day availability, banded at 95% and 90%. One
-failed try is only yellow: Magpie backs a failing line off, so a short slot with a
-single failure is not enough to call it down. A group's strip takes the worst line
-per slot, sums the counts and weights its percentage the same way. Hovering a slot
-shows its span, availability, requests and failures, probe requests,
-TTFT/speed/cache, checks and results, anomalies and quarantine.
+可用率按请求数加权：成功请求 ÷ 全部请求，探针请求也计入；每条异动（换模、缓存塌陷、速度、首字）
+按一次失败参与统计。单次失败最多标黄：Magpie 会退避出错的线路，短时段里一次失败不足以判定整段
+不可用。右侧百分比是近 7 天的整体可用率，用 95% / 90% 两档着色。分组的状态条逐格取组内最差的
+线路，次数相加，百分比也按合并后的请求数计算。悬停任一格会显示时段、可用率、请求与失败、探针
+请求、首字/速度/缓存、检测次数与结果、异动和隔离说明。
 
-## Metrics
+## 指标
 
-Metrics follow Magpie's usage page exactly (ported from `internal/usage` and
-`speed_rank.go`):
+指标完全按 Magpie 用量页的规则计算（移植自 `internal/usage` 与 `speed_rank.go`）：
 
-- **TTFT** (time to first token): from sending the request to the first token, over
-  answered requests of at least 100 output tokens;
-- **Output speed**: output tokens over the decode window (first output or reasoning
-  token to the end); reasoning models and replies held back then dumped at once are
-  handled or left out by Magpie's rules; at least 100 tokens in the window;
-- both are medians, so one stall or burst does not move them;
-- **Failures**: an error status or message, not an agent cancel; a request refused
-  before reaching a provider is not a try;
-- **Cache hits**: cache reads over input + cache reads + cache writes, skipping requests
-  whose vendor reports no cache data.
+- **首字延迟（TTFT）**：从发出请求到收到第一个 token 的时间，只统计成功且输出至少 100 token 的请求；
+- **输出速度**：输出 token ÷ 解码窗口（从第一个输出或推理 token 到结束），推理模型、整段憋住后一次吐出
+  的回复按 Magpie 的规则处理或不计，解码窗口内至少 100 token 才计；
+- 两者都取中位数，一次卡顿或爆发不会拉偏；
+- **失败**：错误状态或错误信息，不含 agent 主动取消；在到达 provider 前就被拒绝的不算一次请求；
+- **缓存命中**：读缓存的 token ÷（输入 + 读缓存 + 写缓存），vendor 没报缓存数据的请求不计。
 
-The seven-day figures include the plugin's own probes, as Magpie's usage page counts
-them; the "last five minutes" are the window last judged, and count agent traffic only
-(a probe is a short prompt that never reads a cache, and would pull an idle line's cache
-hits to nearly zero).
+「近 7 天」的数字包含插件自己的探针请求，与 Magpie 用量页同一口径；「上个 5 分钟」是最近一次判断过的窗口，
+只统计 agent 的真实流量（探针提示很短、从不读缓存，会把空闲线路的缓存命中拉到接近 0）。
 
-Each request also carries its conversation (`session`, on 98% of them) and its service
-tier: the reply's `tier_served`, else `tier_sent`, else the client's `tier_asked`. Most
-relays return no tier; those requests are of an unknown tier.
+每条请求还带着它所在的会话（`session`，98% 的请求有）和服务档位：优先取回复声明的 `tier_served`，
+没有再看发出去的 `tier_sent`、客户端要的 `tier_asked`。中转站大多不回档位，这类请求的档位记为「未知」。
 
-## Anomalies, checks and quarantine
+## 异动、检测与隔离
 
-Four cycles, fastest first:
+检测分四层，越靠前越快：
 
-| Cycle | Lines                                  | When                                  | What                                                         |
-| ----- | -------------------------------------- | ------------------------------------- | ------------------------------------------------------------ |
-| Micro | all                                    | the log is read every 2 s, row by row | another model named: quarantine, then check; cold run: check |
-| Short | in use (a request in 15 minutes)       | every 5 minutes (:00, :05, …)         | figures against the reference stretch; an anomaly checks     |
-| Mid   | in use (a request in 10 minutes)       | 20 minutes after the last verdict     | scheduled check                                              |
-| Slot  | always watched but unused; quarantined | once a two-hour slot                  | scheduled check / retest                                     |
+| 层     | 对象                                     | 节奏                        | 做什么                                           |
+| ------ | ---------------------------------------- | --------------------------- | ------------------------------------------------ |
+| 微周期 | 所有线路                                 | 日志每 2 秒读一次，逐条判断 | 回复自称其他模型：立即隔离再检测；缓存塌陷：检测 |
+| 短周期 | 在用线路（15 分钟内有请求）              | 每 5 分钟（:00、:05…）一次  | 指标和参考段比，异动就检测                       |
+| 中周期 | 在用线路（10 分钟内有请求）              | 上次得出结论满 20 分钟      | 定时检测                                         |
+| 大周期 | 开了常态监测但没人用的线路、已隔离的线路 | 每个 2 小时时段一次         | 定时检测 / 复测                                  |
 
-Any check renews the later ones: only a 5-minute window that began after it is judged,
-the mid cycle counts 20 minutes from the last verdict, and a slot that had a check gets
-no other.
+任何一次检测都会刷新后面的计时：检测之后开始的 5 分钟窗口才会再判断，中周期从最近一次得出结论起重新计 20 分钟，
+大周期的时段里已经测过就不再测。
 
-**Micro cycle**:
+**微周期**：
 
-- **A reply naming another model**: the reply's `served` is held against the model asked
-  for by Magpie's own rules (`Swapped`, ported from `internal/usage/served.go`): dates,
-  versions, vendor prefixes, context and window tails off, punctuation normalized, and
-  vendor aliases (`deepseek-flash` = `deepseek-v4.1-flash`), a relay's word in front
-  (`claude-deepseek-v4.1-flash`), region tails (`-sg`), Gemini/Grok/ClinePass deployment
-  names, a remote Magpie's routing groups and the names in the provider's own model list
-  forgiven. What is left is another model: the line is **quarantined at once** (with
-  "Quarantine on mismatch" on), you are notified, and it is fingerprinted right away. A
-  pass restores it and remembers the name, which no longer counts as a swap on that line;
-  a mismatch keeps it quarantined on the fingerprint. A line with no fingerprint has to
-  be released by hand. The signal costs nothing; this machine's log has it once
-  (koozhan/gpt-6.1-sol answering as `gpt-5.6-luna` 4 times on 11-16);
-- **Cache collapse**: two requests in a row in one conversation, under 5 minutes apart,
-  the prompt no shorter (≥ 90% of the last), the last one at least 8000 tokens with over
-  half read from the cache, this one reading almost none (< 5%): a cold miss. Two within
-  10 minutes check the line. A conversation's first request is cold by nature and does
-  not count. Replayed: Claude, deepseek and official codex go cold on 0–0.45% of such
-  pairs and almost never trigger; koozhan/gpt-6.1-sol and vxvxvx/gpt-6.2-sol-max do on
-  about 4%, with 37 and 26 runs of two or more in 37 days, about one check an hour in use.
+- **回复自称其他模型**：回复里的 `served` 与请求的模型按 Magpie 自己的规则（移植自 `internal/usage/served.go`
+  的 `Swapped`）比较：去掉日期、版本、厂商前缀、上下文和窗口后缀，按标点归一，再放过厂商官方别名
+  （`deepseek-flash` = `deepseek-v4.1-flash`）、中转在名字前加的词（`claude-deepseek-v4.1-flash`）、区域后缀
+  （`-sg`）、Gemini/Grok/ClinePass 的部署名、远端 Magpie 的路由组，以及 provider 自己模型列表里写的名字。
+  剩下的算换了模型：**立即隔离**（开了「不符即隔离」时）并发通知，然后马上测指纹。指纹通过就恢复，并记住
+  这个自称名，之后这条线路再这样自称不再当作换模；不符就按指纹不符继续隔离。没有设置指纹的线路只能手动解除。
+  这是零成本的信号，本机日志里只出现过一次（koozhan/gpt-6.1-sol 在 11-16 自称 `gpt-5.6-luna`，4 次）；
+- **缓存塌陷**：同一会话里相邻两条请求，间隔不到 5 分钟、提示没有变短（≥ 上一条的 90%）、上一条提示至少
+  8000 token 且一半以上读自缓存，这一条却几乎没读（< 5%），算一次冷掉；10 分钟内冷掉 2 次就检测。
+  新会话的第一条本来就冷，不算。回放：Claude、deepseek、官方 codex 的相邻请求冷掉率 0–0.45%，几乎不会触发；
+  koozhan/gpt-6.1-sol、vxvxvx/gpt-6.2-sol-max 平时就有约 4%，10 分钟内连冷 2 次以上的分别有 37 段、26 段
+  （37 天），每活跃小时约 1 次检测。
 
-**Short cycle**: each 5-minute window (requests by the time they ended, judged 30
-seconds after) is held, tier by tier, against the **reference stretch**:
+**短周期**：每个 5 分钟窗口（请求按结束时间归入，窗口结束后 30 秒判断）按档位分别和**参考段**比：
 
-- the requests before the line's last passing check, back through 40 minutes that had
-  requests, not past an earlier mismatch or quarantine, at most a day back. Between two
-  passes the data is verified at both ends;
-- a stretch short of 10 samples for a figure takes in the stretches of the lines with
-  the **same target fingerprint and tier**, unless their 7-day median speed is more than
-  25% off this line's. Replayed, Claude Opus 5.5 runs at 156–168 tok/s at three relays and
-  pools; GPT relays run more than twice as fast as official (codex/gpt-6.2-sol about
-  38 tok/s, relays 73–120, likely a fast tier the log does not name), so they do not;
-- **speed**: the window's median under the stretch's p5 or over its p95;
-- **TTFT**: the window's median over the stretch's p95;
-- 3 samples in the window and 10 in the stretch at least.
+- **参考段**：这条线路上次通过检测之前的请求，往前取 40 个有请求的分钟；不越过之前的指纹不符、隔离，最多往前
+  一天。两次通过之间的数据两头都被指纹验证过；
+- 参考段的某项样本不足 10 个时，并入**目标指纹相同、档位相同**的其他线路的参考段，但近 7 天速度中位数和本线路
+  相差超过 25% 的不并入。回放里三家中转的 Claude Opus 5.5 速度中位数是 156–168 tok/s，可以互补；GPT 中转比官方
+  快一倍以上（codex/gpt-6.2-sol 约 38 tok/s，中转 73–120 tok/s，疑似 fast 档但日志不回档位），所以不会并入；
+- **速度**：窗口中位数低于参考段的 p5 或高于 p95；
+- **首字延迟**：窗口中位数高于参考段的 p95；
+- 窗口至少 3 个样本、参考段至少 10 个才判断。
 
-Percentiles rather than ratios, because each line's own spread differs a lot. Replaying
-37 days, each 5-minute window in use against the 40 minutes in use before it:
+用分位而不用倍数，是因为各线路自己的波动差别很大。回放 37 天、每个在用的 5 分钟窗口和它之前 40 个在用分钟比：
 
-| Rule                                 | Windows | Per hour in use |
-| ------------------------------------ | ------- | --------------- |
-| Speed median under 0.6× or over 1.6× | 3.6%    | 0.43            |
-| Speed median outside p5–p95          | 1.4%    | 0.17            |
-| TTFT median over 3×                  | 2.7%    | 0.32            |
-| TTFT median over p95                 | 3.0%    | 0.36            |
+| 规则                               | 触发的窗口 | 约每在用小时 |
+| ---------------------------------- | ---------- | ------------ |
+| 速度中位数低于 0.6 倍或高于 1.6 倍 | 3.6%       | 0.43 次      |
+| 速度中位数越出 p5–p95              | 1.4%       | 0.17 次      |
+| 首字中位数高于 3 倍                | 2.7%       | 0.32 次      |
+| 首字中位数高于 p95                 | 3.0%       | 0.36 次      |
 
-On the noisiest line, vxvxvx/gpt-6.2-sol-max, ratios misfire on 12.6% of windows and
-percentiles on 2.7%. TTFT grows with the context (opendesign: about 1.7 s under 8k,
-7.4 s past 256k), but the stretch comes from the same conversations, and bucketing by
-length misfired more, so it is not bucketed. Failures only color the strip and never
-trigger a check.
+波动最大的 vxvxvx/gpt-6.2-sol-max 用倍数规则会误报 12.6%，用分位是 2.7%。首字延迟随上下文长度明显变长
+（opendesign 上不到 8k 约 1.7 秒、超过 256k 约 7.4 秒），但参考段本来就来自同一批对话，按长度分档反而误报更多，
+所以不分档。失败只影响状态条颜色，不触发检测。
 
-**Mid cycle**: 20 minutes. Replayed, about 3.7 rounds an hour on a line in use (a line
-used again after a pause is checked at once); a round is three requests, about 6–8k
-output tokens and 20–37 seconds.
+**中周期**：20 分钟。回放里在用线路约每小时 3.7 轮（线路空闲后重新开始用时会马上测一次），一轮 3 条请求，
+约 6–8k 输出 token、20–37 秒。
 
-Every anomaly (swap, cache, speed, TTFT) is noted in the current two-hour slot and
-counts as one failed try in that slot's availability.
+异动（换模、缓存塌陷、速度、首字）都记在当前 2 小时时段里；每条异动按一次失败计入该时段的可用率。
 
-A round is three sampled requests, pinned to the checked key. After it the plugin
-reads the round's own requests back from the usage log: one that went through another
-key is a routing mismatch, and failed ones put their status and error (repeats merged,
-with a count) into the check's note. A request that did not succeed (network error,
-timeout, 4xx/5xx), a routing mismatch or a top probability under 60% is no verdict and
-is retried at once, up to three rounds; after that it is recorded and waits for the
-next cycle. Probe requests count in the strip, so failures lower the slot's
-availability. When all three requests answered 2xx but none produced a scoreable
-sample (a truncated reply, say), it is treated as a fingerprint mismatch: quarantine
-and notify, because that is the line evading fingerprint checks.
+一轮检测是 3 条采样请求，固定在被检测的 Key 上。检测结束后插件从用量日志读回这一轮的探针请求：
+走到了别的 Key 算路由不符；有请求失败时把失败的状态码和错误（相同的合并计数）写进检测说明。
+请求本身没成功（网络错误、超时、4xx/5xx）、路由不符或最高概率低于 60% 时不下判定，立刻重试，最多 3 轮；仍不行就记下来，等下一个周期。探针请求本身也计入状态条，失败会
+拉低该时段的可用率。上游三个请求都返回 2xx、却没有任何可评分样本时（例如回复被截断），按指纹不符
+处理：隔离并通知，因为这属于对指纹检测的规避。
 
-**Unreachable**: when every probe request of every round in the slot reached the upstream
-and failed (three rounds), or a round failed that way and Magpie then rested the key, the
-line is judged `unreachable` and treated as a fingerprint mismatch (suspected evasion):
-quarantined, notified, black on the strip, and a bad slot for the off-for-good policy.
+**探针打不通**：同一时段里每一轮的探针请求都到了上游并全部失败（3 轮），或者一轮这样失败后 Magpie
+让这把 Key 暂停，就判定为 `unreachable`，按指纹不符处理（疑似规避检测）：隔离并通知，状态条黑色，
+永久隔离策略按不符计入。
 
-**Magpie's rests**: the admin API says when Magpie rests a key (`keyList[].rest`: credit,
-quota, rate, auth, other, until when, the upstream's words). Rows show it as a badge
-(out of credit, quota used up, rate limited…), so a run of failures reads as money, not
-the line. While Magpie rests a key it answers pinned requests itself (429) without
-sending them upstream, so no probe is sent: the scheduler skips the key, a check by hand
-says why, and nothing is recorded; checks resume once the rest is over. The exception is
-a round that just failed upstream and got the key rested: that line is unreachable at
-once. Usage rows are counted as they are.
+**Magpie 的暂停状态**：管理 API 会给出 Magpie 对每把 Key 的暂停原因（`keyList[].rest`：余额、额度、限流、
+鉴权、其他，以及到期时间和上游原话）。线路行据此显示「余额不足」「额度用尽」「限流中」等标记，出现大量报错时
+一眼能看出是没钱了。Magpie 暂停某把 Key 期间会自己用 429 拒绝固定到它的请求、不发往上游，所以暂停期间
+不发探针：定时检测跳过这把 Key，手动检测直接说明原因，都不记检测结果；暂停结束后照常检测。例外是上一轮
+探针已经在上游全部失败、Magpie 随后暂停了这把 Key，这时直接判定打不通。用量统计照常计入，不做剔除。
 
-**Verdict**: only a `scored` prediction that is one of the line's fingerprints passes;
-`partial`, `unscorable`, `not_model`, a different prediction, and a 2xx reply with no
-scoreable sample all fail. Names compare
-exactly after punctuation is normalized (`claude-opus-5.5` equals `claude-opus-5-5`, but
-`deepseek-v4.1-flash` does not equal `deepseek-v4.1-flash-1017`). When the prediction is
-another version of the same model, the page suggests adding it to the fingerprints but
-never does so by itself.
+**判定**：`scored` 且预测模型属于该线路的匹配指纹之一才通过；`partial`、`unscorable`、`not_model`、
+预测不符都算失败；2xx 但无可评分样本同样算失败。比较按标点归一化后精确比较（`claude-opus-5.5` 等于 `claude-opus-5-5`，但
+`deepseek-v4.1-flash` 不等于 `deepseek-v4.1-flash-1017`）。如果预测是同一模型的另一个版本，线路页会
+给出「加入匹配指纹」的建议，但不会自动采纳。
 
-**Quarantine** touches the line's own key (or signed-in account) alone. Its allow list
-is narrowed to exclude the model; when nothing would be left the key is switched off
-(`login/off` for an account), and the whole provider only when Magpie refuses because
-it is the only key, which then served just this model anyway. Switch-offs last until 15
-minutes past the next slot, so Magpie does not turn them back on before the retest.
-Original allow lists are kept in `monitor/incidents.json` and written back on a passing
-retest or **Release**. For a retest the model goes back on the key for about half a
-minute, then is restored or narrowed again by the verdict; a routing group may send a
-real request to it meanwhile. A key that was already off is never taken over.
+**隔离**：只动这条线路的那把 Key（或那个登录账号）。把它的允许列表收窄到排除该模型；排除后什么都
+不剩就关掉这把 Key（账号用 `login/off`），只有 Magpie 因为“这是唯一的 Key”拒绝时才关闭整个 provider，
+这时这把 Key 本来也只服务这一个模型。关闭的时长到下一个时段再加 15 分钟，避免 Magpie 在复测前自动重新打开。
+原允许列表保存在 `monitor/incidents.json`，复测通过或点击「解除隔离」时原样写回。复测前插件把模型临时
+加回这把 Key（约半分钟），测完再按结果恢复或重新隔离；这期间路由组可能把真实请求发到这把 Key 上。
+本来就关着的 Key 不会被接管。
 
-**Off for good**: a quarantined line is retested once a slot. Each two-hour slot counts by
-its last conclusive check (probe errors do not count; unreachable counts as a mismatch). When the line is mismatched in 6
-checked slots in a row (a pass resets the run), or in 50% or more of its judged slots
-over seven days (once judged slots cover 50% of the week's 84), it is off for good: the key stays off until turned
-on by hand and is not retested. Lines that alternate are left to the share rule. Both rules can be switched and tuned in
-Settings. A line set to always watch is never off for good; turning always watch on, or
-releasing it by hand, retests it again.
+**永久隔离**：隔离中的线路每个时段复测一次。每个 2 小时时段按它最后一次有结论的检测计（探针出错不算，打不通算不符）。
+连续 6 个检测过的时段不符（中间一次通过就清零），或 7 天内有结论的时段达到全部 84 个时段的 50% 后、其中不符占比达到 50%，
+就改为永久隔离：Key 一直关到手动打开，不再自动复测。时好时坏的线路交给占比规则处理。
+两条规则可在「设置」tab 分别开关、调整数值。开了常态监测的线路不会永久隔离；对永久隔离的线路打开常态监测或
+手动解除隔离都会恢复复测。
 
-**Offline**: the plugin reads the internet on a timer (Baidu and Apple's captive-portal
-page; any HTTP answer is online). Offline, nothing is probed or retested, and failed
-requests of the span (from a minute before it) count neither in the strip nor as
-anomalies; back online, the lines are scheduled again and missed checks run at once.
-Spans are kept in `monitor/offline.json`.
+**离线**：插件定时探测外网（百度、Apple 检测页，任一有 HTTP 回应即在线）。离线时不发探针、不复测，离线期间
+（往前多算 1 分钟）的失败请求不计入状态条和异动；恢复联网后重新调度，错过的检测立即补上。离线时段保存在
+`monitor/offline.json`。
 
-Magpie's provider settings show the models you ticked, not per-account allow lists,
-so a quarantined model still looks ticked there; the lines page is the authority.
-Accounts or keys the management API cannot name are outside automatic quarantine.
+Magpie 的 provider 设置页显示的是用户勾选的模型列表，账号级的允许列表不在那里显示，所以隔离中的
+模型在 Magpie 界面里看起来仍是勾选状态；以线路页为准。管理 API 报不出名字的账号或 Key 不在自动
+隔离范围内。
 
-**Notifications**: an `osascript` desktop notification on first quarantine, recovery,
-manual release and an unquarantined mismatch; another when every member of a routing
-group containing the line is out. `MAGPIE_FINGERPRINT_NOTIFY=off` turns them off.
+**通知**：首次隔离、复测恢复、手动解除、不符但未隔离时发 `osascript` 桌面通知；若包含该线路的路由组
+所有成员都被隔离，再发一条「路由组已无可用线路」。设置 `MAGPIE_FINGERPRINT_NOTIFY=off` 可关闭通知。
 
-## Data
+## 数据
 
-Everything lives in `~/.config/magpie/fingerprint/monitor/` and is never pruned:
+全部保存在 `~/.config/magpie/fingerprint/monitor/`，不做自动清理：
 
-| File                   | Contents                                                                                                         |
-| ---------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `slots/YYYY-MM.json`   | Per line and two-hour slot: requests, failures, probes, TTFT, speed, cache, anomalies                            |
-| `checks/YYYY-MM.jsonl` | Every check in full                                                                                              |
-| `settings.json`        | Fingerprints, always watch, quarantine on mismatch, archived or kept by hand, self-names a passing check cleared |
-| `incidents.json`       | Current and past quarantines with the allow lists before them                                                    |
-| `offline.json`         | This machine's offline spans, eight days                                                                         |
+| 文件                   | 内容                                                                           |
+| ---------------------- | ------------------------------------------------------------------------------ |
+| `slots/YYYY-MM.json`   | 每条线路每 2 小时的请求、失败、探针、首字、速度、缓存与异动                    |
+| `checks/YYYY-MM.jsonl` | 每次检测的完整记录                                                             |
+| `settings.json`        | 匹配指纹、常态监测、不符即隔离、手动归档或手动放回、指纹复测通过后放行的自称名 |
+| `incidents.json`       | 当前隔离与历史隔离，以及隔离前的允许列表                                       |
+| `offline.json`         | 本机离线的时段，8 天内                                                         |
 
-`settings.json` also keeps the off-for-good policy. A line is named
-`provider/key-or-account/model`: Magpie's key id for a key, the login lowercased for an
-account.
+`settings.json` 里还保存永久隔离策略。线路名的格式是 `provider/Key 或账号/模型`：Key 用 Magpie 的 Key id，
+登录账号用小写的登录名。
 
-Per-request samples stay in memory for eight days for the reference stretches and windows; slot totals are
-kept for good, for future charts.
+逐请求样本在内存里保留 8 天，用作参考段和异动判断；时段汇总永久保留，供以后的统计图表使用。
 
-## Reference bank
+## 参考库
 
-The service checks the fingerprint reference bank at start and every 24 hours,
-downloads and installs a newer snapshot in the background, and fetches an initial
-one when nothing is cached. A failed check keeps the cached bank; **Check for
-updates** retries at once. The primary source is `https://lm.ikale.io/data/`, the
-fallback `https://cdn.jsdmirror.com/npm/lmfpd-data@latest/`. These hosts see the
-client IP but receive no provider credentials, model ids, prompts or replies.
+插件服务启动时及之后每 24 小时检查一次指纹参考库，发现新版后在后台下载并安装，没有缓存时自动
+下载初始快照；失败时继续使用旧缓存，也可以在页面点击「检查更新」。主源为
+`https://lm.ikale.io/data/`，备用源为 `https://cdn.jsdmirror.com/npm/lmfpd-data@latest/`。这些
+站点会看到客户端 IP，请求均不携带提供商凭证、模型标识、提示词或回答。
 
-## Development
+## 开发
 
-Run these from the repository root. Sources, tests and the installable `dist/`
-are tracked; MIT SDK 0.2.0 is pinned under `vendor/lmfpd-sdk/`. Installing the
-plugin and running the offline tests need no downloads; only rebuilding the UI
-and type checking need the development dependencies. Builds use Bun 1.4.5;
-rebuild and commit `dist/` after source changes.
+在仓库根目录运行以下命令。源码、测试和可安装的 `dist/` 均纳入版本控制；MIT SDK 0.2.0 固定在
+`vendor/lmfpd-sdk/`。安装插件及运行离线测试无需下载包，仅重建 UI、执行类型检查需要开发依赖。
+构建使用 Bun 1.4.5；源码更新后重建并提交 `dist/`。
 
 ```sh
-bun run check     # typecheck, test, build
-bun run rebuild   # the same from a lockfile install in an isolated copy
+bun run check     # 类型检查、测试、构建
+bun run rebuild   # 在隔离副本中按锁文件安装并完成上述步骤
 bun start
 ```
 
-See [integration.md](integration.md) for gateway authentication, `magpie web`,
-data files and shared listeners.
+网关认证、`magpie web`、数据文件与多宿主共享见 [integration.md](integration.md)。
 
-## Acknowledgements
+## 致谢
 
-- [KaranocaVe/magpie-fingerprint](https://github.com/KaranocaVe/magpie-fingerprint): the fingerprint detection and page scaffolding this project was forked from.
-- [Ikaleio/lm-detector](https://github.com/Ikaleio/lm-detector): the numeric fingerprint method and reference bank.
-- [mu-zi-lee/magpie-intelligence-check](https://github.com/mu-zi-lee/magpie-intelligence-check): ideas for line monitoring.
-- [yetone/magpie](https://github.com/yetone/magpie): the gateway and plugin system.
-- [Phosphor Icons](https://phosphoricons.com) (MIT): the plugin icon `ph:fingerprint` and the page icons.
+- [KaranocaVe/magpie-fingerprint](https://github.com/KaranocaVe/magpie-fingerprint)：指纹检测与页面框架的来源，本项目由其 fork 而来。
+- [Ikaleio/lm-detector](https://github.com/Ikaleio/lm-detector)：数字指纹方法与参考库。
+- [mu-zi-lee/magpie-intelligence-check](https://github.com/mu-zi-lee/magpie-intelligence-check)：线路监测思路参考。
+- [yetone/magpie](https://github.com/yetone/magpie)：网关与插件系统。
+- [Phosphor Icons](https://phosphoricons.com)（MIT）：插件图标 `ph:fingerprint` 与页面图标。
 
-MIT licensed. Third-party notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+采用 MIT 许可证。第三方声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

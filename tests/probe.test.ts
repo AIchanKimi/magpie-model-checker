@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import type { Detector } from '../vendor/lmfpd-sdk/index.js';
+import type { Detector } from 'lmfpd-sdk';
 import { fingerprint, ProbeTransport } from '../src/probe';
 
 type Seen = {
