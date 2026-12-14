@@ -1515,14 +1515,23 @@ export class LineMonitor {
     return { ok: true, incident: released };
   }
 
-  /** Quarantine spans of a line. */
+  /**
+   * Quarantine spans of a line. A span ends when the line went off for good:
+   * from then on nothing is sent to it, so its slots are gray, not black,
+   * unless a check by hand finds it out again.
+   */
   private quarantineSpans(line: string, now: number): [number, number][] {
     const spans: [number, number][] = [];
+    const until = (incident: Incident, end: number) =>
+      incident.permanent ? Math.min(Date.parse(incident.permanent.at), end) : end;
     const active = this.incidents.get(line);
-    if (active) spans.push([Date.parse(active.createdAt), now]);
+    if (active) spans.push([Date.parse(active.createdAt), until(active, now)]);
     for (const incident of this.incidents.listRecent())
       if (incident.line === line && incident.restoredAt)
-        spans.push([Date.parse(incident.createdAt), Date.parse(incident.restoredAt)]);
+        spans.push([
+          Date.parse(incident.createdAt),
+          until(incident, Date.parse(incident.restoredAt)),
+        ]);
     return spans;
   }
 

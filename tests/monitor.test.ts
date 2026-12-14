@@ -1327,6 +1327,57 @@ describe('uptime strip', () => {
     expect(unpackSlots(packed)).toEqual(slots);
   });
 
+  test('off for good: black until it went permanent, gray after, black again on a failed check by hand', async () => {
+    const now = at(13);
+    const incident = {
+      id: 'i1',
+      line: 'acme/K1/m1',
+      provider: 'acme',
+      model: 'm1',
+      kind: 'model',
+      reason: 'mismatch',
+      createdAt: iso(0.5),
+      updatedAt: iso(4.5),
+      retryAt: '',
+      cooldownMs: 0,
+      snapshots: [],
+      offered: [],
+      owned: true,
+      active: true,
+      groupRefs: [],
+      attempts: [],
+      permanent: { at: iso(4.5), reason: '连续 3 个' },
+    };
+    const { monitor } = await fixture(acme(), { now: () => now }, async (dir) => {
+      await mkdir(join(dir, 'monitor'), { recursive: true });
+      await writeFile(
+        join(dir, 'monitor', 'checks.jsonl'),
+        JSON.stringify({
+          line: 'acme/K1/m1',
+          at: iso(10.5),
+          ok: false,
+          decision: 'scored',
+          prediction: 'm2',
+        }) + '\n',
+      );
+      await writeFile(
+        join(dir, 'monitor', 'incidents.json'),
+        JSON.stringify({ version: 1, active: [incident], recent: [] }),
+      );
+    });
+    const slots = (await monitor.overview()).providers[0].models[0].slots;
+    const state = (hours: number) => slots.find((slot) => slot.from === iso(hours))?.state;
+    expect([0, 2, 4, 6, 8, 10, 12].map(state)).toEqual([
+      'mismatch',
+      'mismatch',
+      'mismatch',
+      'none',
+      'none',
+      'mismatch',
+      'none',
+    ]);
+  });
+
   test('a group takes each slot’s worst line', () => {
     const slot = (state: UptimeSlot['state'], tries = 0): UptimeSlot => ({
       from: 'a',
