@@ -211,8 +211,8 @@ TTFT/speed/cache, checks and results, anomalies and quarantine.
 
 ## Metrics
 
-Metrics follow Magpie's usage page exactly (ported from `internal/usage` and
-`speed_rank.go`):
+Metrics follow Magpie's usage page (first taken from `internal/usage` and
+`speed_rank.go`, now kept on their own):
 
 - **TTFT** (time to first token): from sending the request to the first token, over
   answered requests of at least 100 output tokens;
@@ -252,7 +252,7 @@ no other.
 **Micro cycle**:
 
 - **A reply naming another model**: the reply's `served` is held against the model asked
-  for by Magpie's own rules (`Swapped`, ported from `internal/usage/served.go`): dates,
+  for by rules kept in the plugin (first taken from `Swapped` in `internal/usage/served.go`): dates,
   versions, vendor prefixes, context and window tails off, punctuation normalized, and
   vendor aliases (`deepseek-flash` = `deepseek-v4.1-flash`), a relay's word in front
   (`claude-deepseek-v4.1-flash`), region tails (`-sg`), Gemini/Grok/ClinePass deployment

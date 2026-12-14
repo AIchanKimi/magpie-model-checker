@@ -1,10 +1,9 @@
 /**
  * Whether a reply's model is another model than the one asked for: Magpie's
- * own rules, ported from internal/usage/served.go (Swapped, SameSpelled,
- * ListedAs, RelayRenamed, VendorAlias, RegionTail, ServingName,
- * GroupRouted), internal/provider/antigravity_models.go (EffortFamily) and
- * internal/sessions/antigravity_app.go (GeminiDeployment), at magpie
- * 77d425a (2026-12-11). Keep the two in step; the tests pin the cases.
+ * rules first taken from Magpie's internal/usage/served.go (Swapped,
+ * SameSpelled, ListedAs, RelayRenamed, VendorAlias, RegionTail, ServingName,
+ * GroupRouted) at magpie 77d425a (2026-12-11), now kept here on their own and
+ * not followed upstream. The tests pin the cases.
  * Magpie also reads the name a provider's wires send a model under
  * (provider.SentNameIn); the usage log does not carry it, so the model
  * asked for stands in.

@@ -93,7 +93,7 @@ The monitor reads the gateway's own `usage.jsonl` rather than polling every
 provider. `MAGPIE_FINGERPRINT_USAGE` overrides the default
 `~/.config/magpie/usage.jsonl`. It reads new lines every 2 seconds and judges each
 row as it comes: a reply whose `served` names another model by Magpie's own
-rules (`internal/usage/served.go` `Swapped`, ported to `src/served.ts`, plus the
+rules (first taken from `internal/usage/served.go` `Swapped`, now kept on their own in `src/served.ts`, plus the
 `name` the provider's model list gives the model) quarantines the line at once
 and probes it; two cold misses in one conversation (`session`) within 10 minutes
 probe it. Every 15 seconds it looks for a 5-minute window that has ended and not
@@ -102,7 +102,7 @@ when Magpie started a request; the row is written when it ends, at `t + ms`),
 against the requests before the line's last passing check, tier by tier
 (`tier_served`, else `tier_sent`, else `tier_asked`). Every row counts,
 with the metrics of Magpie's usage page (`internal/usage`, `speed_rank.go`)
-ported to `src/usage-metrics.ts` and checked against Magpie's own test tables.
+first taken into `src/usage-metrics.ts` and checked against Magpie's own test tables; it is kept on its own now and not followed upstream.
 Rows Magpie marks as its own probes, MCP calls or searches count nowhere, as in
 Magpie.
 

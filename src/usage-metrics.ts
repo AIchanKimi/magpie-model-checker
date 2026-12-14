@@ -4,11 +4,12 @@ import type { UsageRow } from './usage-tail';
 export { bareModel, squash } from './served';
 
 /**
- * Magpie's own reading of one usage record, ported from internal/usage so the
- * page's numbers are Magpie's: ledger.go (Failed, Canceled, Answered),
- * usage.go (IsRejected, DecodeOf, Decode, HitRate), probes.go (IsProbe),
- * speed_rank.go (which tries count for TTFT and speed); served.go lives in
- * served.ts. Keep the two in step; the tests pin the cases.
+ * How one usage record is read: failed, canceled and rejected calls, Magpie's
+ * own probes, the decode window speed is told by, which tries count for TTFT
+ * and speed, and the cache hit rate. First taken from Magpie's internal/usage
+ * (ledger.go, usage.go, probes.go, speed_rank.go) at magpie 77d425a so the
+ * numbers matched its usage page; now kept here on their own and not followed
+ * upstream. The tests pin the cases.
  */
 
 const STATUS_CANCELED = 499;

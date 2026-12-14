@@ -159,7 +159,7 @@ Magpie 没有给插件页面打开它其他页面的接口，所以指引里没�
 
 ## 指标
 
-指标完全按 Magpie 用量页的规则计算（移植自 `internal/usage` 与 `speed_rank.go`）：
+指标按 Magpie 用量页的规则计算（最初取自 `internal/usage` 与 `speed_rank.go`，现已自己维护）：
 
 - **首字延迟（TTFT）**：从发出请求到收到第一个 token 的时间，只统计成功且输出至少 100 token 的请求；
 - **输出速度**：输出 token ÷ 解码窗口（从第一个输出或推理 token 到结束），推理模型、整段憋住后一次吐出
@@ -190,7 +190,7 @@ Magpie 没有给插件页面打开它其他页面的接口，所以指引里没�
 
 **微周期**：
 
-- **回复自称其他模型**：回复里的 `served` 与请求的模型按 Magpie 自己的规则（移植自 `internal/usage/served.go`
+- **回复自称其他模型**：回复里的 `served` 与请求的模型按插件自己维护的规则（最初取自 `internal/usage/served.go`
   的 `Swapped`）比较：去掉日期、版本、厂商前缀、上下文和窗口后缀，按标点归一，再放过厂商官方别名
   （`deepseek-flash` = `deepseek-v4.1-flash`）、中转在名字前加的词（`claude-deepseek-v4.1-flash`）、区域后缀
   （`-sg`）、Gemini/Grok/ClinePass 的部署名、远端 Magpie 的路由组，以及 provider 自己模型列表里写的名字。
