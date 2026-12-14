@@ -737,7 +737,7 @@ function App() {
   }, [theme]);
   useEffect(() => {
     document.documentElement.lang = lang;
-    document.title = tr('模型掺水检测', 'Model Checker');
+    document.title = tr('模型检查', 'Model Checker');
     try {
       if (!embedded) localStorage.setItem('mc-lang', lang);
     } catch {}
@@ -884,7 +884,7 @@ function App() {
 
   return (
     <div className={`app-shell ${embedded ? 'embedded' : 'standalone'}`}>
-      {!embedded && <h1 className="standalone-title">{tr('模型掺水检测', 'Model Checker')}</h1>}
+      {!embedded && <h1 className="standalone-title">{tr('模型检查', 'Model Checker')}</h1>}
       <div className="page-tools">
         <nav className="segs" aria-label={tr('视图', 'View')} hidden={Boolean(setup)}>
           {(
@@ -2522,7 +2522,7 @@ function AboutDialog({ version, onClose }: { version?: string; onClose: () => vo
     <Dialog title={tr('关于与致谢', 'About')} onClose={onClose}>
       <div className="about">
         <p>
-          <strong>{tr('模型掺水检测', 'Model Checker')}</strong>
+          <strong>{tr('模型检查', 'Model Checker')}</strong>
           {version ? ` v${version}` : ''}
         </p>
         <p className="hint">

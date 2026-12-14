@@ -1,7 +1,7 @@
 {
   "name": "magpie-model-checker",
   "version": "0.3.0",
-  "description": "Catch relays that water down or nerf your models: watch the provider, key and model Magpie actually serves, re-check them by response fingerprint, and quarantine a substituted model through the management API.",
+  "description": "Per-key model line monitoring, response fingerprinting, and admin-API quarantine for Magpie.",
   "type": "module",
   "license": "MIT",
   "main": "dist/plugin.js",
@@ -31,20 +31,20 @@
   "magpie": {
     "name": "Model Checker",
     "summary": {
-      "en": "Catch relays that swap or nerf your models. Watches the provider, key and model you actually use, re-checks each by response fingerprint, and quarantines a substituted model on that key alone through Magpie's management API, with a desktop alert.",
-      "zh": "抓中转站掺水、降智：盯住实际在用的 provider / Key / 模型，按回复指纹复测；模型被偷换就只隔离那把 Key 上的这个模型，路由组自动切走，并弹出桌面通知。",
-      "zh-TW": "抓中轉站摻水、降智：盯住實際在用的 provider / Key / 模型，按回覆指紋複測；模型被偷換就只隔離那把 Key 上的這個模型，路由組自動切走，並彈出桌面通知。",
-      "ja": "中継サービスのモデルすり替え・劣化を検出。実際に使っている provider / キー / モデルを応答の指紋で再チェックし、すり替えを見つけたらそのキーのそのモデルだけを管理 API で隔離し、デスクトップ通知を出します。",
-      "de": "Erkennt Relays, die Modelle austauschen oder abschwächen. Prüft genutzte Provider, Schlüssel und Modelle per Antwort-Fingerabdruck und stellt ein vertauschtes Modell nur auf diesem Schlüssel über Magpies Verwaltungs-API unter Quarantäne, mit Desktop-Hinweis."
+      "en": "Per-key model line monitor & fingerprint check: quarantines mismatched models via admin API.",
+      "zh": "按 Key 监控在用模型线路并做指纹核验，不符时通过管理 API 自动隔离与复测恢复。",
+      "zh-TW": "按 Key 監控在用模型線路並做指紋核驗，不符時透過管理 API 自動隔離與複測恢復。",
+      "ja": "キー単位でモデル回線を監視し応答指紋で検証。不一致時は管理 API で隔離・再検証。",
+      "de": "Prüft Modell-Leitungen pro Key per Fingerabdruck; isoliert Abweichungen via Admin-API."
     },
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNTYgMjU2Ij48cGF0aCBmaWxsPSIjMTY4NzdkIiBkPSJNNzIgMTI4YTEzNC42IDEzNC42IDAgMCAxLTE0LjE2IDYwLjQ3YTggOCAwIDEgMS0xNC4zMi03LjEyQTExOC44IDExOC44IDAgMCAwIDU2IDEyOGE3MS43MyA3MS43MyAwIDAgMSAyNy01Ni4yYTggOCAwIDEgMSAxMCAxMi40OUE1NS43NiA1NS43NiAwIDAgMCA3MiAxMjhtNTYtOGE4IDggMCAwIDAtOCA4YTE4NC4xIDE4NC4xIDAgMCAxLTIzIDg5LjFhOCA4IDAgMCAwIDE0IDcuNzZBMjAwLjIgMjAwLjIgMCAwIDAgMTM2IDEyOGE4IDggMCAwIDAtOC04bTAtMzJhNDAgNDAgMCAwIDAtNDAgNDBhOCA4IDAgMCAwIDE2IDBhMjQgMjQgMCAwIDEgNDggMGEyMTQuMSAyMTQuMSAwIDAgMS0yMC41MSA5MmE4IDggMCAxIDAgMTQuNTEgNi44M0EyMzAgMjMwIDAgMCAwIDE2OCAxMjhhNDAgNDAgMCAwIDAtNDAtNDBtMC02NEExMDQuMTEgMTA0LjExIDAgMCAwIDI0IDEyOGE4Ny44IDg3LjggMCAwIDEtNSAyOS4zM2E4IDggMCAwIDAgMTUuMDkgNS4zM0ExMDMuOSAxMDMuOSAwIDAgMCA0MCAxMjhhODggODggMCAwIDEgMTc2IDBhMjgyIDI4MiAwIDAgMS01LjI5IDU0LjQ1YTggOCAwIDAgMCA2LjMgOS40YTggOCAwIDAgMCAxLjU1LjE1YTggOCAwIDAgMCA3Ljg0LTYuNDVBMjk4LjQgMjk4LjQgMCAwIDAgMjMyIDEyOEExMDQuMTIgMTA0LjEyIDAgMCAwIDEyOCAyNE05NC40IDE1Mi4xN2E4IDggMCAwIDAtOS40IDYuMjVhMTUxIDE1MSAwIDAgMS0xNy4yMSA0NS40NGE4IDggMCAwIDAgMTMuODYgOGExNjYuNyAxNjYuNyAwIDAgMCAxOS01MC4yNWE4IDggMCAwIDAtNi4yNS05LjQ0TTEyOCA1NmE3MyA3MyAwIDAgMC05IC41NmE4IDggMCAwIDAgMiAxNS44N0E1Ni4wOCA1Ni4wOCAwIDAgMSAxODQgMTI4YTI1MiAyNTIgMCAwIDEtMS45MiAzMWE4IDggMCAwIDAgNi45MiA5YTggOCAwIDAgMCAxIC4wNmE4IDggMCAwIDAgNy45Mi03YTI2NyAyNjcgMCAwIDAgMi0zM0E3Mi4wOCA3Mi4wOCAwIDAgMCAxMjggNTZtNTcuOTMgMTI4LjI1YTggOCAwIDAgMC05Ljc1IDUuNzVjLTEuNDYgNS42OS0zLjE1IDExLjQtNSAxN2E4IDggMCAwIDAgNSAxMC4xM2E3LjkgNy45IDAgMCAwIDIuNTUuNDJhOCA4IDAgMCAwIDcuNTgtNS40NmMyLTUuOTIgMy43OS0xMiA1LjM1LTE4LjA1YTggOCAwIDAgMC01LjcyLTkuNzhaIi8+PC9zdmc+",
     "page": {
       "title": "Model Checker",
       "titles": {
-        "zh": "模型掺水检测",
-        "zh-TW": "模型摻水檢測",
-        "ja": "モデルすり替え検出",
-        "de": "Modelltausch-Prüfung"
+        "zh": "模型检查",
+        "zh-TW": "模型檢查",
+        "ja": "モデルチェック",
+        "de": "Modellprüfung"
       },
       "file": "page/index.html",
       "icon": "page/icon.svg",
@@ -57,12 +57,12 @@
       {
         "id": "fingerprint",
         "menu": "provider",
-        "title": "Check lines",
+        "title": "Check models",
         "titles": {
-          "zh": "检查线路",
-          "zh-TW": "檢查線路",
-          "ja": "回線をチェック",
-          "de": "Leitungen prüfen"
+          "zh": "检查模型",
+          "zh-TW": "檢查模型",
+          "ja": "モデルをチェック",
+          "de": "Modelle prüfen"
         }
       }
     ],
@@ -101,6 +101,7 @@
     "model-swap",
     "nerf",
     "relay",
+    "relay-check",
     "routing",
     "掺水",
     "降智"

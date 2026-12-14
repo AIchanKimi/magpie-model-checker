@@ -4,7 +4,7 @@
 
 The package is a Magpie page plugin. Its manifest declares `page.file` as
 `page/index.html`, a local service on port `47388` (configurable through the
-`port` option), and one provider-menu action, **Check lines** (id
+`port` option), and one provider-menu action, **Check models** (id
 `fingerprint`). Magpie sends the action as `{ id, provider: { id, name } }` to
 the page frame. The page boot document captures this event before navigating to
 the service, so the lines page opens with that provider expanded.
