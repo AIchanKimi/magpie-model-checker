@@ -1,7 +1,8 @@
 /** Shapes the page reads from the service, and the strip's rules. Kept free of Node imports. */
 
 import type { Incident } from './incidents';
-import type { Policy } from './line-settings';
+import type { PassiveSummary } from './passive';
+import type { MonitoringMode, Policy } from './line-settings';
 
 export type { Policy } from './line-settings';
 
@@ -26,9 +27,7 @@ export interface LineCheck {
    * error (the probe did not run through), unknown_model, busy, no_credit
    * (it failed while Magpie has the key resting for credit or quota: not
    * counted), resting (Magpie answered for a key it rests, the probe never
-   * went out), unreachable (a verdict, a fingerprint failure: every probe
-   * request failed upstream through the slot's attempts, or failed and then
-   * got the key rested; a line that never lets a probe through is evading).
+   * went out), unreachable (repeated upstream failures, no model verdict).
    */
   decision: string;
   /** Every probe request of this round reached the upstream and failed. */
@@ -51,26 +50,12 @@ export interface LineCheck {
   error?: string;
 }
 
-const NO_VERDICT = new Set([
-  'error',
-  'no_credit',
-  'resting',
-  'route_mismatch',
-  'uncertain',
-  'unknown_model',
-  'busy',
-  'offline',
-]);
-
-/**
- * pass and mismatch are verdicts (unreachable is a mismatch); a probe that
- * failed, was misrouted or unsure is retried.
- */
+// Unknown or incomplete detector results never count as a model mismatch.
 export function checkOutcome(
   check: Pick<LineCheck, 'ok' | 'decision'>,
 ): 'pass' | 'mismatch' | 'inconclusive' {
   if (check.ok) return 'pass';
-  return NO_VERDICT.has(check.decision) ? 'inconclusive' : 'mismatch';
+  return check.decision === 'scored' ? 'mismatch' : 'inconclusive';
 }
 
 export interface LineIncidentView {
@@ -99,6 +84,8 @@ export interface LineMetrics {
   /** Median output tokens a second over the decode window. */
   speed: number | null;
   speedN: number;
+  /** Median reported reasoning tokens on successful non-probe calls. */
+  reasoning: number | null;
   /** Prompt tokens read from cache over those the vendor counted. */
   hitRate: number | null;
 }
@@ -171,8 +158,7 @@ export interface ReferenceModel {
 
 /**
  * One two-hour segment of the strip, worst first: `mismatch` (black) a
- * fingerprint that did not match (a line never letting a probe through
- * included) or a quarantine, `down` (red) most tries failed, `degraded` (yellow) an anomaly or a share of failures, `up`
+ * fingerprint that did not match or a quarantine, `down` (red) most tries failed, `degraded` (yellow) an anomaly or a share of failures, `up`
  * (green) tries that went through or a passing check, `none` (gray) no data.
  */
 export type SlotState = 'mismatch' | 'down' | 'degraded' | 'up' | 'none';
@@ -186,6 +172,7 @@ export const SLOT_SEVERITY: Record<SlotState, number> = {
 };
 
 export interface UptimeSlot {
+  observed?: import('./slot-store').ObservedCounts;
   from: string;
   to: string;
   state: SlotState;
@@ -269,6 +256,20 @@ export function uptimeTone(rate: number | null): 'green' | 'amber' | 'red' | 'mu
   return 'red';
 }
 
+export function mergeObserved(slots: UptimeSlot[]) {
+  let observed: UptimeSlot['observed'];
+  for (const slot of slots) {
+    if (!slot.observed) continue;
+    if (!observed) {
+      observed = { ...slot.observed };
+      continue;
+    }
+    for (const k of Object.keys(slot.observed) as (keyof typeof observed)[])
+      observed[k] = (observed[k] ?? 0) + (slot.observed[k] ?? 0);
+  }
+  return observed ? { observed } : {};
+}
+
 /** Folds several lines' strips into one: each slot takes the worst line's state, and the sums. */
 export function mergeSlots(strips: UptimeSlot[][]): UptimeSlot[] {
   const known = strips.filter((strip) => strip.length);
@@ -288,6 +289,7 @@ export function mergeSlots(strips: UptimeSlot[][]): UptimeSlot[] {
         | 'mismatched',
     ) => slots.reduce((total, slot) => total + slot[key], 0);
     return {
+      ...mergeObserved(slots),
       from: first.from,
       to: first.to,
       state: worst.state,
@@ -322,6 +324,8 @@ export interface LineSettingView {
 export type ArchiveReason = 'manual' | 'provider' | 'undetectable' | 'missing' | 'off' | 'inactive';
 
 export interface ModelView extends LineView {
+  automatic: boolean;
+  passive?: PassiveSummary;
   /** The name the user gave the key, an account's email, or the masked key. */
   keyLabel: string;
   /** Ticked in the provider's model list in Magpie, and served by the key. */
@@ -418,6 +422,17 @@ export interface Overview {
   providersError?: string;
   references: ReferenceModel[];
   policy: Policy;
+  monitoring: {
+    id: string;
+    name: string;
+    /** The saved preference, independent of the global subscription switch. */
+    mode: MonitoringMode;
+    /** Effective policy when following the default for this provider. */
+    defaultMode: 'full' | 'mixed' | 'passive';
+    accounts: boolean;
+    keys: boolean;
+  }[];
+  archiveStatus: 'missing' | 'reading' | 'ready' | 'error';
   providers: ProviderView[];
 }
 
@@ -470,6 +485,7 @@ export type WirePageState = Omit<PageState, 'providers'> & {
 
 function emptySlot(slot: UptimeSlot) {
   return (
+    !slot.observed &&
     slot.state === 'none' &&
     !slot.tries &&
     !slot.failed &&

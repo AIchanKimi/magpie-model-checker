@@ -64,6 +64,22 @@ describe('probe transport', () => {
     expect(seen[0].userAgent.startsWith('magpie/')).toBe(true);
   });
 
+  test('an automatic round loses permission before the next sample is forwarded', async () => {
+    const { seen, transport } = gateway();
+    let allowed = true;
+    const endpoint = transport.open('mc-policy', 3, 'acme/key', () => allowed);
+    const send = () =>
+      fetch(endpoint.baseUrl + '/chat/completions', {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + endpoint.apiKey },
+        body: '{}',
+      });
+    expect((await send()).status).toBe(200);
+    allowed = false;
+    expect((await send()).status).toBe(403);
+    expect(seen).toHaveLength(1);
+  });
+
   test('refuses a wrong secret and a non-POST, and caps requests', async () => {
     const { transport } = gateway();
     const endpoint = transport.open('mc-guard', 1);
@@ -154,6 +170,17 @@ describe('fingerprint verdict', () => {
     expect(result.settled).toBe(false);
   });
 
+  test('even a matching scored prediction needs three complete samples', async () => {
+    const { transport } = gateway();
+    const result = await fingerprint(
+      detector(2),
+      transport,
+      { provider: 'acme', model: 'm1', api: 'chat_completions' },
+      AbortSignal.timeout(5000),
+    );
+    expect(result).toMatchObject({ decision: 'partial', ok: false, samples: 2 });
+  });
+
   test('a close call between two accepted models is settled', async () => {
     const { transport } = gateway();
     const result = await fingerprint(
@@ -209,7 +236,7 @@ describe('fingerprint verdict', () => {
     expect(result.routeMismatch).toBe(true);
   });
 
-  test('a different prediction fails even without a route mismatch', async () => {
+  test('a single sample predicting another model stays inconclusive', async () => {
     const { transport } = gateway();
     const other = detector();
     (other as any).detect = async (config: any) => {
@@ -237,9 +264,10 @@ describe('fingerprint verdict', () => {
     );
     expect(result.ok).toBe(false);
     expect(result.prediction).toBe('m2');
+    expect(result.decision).toBe('partial');
   });
 
-  test('a 2xx reply that cannot be scored is a fingerprint failure', async () => {
+  test('a 2xx reply without comparable content is unscorable', async () => {
     const { transport } = gateway();
     const truncated = detector();
     (truncated as any).detect = async (config: any) => {
@@ -264,7 +292,7 @@ describe('fingerprint verdict', () => {
     expect(result.ok).toBe(false);
     expect(result.requests?.[0].status).toBe(200);
     expect(result.sampleStates).toEqual([{ state: 'truncated', count: 140, expected: 153 }]);
-    expect(result.error).toContain('疑似规避检测');
+    expect(result.error).toContain('无法用于指纹判定');
   });
 
   test('a gateway that never answered is a transport error, not a verdict', async () => {

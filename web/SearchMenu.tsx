@@ -126,7 +126,7 @@ export function SearchMenu(props: SearchMenuProps) {
     ? props.value
         .map((item) => options.find((option) => option.value === item)?.label ?? item)
         .join(' / ') || none
-    : (options.find((option) => option.value === props.value)?.label ?? props.value);
+    : (options.find((option) => option.value === props.value)?.label ?? (props.value || none));
   return (
     <div className="search-menu" ref={root}>
       <button

@@ -3,6 +3,13 @@ import { listedAs, swapped } from '../src/served';
 
 /** Cases from magpie internal/usage/served_*_test.go at 77d425a: not a swap, then a swap. */
 const SAME: [string, string][] = [
+  ['gemini-4-neon', 'gemini-4-neon-medium'],
+  ['gemini-4-neon', 'google/gemini-4-neon_HIGH-20261217'],
+  ['claude-opus-5-5', 'claude-opus-5-5-max'],
+  ['claude-opus-5-5-thinking', 'claude-opus-5.5'],
+  ['claude-opus-5-5-max', 'claude-opus-5.5'],
+  ['gemini-4-neon-us', 'gemini-4-neon-low'],
+  ['deepseek-flash', 'deepseek-v4.1-flash-low'],
   ['deepseek-v4.1-flash', 'deepseek-flash'],
   ['deepseek-flash', 'deepseek-v4.1-flash'],
   ['DeepSeek-V4.1-Flash', 'deepseek_flash'],
@@ -61,6 +68,9 @@ const SAME: [string, string][] = [
   ['doubao-seed-1.6', 'doubao-seed-1-6-250615'],
 ];
 const SWAP: [string, string][] = [
+  ['gemini-4-neon', 'gemini-4-argon-medium'],
+  ['claude-opus-5-5', 'claude-sonnet-5-5-max'],
+  ['qwen3', 'qwen3-max'],
   ['deepseek-v4.1-pro', 'deepseek-flash'],
   ['deepseek-v4-flash', 'deepseek-flash'],
   ['deepseek-chat', 'deepseek-flash'],

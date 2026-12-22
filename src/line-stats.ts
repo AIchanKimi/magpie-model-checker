@@ -58,6 +58,7 @@ export interface Sample {
   cold: boolean;
   /** Output tokens the row counted. */
   out: number;
+  reasoning?: number;
   /** Magpie's error text for a failed try, cut short. */
   err?: string;
   /** A failure while this machine was offline: counted nowhere. */
@@ -86,6 +87,7 @@ export interface WindowStats {
   ttftN: number;
   speed: number | null;
   speedN: number;
+  reasoning: number | null;
   hitRate: number | null;
   /** Tries with a prompt of BIG_PROMPT tokens or more, and their hit rate. */
   bigN: number;
@@ -173,6 +175,13 @@ export class LineStats {
       session: typeof row.session === 'string' ? row.session : '',
       tier: tierOf(row),
       cold: false,
+      reasoning:
+        typeof row.reasoning === 'number' &&
+        Number.isFinite(row.reasoning) &&
+        row.reasoning >= 0 &&
+        !row.handed_on
+          ? row.reasoning
+          : undefined,
       out: Number.isFinite(Number(row.out)) ? Number(row.out) : 0,
     };
     if (sample.try.failed && typeof row.err === 'string' && row.err)
@@ -322,6 +331,7 @@ export class LineStats {
   ): WindowStats {
     const ttft: number[] = [];
     const speed: number[] = [];
+    const reasoning: number[] = [];
     const swaps: Sample[] = [];
     let tries = 0;
     let failedCount = 0;
@@ -342,6 +352,7 @@ export class LineStats {
       else if (item.counted) {
         tries++;
         if (item.failed) failedCount++;
+        else if (!sample.own && sample.reasoning !== undefined) reasoning.push(sample.reasoning);
       }
       if (item.ttft !== null) ttft.push(item.ttft);
       if (item.speed !== null) speed.push(item.speed);
@@ -362,6 +373,7 @@ export class LineStats {
       ttftN: ttft.length,
       speed: median(speed),
       speedN: speed.length,
+      reasoning: median(reasoning),
       hitRate: prompt > 0 ? cacheRead / prompt : null,
       bigN,
       bigHitRate: bigPrompt > 0 ? bigRead / bigPrompt : null,

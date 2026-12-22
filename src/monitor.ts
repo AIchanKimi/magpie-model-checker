@@ -1,11 +1,12 @@
 import { mkdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { Api, Detector } from 'lmfpd-sdk';
 import { CheckLog } from './check-log';
 import { Connectivity } from './connectivity';
 import { Gateway } from './gateway';
 import { IncidentStore, type CheckAttempt, type Incident } from './incidents';
-import { LineSettings, type LineSetting, type Policy } from './line-settings';
+import { PassiveArchive } from './passive';
+import { LineSettings, type LineSetting, type Policy, type MonitoringMode } from './line-settings';
 import { LineStats, SLOT_MS, slotStart, type Sample, type WindowStats } from './line-stats';
 import {
   allowOf,
@@ -71,8 +72,7 @@ const SLOT_COUNT = WEEK_MS / SLOT_MS;
 
 /**
  * Four cycles watch a line. The micro cycle reads every request as it is
- * logged: a reply that names another model quarantines the line at once
- * and checks it; cold misses in a row check it. The short cycle judges
+ * logged. Model-name changes and cold misses can trigger an eligible check. The short cycle judges
  * each five minutes of the clock against the line's verified stretch, and
  * an anomaly checks it. The mid cycle checks a line in use once its last
  * verdict is twenty minutes old, so any check renews it. The slot (two
@@ -94,7 +94,7 @@ const MICRO_FRESH_MS = 10 * 60_000;
 const PROVIDER_CACHE_MS = 15_000;
 /** Probes for one need: a probe that fails, is misrouted or unsure is retried at once, twice. */
 export const ATTEMPTS_PER_SLOT = 3;
-/** Under this top probability a verdict is retried; the last attempt stands whatever it is. */
+/** Low-confidence rounds stay inconclusive even at the retry limit. */
 export const MIN_PROBABILITY = 0.6;
 
 /**
@@ -193,8 +193,15 @@ export function restOf(
   };
 }
 
-/** Rounds that end a need without a verdict: trying again before the rest lifts gets the same. */
-const ENDS_NEED = new Set(['no_credit', 'resting']);
+/** Inconclusive results that wait for the next scheduled cycle instead of retrying immediately. */
+const ENDS_NEED = new Set([
+  'no_credit',
+  'resting',
+  'partial',
+  'unscorable',
+  'not_model',
+  'unreachable',
+]);
 
 /**
  * Failed probe requests as a person reads them: the same status and
@@ -277,6 +284,7 @@ const metrics = (window: WindowStats): LineMetrics => ({
   speed: window.speed,
   speedN: window.speedN,
   hitRate: window.hitRate,
+  reasoning: window.reasoning,
 });
 
 const ms = (value: number) => `${Math.round(value)} ms`;
@@ -286,10 +294,8 @@ const pct = (value: number) => `${Math.round(value * 100)}%`;
 /**
  * Reads the gateway's usage log into per-line, per-slot records (Magpie's own
  * reading of each try) and fingerprints a line on the four cycles above.
- * The fingerprint is the only verdict, but for a reply that names another
- * model, which quarantines the line before its check; a line whose replies
- * match none of its expected models is taken out of its provider through
- * the management API.
+ * Archive observations never issue requests or change provider settings.
+ * Only a conclusive fingerprint mismatch can open a quarantine.
  */
 export class LineMonitor {
   private stats = new LineStats();
@@ -301,6 +307,8 @@ export class LineMonitor {
   private gateway: Gateway;
   private transport: ProbeTransport;
   private tail: UsageTail;
+  private archive: PassiveArchive;
+  private retries = new Set<string>();
   private notify: (title: string, message: string) => Promise<boolean>;
   private now: () => number;
   private detector: () => Promise<Detector | undefined>;
@@ -335,7 +343,7 @@ export class LineMonitor {
   private microRunning = false;
   /** When an anomaly last showed, by line: it needs a check made after it. */
   private anomalyAt = new Map<string, number>();
-  /** The names a reply called itself by that quarantined a line, until its check. */
+  /** Unconfirmed names, remembered as aliases only after a passing check. */
   private swapNames = new Map<string, Set<string>>();
   /** Verified stretches already read, by line, tier and the check they end at. */
   private segments = new Map<string, Segment>();
@@ -365,6 +373,11 @@ export class LineMonitor {
     this.admin = new MagpieAdmin(options.gateway, options.adminKey);
     this.gateway = new Gateway(options.gateway, options.apiKey);
     this.transport = new ProbeTransport({ url: options.gateway, key: options.apiKey });
+    this.archive = new PassiveArchive(
+      join(dirname(options.usagePath), 'request-archive'),
+      this.now,
+      this.slots,
+    );
     this.tail = new UsageTail(
       options.usagePath,
       (rows) => this.ingest(rows),
@@ -454,6 +467,7 @@ export class LineMonitor {
     for (const timer of this.timers) clearInterval(timer);
     this.timers = [];
     this.transport.stop();
+    await this.archive.stop();
     this.persistSlots();
     await this.slots.flush();
     await this.incidents.flush();
@@ -472,6 +486,7 @@ export class LineMonitor {
     for (const row of rows) {
       const taken = this.stats.ingest(row, this.isOwn(row, now), now);
       if (!taken) continue;
+      if (!taken.sample.own && !row.handed_on) this.archive.track(row, taken.line);
       if (taken.sample.try.failed && this.network.covers(taken.sample.end, now)) {
         this.stats.forgive(taken.sample.end, taken.sample.end);
         continue;
@@ -491,8 +506,7 @@ export class LineMonitor {
   }
 
   /**
-   * The micro cycle: a reply that named another model quarantines its line
-   * at once and checks it; a run of cold misses checks it.
+   * Model names and cold misses are signals only, never quarantine verdicts.
    */
   private async micro() {
     if (this.microRunning || this.stopped) return;
@@ -507,7 +521,8 @@ export class LineMonitor {
       for (const line of cold) {
         const run = this.coldMisses.get(line) || [];
         this.coldMisses.delete(line);
-        if (this.incidents.isQuarantined(line)) continue;
+        if (this.incidents.isQuarantined(line) || this.archived(line, await this.catalogNow(), now))
+          continue;
         this.noteAnomaly(
           line,
           'cache',
@@ -527,6 +542,30 @@ export class LineMonitor {
     this.anomalyAt.set(line, now);
   }
 
+  private excluded(line: string) {
+    const parts = splitLine(line);
+    return (
+      !parts ||
+      !!this.settings.get(line).archived ||
+      !!this.settings.provider(parts.provider).archived
+    );
+  }
+
+  // Resolve per account, even for a provider mixing logins and API keys.
+  // Unknown accounts are never eligible for unattended model traffic.
+  private automatic(line: string, entry?: AccountEntry) {
+    if (!entry || this.excluded(line) || this.settings.provider(entry.provider).passive)
+      return false;
+    return this.settings.provider(entry.provider).full === true || this.allowsAutomatic(entry);
+  }
+
+  private allowsAutomatic(entry: AccountEntry) {
+    return (
+      entry.kind === 'key' ||
+      (entry.kind === 'account' && this.settings.policy().subscriptionProbes === true)
+    );
+  }
+
   /** A reply named another model: Magpie's rules, then the provider's own list of names. */
   private async onSwap(line: string, sample: Sample, now: number) {
     const parts = splitLine(line);
@@ -537,30 +576,20 @@ export class LineMonitor {
     const catalog = await this.catalogNow();
     if (this.archived(line, catalog, now)) return;
     const info = catalog.providers?.find((provider) => provider.id === parts.provider);
-    const names = Object.fromEntries(
+    const listed = Object.fromEntries(
       (info?.models || []).filter((model) => model.name).map((model) => [model.id, model.name!]),
     );
-    if (listedAs(names, parts.model, served)) return;
+    if (listedAs(listed, parts.model, served)) return;
     const message = `回复自称 ${served}，请求的是 ${parts.model}`;
     this.noteAnomaly(line, 'swap', message, now);
-    const judgeable = this.judgeable(line);
-    if (this.settings.get(line).enforce === false) {
+    if (!this.automatic(line, catalog.keys ? findEntry(catalog.keys, parts) : undefined)) return;
+    if (!this.judgeable(line) || this.settings.get(line).enforce === false)
       void this.notify('回复自称其他模型（未隔离）', `${line}：${message}`);
-    } else {
-      const names = this.swapNames.get(line) || new Set<string>();
-      names.add(name);
-      this.swapNames.set(line, names);
-      await this.quarantine(
-        line,
-        {
-          ...this.plain(line, 'swap', message),
-          prediction: served,
-          ...(judgeable ? {} : { error: `${message}；这条线路没有设置指纹，需手动解除隔离` }),
-        },
-        undefined,
-      );
-    }
-    if (judgeable) this.enqueue(line, 'anomaly');
+    if (!this.judgeable(line)) return;
+    const names = this.swapNames.get(line) || new Set<string>();
+    names.add(name);
+    this.swapNames.set(line, names);
+    this.enqueue(line, 'anomaly');
   }
 
   /**
@@ -669,8 +698,10 @@ export class LineMonitor {
     if (!this.bankReady) await this.loadBank();
     const now = this.now();
     this.persistSlots();
-    this.watch(now);
-    await this.schedule(now);
+    const catalog = await this.catalogNow();
+    this.watch(now, catalog);
+    void this.archive.poll((line) => !this.archived(line, catalog, now));
+    await this.schedule(now, catalog);
     if (now - this.lastPrune > HOUR) {
       this.lastPrune = now;
       this.stats.prune(now);
@@ -854,10 +885,11 @@ export class LineMonitor {
    * The short cycle: each five-minute window of a line in use, judged once
    * after it ends, unless a check ran since it began.
    */
-  private watch(now: number) {
+  private watch(now: number, catalog?: Catalog) {
     const end = shortStart(now - SHORT_GRACE_MS);
     for (const line of this.stats.activeLines(now, JUDGED_SPAN_MS)) {
-      if (this.judgedWindow.get(line) === end) continue;
+      if (this.judgedWindow.get(line) === end || (catalog && this.archived(line, catalog, now)))
+        continue;
       this.judgedWindow.set(line, end);
       if (this.incidents.isQuarantined(line) || this.checking.has(line)) continue;
       if (this.lastCheckAt(line) > end - SHORT_MS) continue;
@@ -905,7 +937,7 @@ export class LineMonitor {
     return null;
   }
 
-  private async schedule(now: number) {
+  private async schedule(now: number, current?: Catalog) {
     const lines = new Set([
       ...this.stats.activeLines(now, this.activeWindowMs),
       ...this.settings
@@ -918,14 +950,16 @@ export class LineMonitor {
     await this.adopt([...lines]);
     // Offline, nothing could be probed: the needs stand until it is back.
     if (!this.network.online) return;
-    const catalog = await this.catalogNow();
+    const catalog = current ?? (await this.catalogNow());
     for (const line of lines) {
       if (this.checking.has(line) || this.triggers.has(line)) continue;
       if (!this.judgeable(line)) continue;
       if (this.archived(line, catalog, now)) continue;
       // Magpie refuses a pinned probe to a key it rests: none goes out until the rest lifts.
       const parts = splitLine(line);
-      if (parts && restOf(catalog.providers, parts, now)) continue;
+      if (!parts || !catalog.keys || !this.automatic(line, findEntry(catalog.keys, parts)))
+        continue;
+      if (restOf(catalog.providers, parts, now)) continue;
       const trigger = this.needs(line, now);
       if (trigger) this.enqueue(line, trigger);
     }
@@ -943,8 +977,16 @@ export class LineMonitor {
     return this.archiveReason(line, catalog, now) !== null;
   }
 
-  private enqueue(line: string, trigger: CheckTrigger) {
-    if (this.checking.has(line) || this.triggers.has(line)) return;
+  private enqueue(line: string, trigger: CheckTrigger, retry = false) {
+    if (this.checking.has(line)) return;
+    if (this.triggers.has(line)) {
+      if (trigger === 'manual' && !retry) {
+        this.triggers.set(line, 'manual');
+        this.retries.delete(line);
+      }
+      return;
+    }
+    if (retry) this.retries.add(line);
     this.triggers.set(line, trigger);
     this.queue.push(line);
   }
@@ -957,7 +999,7 @@ export class LineMonitor {
         const line = this.queue.shift()!;
         const trigger = this.triggers.get(line) || 'periodic';
         this.triggers.delete(line);
-        await this.check(line, trigger);
+        await this.check(line, trigger, this.retries.delete(line));
       }
     } finally {
       this.running = false;
@@ -999,7 +1041,7 @@ export class LineMonitor {
   }
 
   /** One check, shared by the scheduler and the page. */
-  async check(line: string, trigger: CheckTrigger = 'manual'): Promise<LineCheck> {
+  async check(line: string, trigger: CheckTrigger = 'manual', retry = false): Promise<LineCheck> {
     const parts = splitLine(line);
     if (!this.enabled) return this.plain(line, 'error', this.reason || 'Monitoring is off.');
     if (!parts) return this.plain(line, 'error', '线路格式无效');
@@ -1011,11 +1053,20 @@ export class LineMonitor {
       return this.log.latest(line) || this.plain(line, 'busy', '这条线路正在检测');
     // Offline the probe could only fail: it waits, and no attempt is spent.
     if (!this.network.online) return this.plain(line, 'offline', '本机离线，联网后再检测');
+    const manual = trigger === 'manual' && !retry;
+    const entry = await this.entryOf(parts, true).catch(() => undefined);
+    if (!manual && !this.automatic(line, entry)) return this.plain(line, 'skipped', '');
     const attempt = this.misses(line, this.now()) + 1;
     // While Magpie rests the key, a probe would only get its own refusal:
     // none is sent. After a round that failed upstream, the rest that
     // followed it makes the line unreachable.
-    const restNow = restOf(await this.admin.providers().catch(() => null), parts, this.now());
+    const providers = await this.admin.providers().catch(() => null);
+    const automaticAtStart =
+      this.automatic(line, entry) &&
+      !this.archived(line, { providers, keys: entry ? [entry] : null }, this.now());
+    const canAutomate = () => automaticAtStart && this.automatic(line, entry);
+    if (!manual && !canAutomate()) return this.plain(line, 'skipped', '');
+    const restNow = restOf(providers, parts, this.now());
     let skipped = '';
     if (restNow) {
       const credit = restForCredit(restNow);
@@ -1025,6 +1076,7 @@ export class LineMonitor {
         return this.plain(line, credit ? 'no_credit' : 'resting', text);
       skipped = text;
     }
+    if (this.checking.has(line)) return this.plain(line, 'busy', '');
     this.checking.add(line);
     const incident = this.incidents.get(line);
     let probeSpan: { from: number; to: number } | undefined;
@@ -1033,12 +1085,23 @@ export class LineMonitor {
       if (skipped) throw new Error(skipped);
       const detector = await this.detector();
       if (!detector) throw new Error('参考数据未加载，无法检测');
-      const entry = await this.entryOf(parts, true);
       if (!entry) throw new Error(`Magpie 里找不到 ${parts.provider} 的 Key ${parts.ref}`);
       // A pinned request is refused for a model the key's own list leaves
       // out: the model goes back on this key alone for the retest.
-      if (incident) await this.lift(incident);
       const api = await this.apiFor(parts.provider, parts.model);
+      if (this.stopped || (!manual && !canAutomate())) {
+        this.checking.delete(line);
+        return this.plain(line, 'skipped', '');
+      }
+      if (incident) await this.lift(incident);
+      if (this.stopped || (!manual && !canAutomate())) {
+        try {
+          if (incident?.lifted) await this.narrow(incident);
+        } finally {
+          this.checking.delete(line);
+        }
+        return this.plain(line, 'skipped', '');
+      }
       // Not before the previous round of this line ended: a retry must not read its rows.
       const previous = this.log.latest(line);
       const from = Math.max(this.now() - 1000, previous ? Date.parse(previous.at) : 0);
@@ -1048,6 +1111,7 @@ export class LineMonitor {
         this.transport,
         { provider: parts.provider, model: parts.model, api, expected, pin: entry.pin },
         AbortSignal.timeout(180_000),
+        () => !this.stopped && (manual || canAutomate()),
       );
     } catch (error) {
       result = {
@@ -1074,7 +1138,7 @@ export class LineMonitor {
       decision = 'route_mismatch';
       ok = false;
       error = `探针走到了别的 Key（${[...new Set(strays.map((item) => item.ref))].join('、')}），本次不作判定`;
-    } else if (!ok && failures.length) {
+    } else if (!ok && failures.length && !ENDS_NEED.has(decision)) {
       // A probe request that failed, at its start or mid-stream, says the
       // upstream broke, not what model it is: no verdict, retried.
       decision = 'error';
@@ -1116,13 +1180,14 @@ export class LineMonitor {
         }
       }
     }
-    // An unsure verdict is retried at once; the last attempt of the slot stands.
+    // An exhausted retry budget does not make weak evidence stronger.
     if (
       decision === 'scored' &&
       !result.settled &&
-      typeof result.probability === 'number' &&
-      result.probability < MIN_PROBABILITY &&
-      attempt < ATTEMPTS_PER_SLOT
+      (!result.prediction ||
+        typeof result.probability !== 'number' ||
+        !Number.isFinite(result.probability) ||
+        result.probability < MIN_PROBABILITY)
     ) {
       decision = 'uncertain';
       ok = false;
@@ -1157,7 +1222,10 @@ export class LineMonitor {
     };
     const outcome = checkOutcome(check);
     try {
-      if (outcome === 'pass') {
+      if (!canAutomate()) {
+        // A manual exception authorizes this round only, not account changes.
+        if (incident?.lifted) await this.narrow(incident);
+      } else if (outcome === 'pass') {
         const names = this.swapNames.get(line);
         this.swapNames.delete(line);
         if (names?.size)
@@ -1174,9 +1242,7 @@ export class LineMonitor {
       } else if (outcome === 'mismatch') {
         if (!incident && this.settings.get(line).enforce === false)
           void this.notify(
-            check.decision === 'unreachable'
-              ? '探针一直打不通（未隔离）'
-              : '模型指纹不符（未隔离）',
+            '模型指纹不符（未隔离）',
             `${this.lineName(line)}：${this.reasonText(check)}`,
           );
         else await this.quarantine(line, check, incident);
@@ -1199,12 +1265,13 @@ export class LineMonitor {
     }
     // Retried at once, up to the slot's attempts.
     if (
+      canAutomate() &&
       outcome === 'inconclusive' &&
       !ENDS_NEED.has(check.decision) &&
       !this.stopped &&
       attempt < ATTEMPTS_PER_SLOT
     )
-      this.enqueue(line, trigger);
+      this.enqueue(line, trigger, true);
     void this.drain();
     return check;
   }
@@ -1311,6 +1378,7 @@ export class LineMonitor {
     const plan = planQuarantine(provider, parts.ref, parts.model, entry.models || []);
     if (plan.alreadyOff || (plan.kind === 'key' && !entry.on)) return;
     const groups = await this.admin.groups().catch(() => [] as AdminGroup[]);
+    if (!this.automatic(line, entry) || this.settings.get(line).enforce === false) return;
     const incident: Incident = {
       id: crypto.randomUUID(),
       line,
@@ -1340,11 +1408,7 @@ export class LineMonitor {
     this.schedule_(incident);
     await this.incidents.upsert(incident);
     void this.notify(
-      check.decision === 'swap'
-        ? '回复自称其他模型，已隔离'
-        : check.decision === 'unreachable'
-          ? '探针一直打不通，已隔离'
-          : '模型指纹警告',
+      '模型指纹警告',
       `${this.lineName(line)}：${reason}${incident.permanent ? '（已永久隔离）' : ''}`,
     );
     await this.warnDeadGroups(providers, groups, line);
@@ -1394,16 +1458,9 @@ export class LineMonitor {
   }
 
   private reasonText(check: LineCheck) {
-    if (check.decision === 'swap') return check.error || '回复自称其他模型';
     const against = (check.expected || []).join(' / ');
     if (check.decision === 'scored')
       return `指纹指向 ${check.prediction || '未知模型'}，不是 ${against || '期望的模型'}`;
-    if (check.decision === 'partial') return '样本不完整，无法确认是期望的模型';
-    if (check.decision === 'unscorable')
-      return '回复无法评分：3 个探针请求都正常返回，但没有一条回复能用于指纹判定，疑似规避检测';
-    if (check.decision === 'not_model') return '回复序列不像任何参考模型';
-    if (check.decision === 'unreachable')
-      return `探针一直打不通，按指纹不符处理（疑似规避检测）：${check.error || '探针请求全部失败'}`;
     return `指纹检测未通过：${check.decision}`;
   }
 
@@ -1550,6 +1607,7 @@ export class LineMonitor {
         return at >= from && at < to;
       });
       const slot = {
+        ...(record && 'observed' in record && record.observed ? { observed: record.observed } : {}),
         tries: record?.tries || 0,
         failed: record?.failed || 0,
         canceled: record?.canceled || 0,
@@ -1723,7 +1781,12 @@ export class LineMonitor {
       this.stats.lastSeen(line),
       Date.parse(this.log.latest(line)?.at || '') || 0,
     );
-    if (!setting.always && recent < now - WEEK_MS) return 'inactive';
+    if (
+      !setting.always &&
+      recent < now - WEEK_MS &&
+      this.slots.latestObserved(line) < now - WEEK_MS
+    )
+      return 'inactive';
     return null;
   }
 
@@ -1792,6 +1855,7 @@ export class LineMonitor {
       entry(splitLine(line)!.provider).lines.set(line, true);
     const known = [
       ...this.stats.keys(),
+      ...this.slots.lines().filter((line) => this.slots.latestObserved(line) >= now - WEEK_MS),
       ...this.log.lines(),
       ...this.incidents.listActive().map((incident) => incident.line),
       ...this.settings.entries().map(([line]) => line),
@@ -1816,49 +1880,65 @@ export class LineMonitor {
       (scope === 'main' ? !reasons.get(line) : scope === 'archive' && Boolean(reasons.get(line)));
     const rank = (model: ModelView) =>
       model.incident ? 0 : model.active ? 1 : model.picked ? 2 : 3;
-    const keysOf = (id: string) => (catalog.keys || []).filter((item) => item.provider === id);
-    const providers: ProviderView[] = [...found.entries()]
-      .map(([id, item]) => {
-        const models = [...item.lines.entries()]
-          .filter(([line]) => inScope(line))
-          .map(([line, picked]) =>
-            this.modelView(line, picked, reasons.get(line) ?? null, now, catalog),
-          )
-          .sort(
-            (a, b) =>
-              a.keyLabel.localeCompare(b.keyLabel) ||
-              rank(a) - rank(b) ||
-              a.model.localeCompare(b.model),
-          );
-        const counted = scope === 'archive' ? models : models.filter((model) => !model.archived);
-        const slots = mergeSlots(counted.map((model) => model.slots));
-        const refs = new Set(models.map((model) => model.ref.toLowerCase()));
-        const keys: KeyView[] = [];
-        for (const key of keysOf(id))
-          if (refs.delete(entryRef(key).toLowerCase()))
-            keys.push({
-              ref: entryRef(key),
-              label: key.label,
-              kind: key.kind,
-              on: key.on,
-              missing: false,
-            });
-        for (const model of models)
-          if (refs.delete(model.ref.toLowerCase()))
-            keys.push({ ref: model.ref, label: model.ref, kind: 'key', on: false, missing: true });
-        return {
-          id,
-          name: item.info?.name || id,
-          off: Boolean(item.info?.off),
-          missing: Boolean(catalog.providers && !item.info),
-          archived: Boolean(this.settings.provider(id).archived),
-          uptime: slotPercent(slots),
-          slots,
-          keys,
-          models,
-        };
-      })
-      .filter((provider) => provider.models.length);
+    const byProvider = new Map<string, AccountEntry[]>();
+    for (const entry of catalog.keys || []) {
+      const entries = byProvider.get(entry.provider);
+      if (entries) entries.push(entry);
+      else byProvider.set(entry.provider, [entry]);
+    }
+    const keysOf = (id: string) => byProvider.get(id) ?? [];
+    const providers: ProviderView[] =
+      scope === 'none'
+        ? []
+        : [...found.entries()]
+            .map(([id, item]) => {
+              const models = [...item.lines.entries()]
+                .filter(([line]) => inScope(line))
+                .map(([line, picked]) =>
+                  this.modelView(line, picked, reasons.get(line) ?? null, now, catalog),
+                )
+                .sort(
+                  (a, b) =>
+                    a.keyLabel.localeCompare(b.keyLabel) ||
+                    rank(a) - rank(b) ||
+                    a.model.localeCompare(b.model),
+                );
+              const counted =
+                scope === 'archive' ? models : models.filter((model) => !model.archived);
+              const slots = mergeSlots(counted.map((model) => model.slots));
+              const refs = new Set(models.map((model) => model.ref.toLowerCase()));
+              const keys: KeyView[] = [];
+              for (const key of keysOf(id))
+                if (refs.delete(entryRef(key).toLowerCase()))
+                  keys.push({
+                    ref: entryRef(key),
+                    label: key.label,
+                    kind: key.kind,
+                    on: key.on,
+                    missing: false,
+                  });
+              for (const model of models)
+                if (refs.delete(model.ref.toLowerCase()))
+                  keys.push({
+                    ref: model.ref,
+                    label: model.ref,
+                    kind: 'key',
+                    on: false,
+                    missing: true,
+                  });
+              return {
+                id,
+                name: item.info?.name || id,
+                off: Boolean(item.info?.off),
+                missing: Boolean(catalog.providers && !item.info),
+                archived: Boolean(this.settings.provider(id).archived),
+                uptime: slotPercent(slots),
+                slots,
+                keys,
+                models,
+              };
+            })
+            .filter((provider) => provider.models.length);
     const active = now - this.activeWindowMs;
     return {
       scope,
@@ -1884,6 +1964,26 @@ export class LineMonitor {
       ...(providersError ? { providersError } : {}),
       references: [...this.bankRefs.values()].sort((a, b) => a.id.localeCompare(b.id)),
       policy: this.settings.policy(),
+      archiveStatus: this.archive.status,
+      monitoring: [...found].map(([id, item]) => {
+        const setting = this.settings.provider(id);
+        const entries = keysOf(id);
+        const allowed = entries.filter((entry) => this.allowsAutomatic(entry)).length;
+        return {
+          defaultMode: !allowed ? 'passive' : allowed === entries.length ? 'full' : 'mixed',
+          id,
+          name: item.info?.name || id,
+          mode: setting.archived
+            ? 'archived'
+            : setting.passive
+              ? 'passive'
+              : setting.full
+                ? 'full'
+                : 'inherit',
+          accounts: entries.some((e) => e.kind === 'account'),
+          keys: entries.some((e) => e.kind === 'key'),
+        };
+      }),
       providers,
     };
   }
@@ -1904,6 +2004,8 @@ export class LineMonitor {
     const trigger = this.triggers.get(line);
     return {
       ...view,
+      automatic: !archived && this.automatic(line, key),
+      passive: archived ? undefined : this.archive.summary(line),
       keyLabel: key?.label || parts.ref,
       picked,
       expected,
@@ -1966,8 +2068,15 @@ export class LineMonitor {
     }
     if (patch.expected === null) await this.adopt([line]);
     // The verdict on screen was judged against the old list; judge again against the new one.
-    if (patch.expected !== undefined && this.enabled && this.expected(line).join('\n') !== before)
-      this.request([line], 'config');
+    if (patch.expected !== undefined && this.enabled && this.expected(line).join('\n') !== before) {
+      const catalog = await this.catalogNow();
+      if (
+        !this.archived(line, catalog, this.now()) &&
+        catalog.keys &&
+        this.automatic(line, findEntry(catalog.keys, splitLine(line)!))
+      )
+        this.request([line], 'config');
+    }
     return { ...saved, expected: this.expected(line) };
   }
 
@@ -1975,10 +2084,22 @@ export class LineMonitor {
    * Archives or unarchives a provider. `all` with `archived: false` unarchives
    * every line of it too: those archived by hand and those by themselves.
    */
-  async configureProvider(id: string, patch: { archived?: boolean; all?: boolean }) {
+  async configureProvider(
+    id: string,
+    patch: { archived?: boolean; all?: boolean; mode?: MonitoringMode },
+  ) {
     if (!id || id.includes('/')) throw new Error('provider 无效');
-    const saved = await this.settings.setProvider(id, { archived: Boolean(patch.archived) });
-    if (!patch.archived && patch.all) {
+    const saved = await this.settings.setProvider(
+      id,
+      patch.mode
+        ? patch.mode === 'archived'
+          ? { archived: true }
+          : { archived: false, full: patch.mode === 'full', passive: patch.mode === 'passive' }
+        : patch.archived === undefined
+          ? {}
+          : { archived: patch.archived },
+    );
+    if (patch.archived === false && patch.all) {
       const lines = new Set<string>(this.offeredLines(await this.catalogNow(), id));
       for (const line of [
         ...this.stats.keys(),

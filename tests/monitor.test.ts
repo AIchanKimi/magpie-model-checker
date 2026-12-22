@@ -158,6 +158,7 @@ async function fixture(
   let ranked: { model: string; score: number; probability: number }[] | null = null;
   let fails = false;
   let truncated = false;
+  let partial = false;
   let probes = 0;
   let probeRows: Record<string, unknown>[] = [];
   const usage: unknown[] = [];
@@ -214,7 +215,7 @@ async function fixture(
       }
       return {
         analysis: {
-          decision: 'scored',
+          decision: partial ? 'partial' : 'scored',
           prediction,
           prediction_name: prediction,
           probability,
@@ -222,7 +223,11 @@ async function fixture(
           family_prediction_name: 'F',
           ...(ranked ? { results: ranked } : {}),
         },
-        samples: [{ state: 'complete' }, { state: 'complete' }, { state: 'complete' }],
+        samples: [
+          { state: partial ? 'failed' : 'complete' },
+          { state: 'complete' },
+          { state: 'complete' },
+        ],
       };
     },
   } as unknown as Detector;
@@ -234,7 +239,7 @@ async function fixture(
       dataDir: dir,
       usagePath: join(dir, 'usage.jsonl'),
       online: async () => true,
-      probeSettleMs: 0,
+      probeSettleMs: 2,
       notify: async (title, message) => {
         notifications.push(`${title}: ${message}`);
         return true;
@@ -260,6 +265,9 @@ async function fixture(
     },
     breakProbe: (broken = true) => {
       fails = broken;
+    },
+    partialProbe: () => {
+      partial = true;
     },
     truncateProbe: (value = true) => {
       truncated = value;
@@ -306,9 +314,17 @@ const acme = (
   models: AdminProvider['models'] = [{ id: 'm1', on: true }, { id: 'm2' }],
 ): AdminProvider[] => [{ id: 'acme', models, keyList: [{ id: 'K1', on: true }] }];
 
+// The manual checks below exercise enforcement on an in-use line. Idle
+// lines in the archive only allow a one-round diagnostic.
+async function activeFixture(...args: Parameters<typeof fixture>) {
+  const result = await fixture(...args);
+  await result.use(row((args[1]?.now?.() ?? Date.now()) - 10000));
+  return result;
+}
+
 describe('line monitor', () => {
   test('narrows the key and restores it after a manual release', async () => {
-    const { monitor, calls, notifications, predict } = await fixture(acme());
+    const { monitor, calls, notifications, predict } = await activeFixture(acme());
     predict('m2');
     const check = await monitor.check('acme/K1/m1');
     expect(check.ok).toBe(false);
@@ -331,18 +347,18 @@ describe('line monitor', () => {
     expect(monitor.snapshot().incidents.length).toBe(0);
   });
 
-  test('a line that answers 2xx but cannot be scored is quarantined as a mismatch', async () => {
-    const { monitor, calls, notifications, truncateProbe } = await fixture(acme());
+  test('an unscorable 2xx round leaves the line alone', async () => {
+    const { monitor, calls, notifications, truncateProbe } = await activeFixture(acme());
     truncateProbe();
     const check = await monitor.check('acme/K1/m1');
     expect(check.decision).toBe('unscorable');
     expect(check.ok).toBe(false);
     expect(check.requests?.map((request) => request.status)).toEqual([200, 200, 200]);
     expect(check.sampleStates?.every((sample) => sample.state === 'truncated')).toBe(true);
-    expect(monitor.snapshot().incidents.length).toBe(1);
-    expect(calls.some((call) => call.path.endsWith('/accountmodels'))).toBe(true);
-    expect(notifications[0]).toContain('模型指纹警告');
-    expect(notifications[0]).toContain('疑似规避检测');
+    expect(monitor.snapshot().incidents.length).toBe(0);
+    expect(calls.some((call) => call.path.endsWith('/accountmodels'))).toBe(false);
+    expect(notifications).toEqual([]);
+    expect(monitor.checks({}).total).toBe(1);
   });
 
   test("tells the probe's own usage rows apart, by its time and then by its key", async () => {
@@ -369,7 +385,7 @@ describe('line monitor', () => {
 
   test('turns the key off until a little past the next slot when the model is all it serves', async () => {
     const clock = BASE + 30 * 60_000;
-    const { monitor, calls, predict } = await fixture(
+    const { monitor, calls, predict } = await activeFixture(
       [
         {
           id: 'acme',
@@ -401,7 +417,7 @@ describe('line monitor', () => {
   });
 
   test('turns the provider off only when the key is its only one and serves just the model', async () => {
-    const { monitor, calls, predict } = await fixture([
+    const { monitor, calls, predict } = await activeFixture([
       {
         id: 'acme',
         models: [{ id: 'm1' }],
@@ -448,30 +464,27 @@ describe('line monitor', () => {
     expect(calls.some((call) => call.path.endsWith('/accountmodels'))).toBe(false);
   });
 
-  test('a line whose probes all fail upstream through the slot is quarantined as unreachable', async () => {
-    const { monitor, notifications, predict, logProbe } = await fixture(acme());
+  test('upstream failure is unreachable without an identity verdict', async () => {
+    const { monitor, notifications, predict, logProbe } = await activeFixture(acme());
     const fail = { status: 503, err: 'No available channel for model m1', out: 0, ms: 0 };
     logProbe(fail, fail, fail);
     predict('m2');
     const first = await monitor.check('acme/K1/m1');
     expect(first.decision).toBe('error');
     expect(first.down).toBe(true);
-    await until(() => monitor.snapshot().incidents.length > 0);
+    await until(() => monitor.checks({}).total === 3);
     const history = monitor.checks({ line: 'acme/K1/m1' }).checks.map((item) => item.decision);
     expect(history).toEqual(['unreachable', 'error', 'error']);
-    const [incident] = monitor.snapshot().incidents;
-    expect(incident.decision).toBe('unreachable');
-    expect(incident.reason).toContain('探针一直打不通');
-    expect(notifications.some((item) => item.startsWith('探针一直打不通，已隔离'))).toBe(true);
+    expect(monitor.snapshot().incidents).toEqual([]);
+    expect(notifications).toEqual([]);
     const model = (await monitor.overview()).providers[0].models[0];
-    // A line that never lets a probe through is a mismatch: black, as for evasion.
-    expect(model.slots.at(-1)?.state).toBe('mismatch');
+    expect(model.slots.at(-1)?.state).not.toBe('mismatch');
   });
 
   test('a failed round, then Magpie resting the key, is unreachable at once', async () => {
     const providers = acme();
     const { monitor, predict, logProbe, truncateProbe, reply, beforeSecondProbe } =
-      await fixture(providers);
+      await activeFixture(providers);
     const fail = { status: 503, err: 'No available channel for model m1', out: 0, ms: 0 };
     logProbe(fail, fail, fail);
     predict('m2');
@@ -489,7 +502,8 @@ describe('line monitor', () => {
       };
     });
     await monitor.check('acme/K1/m1');
-    await until(() => monitor.snapshot().incidents.length > 0);
+    await until(() => monitor.checks({}).total === 2);
+    expect(monitor.snapshot().incidents).toEqual([]);
     const history = monitor.checks({ line: 'acme/K1/m1' }).checks.map((item) => item.decision);
     expect(history).toEqual(['unreachable', 'error']);
   });
@@ -559,7 +573,7 @@ describe('line monitor', () => {
   });
 
   test('the policy puts a line off for good; always watch takes it back', async () => {
-    const { monitor, calls, notifications, predict } = await fixture(acme());
+    const { monitor, calls, notifications, predict } = await activeFixture(acme());
     await monitor.setPolicy({ streak: { on: true, count: 1 } });
     predict('m2');
     await monitor.check('acme/K1/m1');
@@ -584,7 +598,7 @@ describe('line monitor', () => {
   });
 
   test('lifts its own quarantine for the retest and releases after a pass', async () => {
-    const { monitor, calls, notifications, predict } = await fixture(acme());
+    const { monitor, calls, notifications, predict } = await activeFixture(acme());
     predict('m2');
     await monitor.check('acme/K1/m1');
     expect(monitor.snapshot().incidents.length).toBe(1);
@@ -598,12 +612,11 @@ describe('line monitor', () => {
   });
 
   test('a probe error is retried at once, three tries a slot, and changes nothing', async () => {
-    const { monitor, calls, notifications, breakProbe, probes } = await fixture(acme());
+    const { monitor, calls, notifications, breakProbe, probes } = await activeFixture(acme());
     breakProbe();
     const check = await monitor.check('acme/K1/m1');
     expect(check.decision).toBe('error');
-    await until(() => probes() >= 3 && !monitor.snapshot().lines.length);
-    await Bun.sleep(30);
+    await until(() => monitor.checks({}).total === 3);
     expect(probes()).toBe(3);
     expect(monitor.checks({ line: 'acme/K1/m1' }).checks.map((item) => item.decision)).toEqual([
       'error',
@@ -615,16 +628,16 @@ describe('line monitor', () => {
     expect(notifications).toEqual([]);
   });
 
-  test('an unsure verdict is retried and the last try of the slot stands', async () => {
-    const { monitor, predict, probes } = await fixture(acme());
+  test('three low-confidence rounds are still inconclusive', async () => {
+    const { monitor, predict, probes } = await activeFixture(acme());
     predict('m2', 0.4);
     const first = await monitor.check('acme/K1/m1');
     expect(first.decision).toBe('uncertain');
     expect(monitor.snapshot().incidents).toEqual([]);
-    await until(() => probes() >= 3 && monitor.snapshot().incidents.length > 0);
+    await until(() => probes() >= 3 && monitor.checks({}).total === 3);
     const history = monitor.checks({ line: 'acme/K1/m1' }).checks.map((item) => item.decision);
-    expect(history).toEqual(['scored', 'uncertain', 'uncertain']);
-    expect(monitor.snapshot().incidents.length).toBe(1);
+    expect(history).toEqual(['uncertain', 'uncertain', 'uncertain']);
+    expect(monitor.snapshot().incidents.length).toBe(0);
   });
 
   test('the name’s fingerprint is written in at first sight; a line may accept several', async () => {
@@ -821,7 +834,7 @@ describe('line monitor', () => {
   });
 
   test('a line set not to quarantine only notifies', async () => {
-    const { monitor, calls, notifications, predict } = await fixture(acme());
+    const { monitor, calls, notifications, predict } = await activeFixture(acme());
     await monitor.configure('acme/K1/m1', { enforce: false });
     predict('m2');
     const check = await monitor.check('acme/K1/m1');
@@ -975,12 +988,12 @@ describe('line monitor anomalies', () => {
 });
 
 describe('line monitor micro cycle', () => {
-  test('a reply naming another model quarantines the line at once; a pass keeps the name', async () => {
+  test('a reply naming another model waits for evidence; a pass keeps the name', async () => {
     const { dir, monitor, use, notifications, calls } = await fixture(acme());
     await use(row(Date.now() - 1000, { served: 'm2' }));
-    expect(monitor.snapshot().incidents[0]?.reason).toBe('回复自称 m2，请求的是 m1');
-    expect(notifications[0]).toContain('回复自称其他模型，已隔离');
-    expect(calls.some((call) => call.path.endsWith('/accountmodels'))).toBe(true);
+    expect(monitor.snapshot().incidents).toEqual([]);
+    expect(notifications).toEqual([]);
+    expect(calls.some((call) => call.path.endsWith('/accountmodels'))).toBe(false);
     await until(() => monitor.checks({}).checks.length > 0 && !monitor.snapshot().incidents.length);
     expect(monitor.checks({}).checks[0].trigger).toBe('anomaly');
     expect(monitor.snapshot().incidents).toEqual([]);
@@ -1001,7 +1014,7 @@ describe('line monitor micro cycle', () => {
     const incident = monitor.snapshot().incidents[0];
     expect(incident?.decision).toBe('scored');
     expect(incident?.reason).toContain('指纹指向 m2');
-    expect(notifications.filter((item) => item.includes('已隔离'))).toHaveLength(1);
+    expect(notifications.filter((item) => item.includes('模型指纹警告'))).toHaveLength(1);
   });
 
   test('Magpie’s rules and the provider’s own names are no swap; old rows raise nothing', async () => {
@@ -1598,7 +1611,7 @@ test('restOf: the key’s rest, for the whole key or this model, until it ends',
   expect(restOf(null, { provider: 'acme', ref: 'K1', model: 'm1' }, now)).toBeNull();
 });
 
-test('the policy counts unreachable slots as bad', () => {
+test('unreachable slots cannot make a quarantine permanent', () => {
   const at = (hours: number) =>
     new Date(Date.parse('2026-12-13T00:00:00Z') + hours * HOUR).toISOString();
   const checks = [0, 2, 4].map((hours) => ({
@@ -1615,5 +1628,209 @@ test('the policy counts unreachable slots as bad', () => {
     streak: { on: true, count: 3 },
     share: { on: false, share: 0.5, coverage: 0.5 },
   };
-  expect(permanentReason(checks, policy)).toContain('连续 3 个');
+  expect(permanentReason(checks, policy)).toBeNull();
+});
+
+describe('monitoring modes', () => {
+  const login = 'acme/alice/m1';
+  const mixed = () => [
+    { ...acme()[0], account: { logins: [{ agent: 'codex', user: 'Alice', on: true }] } },
+  ];
+  const accountRow = () =>
+    row(Date.now() - 1000, { providerKeyId: undefined, providerAccount: 'Alice', served: 'm2' });
+  test('provider policy reflects effective monitoring independently of the selected tab', async () => {
+    const { monitor } = await fixture([
+      { id: 'subscription', models: [{ id: 'm1', on: true }], account: mixed()[0].account },
+      ...mixed(),
+      { id: 'unknown', models: [] },
+      { ...acme()[0], id: 'keys' },
+    ]);
+    const modes = async () =>
+      Object.fromEntries(
+        (await monitor.overview('none')).monitoring.map((p) => [
+          p.id,
+          p.mode === 'inherit' ? p.defaultMode : p.mode,
+        ]),
+      );
+    expect(await modes()).toEqual({
+      subscription: 'passive',
+      acme: 'mixed',
+      unknown: 'passive',
+      keys: 'full',
+    });
+    await monitor.configureProvider('acme', { mode: 'passive' });
+    await monitor.setPolicy({ subscriptionProbes: true });
+    expect(await modes()).toEqual({
+      subscription: 'full',
+      acme: 'passive',
+      unknown: 'passive',
+      keys: 'full',
+    });
+    await monitor.configureProvider('subscription', { mode: 'archived' });
+    expect((await modes()).subscription).toBe('archived');
+  });
+  test('logins default to passive even for anomalies, always watch and config; keys stay independent', async () => {
+    const { monitor, use, probes, calls } = await fixture(mixed());
+    await use(accountRow());
+    await monitor.configure(login, { always: true, expected: ['m2'] });
+    await inner(monitor).tick();
+    await Bun.sleep(25);
+    expect(probes()).toBe(0);
+    expect(monitor.snapshot().incidents).toEqual([]);
+    expect(calls.some((c) => c.body)).toBe(false);
+    await use(row(Date.now() - 500));
+    await inner(monitor).tick();
+    await until(() => monitor.checks({}).total === 1);
+    expect(monitor.checks({}).checks[0].line).toBe('acme/K1/m1');
+    expect(
+      (await monitor.overview()).providers[0].models.find((m) => m.line === login)?.automatic,
+    ).toBe(false);
+    await monitor.setPolicy({ subscriptionProbes: true });
+    await inner(monitor).tick();
+    await until(() => monitor.checks({}).total === 2);
+    expect(probes()).toBe(2);
+    await monitor.setPolicy({ subscriptionProbes: false });
+    await inner(monitor).tick();
+    expect(probes()).toBe(2);
+  });
+  test('explicit full monitoring overrides the login default until inheritance is restored', async () => {
+    const { monitor, use, probes, dir } = await fixture(mixed());
+    await use(accountRow());
+    await monitor.configureProvider('acme', { mode: 'full' });
+    await monitor.check(login, 'periodic');
+    expect(probes()).toBe(1);
+    const settings = new LineSettings(join(dir, 'monitor'));
+    await settings.load();
+    expect(settings.provider('acme').full).toBe(true);
+    await monitor.configureProvider('acme', { mode: 'inherit' });
+    expect((await monitor.check(login, 'periodic')).decision).toBe('skipped');
+  });
+  test('manual checks bypass every restriction for a single round only', async () => {
+    const { monitor, breakProbe, use, probes, calls } = await fixture(mixed());
+    breakProbe();
+    await use(accountRow());
+    for (const mode of ['inherit', 'passive', 'archived'] as const) {
+      await monitor.configureProvider('acme', { mode });
+      const before = probes();
+      for (const trigger of ['anomaly', 'config', 'periodic', 'retest'] as const)
+        expect((await monitor.check(login, trigger)).decision).toBe('skipped');
+      monitor.request([login]);
+      await until(() => monitor.checks({}).total === before + 1);
+      await inner(monitor).tick();
+      await Bun.sleep(30);
+      expect(probes()).toBe(before + 1);
+    }
+    expect(calls.some((c) => c.body)).toBe(false);
+  });
+  test('provider passive wins over login opt-in and persists across archive and restart', async () => {
+    const { monitor, dir, use, probes, predict } = await fixture(mixed());
+    await monitor.setPolicy({ subscriptionProbes: true });
+    await monitor.setPolicy({ streak: { count: 10 } });
+    await monitor.configureProvider('acme', { mode: 'passive' });
+    await monitor.configureProvider('acme', { archived: true });
+    await monitor.configureProvider('acme', { archived: false });
+    const settings = new LineSettings(join(dir, 'monitor'));
+    await settings.load();
+    expect(settings.policy().subscriptionProbes).toBe(true);
+    expect(settings.provider('acme').passive).toBe(true);
+    await use(accountRow(), row(Date.now() - 1000, { served: 'm2' }));
+    await monitor.configure('acme/K1/m1', { expected: ['m2'] });
+    await inner(monitor).tick();
+    expect(probes()).toBe(0);
+    expect((await monitor.overview('none')).monitoring[0]).toMatchObject({
+      mode: 'passive',
+      accounts: true,
+      keys: true,
+    });
+    predict('m1');
+    await monitor.check('acme/K1/m1');
+    expect(probes()).toBe(1);
+    expect(monitor.snapshot().incidents).toEqual([]);
+  });
+  test('auto-archived lines cannot trigger config checks or escalate manual checks', async () => {
+    for (const off of [true, false]) {
+      const { monitor, predict, probes, calls } = await fixture([{ ...acme()[0], off }]);
+      const line = 'acme/K1/m1';
+      expect((await monitor.overview()).providers[0].models[0].archived).toBe(
+        off ? 'off' : 'inactive',
+      );
+      await monitor.configure(line, { expected: ['m2'] });
+      expect((await monitor.check(line, 'config')).decision).toBe('skipped');
+      predict('m1');
+      await monitor.check(line);
+      expect(probes()).toBe(1);
+      expect(monitor.snapshot().incidents).toEqual([]);
+      expect(calls.some((c) => c.body)).toBe(false);
+    }
+  });
+  test('passive archive evidence reaches the right line without issuing model requests', async () => {
+    const { monitor, dir, use, probes, calls } = await fixture(acme());
+    await monitor.configureProvider('acme', { mode: 'passive' });
+    const at = Date.now() - 10000;
+    const time = new Date(at).toISOString();
+    const day = join(dir, 'request-archive', time.slice(0, 10));
+    await mkdir(day, { recursive: true });
+    await writeFile(
+      join(day, 'reply.json'),
+      JSON.stringify({
+        call: { time, provider: 'acme', route: 42, status: 200, usage: { response_id: 'resp-1' } },
+        response: {
+          body: JSON.stringify({
+            status: 'completed',
+            model: 'm2',
+            safety_buffering: true,
+            output: [{ type: 'message', text: 'PRIVATE_TEXT' }],
+          }),
+        },
+      }),
+    );
+    await use(row(at, { route_id: 42, response_id: 'resp-1' }));
+    await inner(monitor).tick();
+    await until(() => monitor['archive'].status === 'ready');
+    const overview = await monitor.overview('main');
+    expect(overview.providers[0].models[0]).toMatchObject({
+      automatic: false,
+      passive: { total: 1, mismatch: 1, buffered: 1 },
+    });
+    expect(JSON.stringify(overview)).not.toContain('PRIVATE_TEXT');
+    expect(probes()).toBe(0);
+    expect(calls.some((c) => c.body)).toBe(false);
+    await monitor.configureProvider('acme', { mode: 'archived' });
+    expect((await monitor.overview('archive')).providers[0].models[0].passive).toBeUndefined();
+  });
+
+  test('pausing automatic retests preserves existing quarantines even on a manual pass', async () => {
+    const { monitor, predict, probes } = await activeFixture(acme());
+    const line = 'acme/K1/m1';
+    predict('m2');
+    await monitor.check(line);
+    expect(monitor.snapshot().incidents).toHaveLength(1);
+    await monitor.configureProvider('acme', { mode: 'passive' });
+    expect((await monitor.check(line, 'retest')).decision).toBe('skipped');
+    predict('m1');
+    expect((await monitor.check(line)).ok).toBe(true);
+    expect(probes()).toBe(2);
+    expect(monitor.snapshot().incidents).toHaveLength(1);
+    expect(monitor.snapshot().incidents[0].lifted).toBeFalsy();
+    await monitor.release(line);
+    expect(monitor.snapshot().incidents).toHaveLength(0);
+  });
+
+  test('a queued automatic check is discarded after the provider switches to passive', async () => {
+    const { monitor, probes } = await activeFixture(acme());
+    monitor.request(['acme/K1/m1'], 'periodic');
+    await monitor.configureProvider('acme', { mode: 'passive' });
+    await Bun.sleep(60);
+    expect(probes()).toBe(0);
+  });
+  test('two samples plus a failed one keep the previous state even after a name anomaly', async () => {
+    const { monitor, use, probes, partialProbe } = await fixture(acme());
+    partialProbe();
+    await use(row(Date.now() - 1000, { served: 'm2' }));
+    await until(() => monitor.checks({}).total > 0);
+    await inner(monitor).tick();
+    expect(probes()).toBe(1);
+    expect(monitor.checks({}).checks[0]).toMatchObject({ samples: 2, decision: 'partial' });
+    expect(monitor.snapshot().incidents).toEqual([]);
+  });
 });

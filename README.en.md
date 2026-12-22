@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · [Magpie](https://github.com/yetone/magpie) · [lm-detector](https://github.com/Ikaleio/lm-detector)
 
-Automatically checks the models you actively use in Magpie by response fingerprint to catch relay substitutions or downgrades. Mismatched models are quarantined on that specific key so routing groups fail over, then retested and restored automatically.
+Monitor Magpie routes with local usage logs and request archives. Optional fingerprint checks can quarantine a mismatched model on the affected key and retest it for recovery.
 
 ```sh
 magpie plugin add github:AIchanKimi/magpie-model-checker
@@ -62,28 +62,40 @@ Saving settings inside Magpie writes to `plugins.json` via the page options API 
   - **Cache hit rate**: `cache_read / (input + cache_read + cache_write)`, skipping requests without cache telemetry.
   - 7-day totals include plugin probe traffic; the "last 5 minutes" summary counts real agent traffic only so short uncached probes do not skew cache rates.
 
+### Monitoring modes
+
+In **Overview → By provider**, use the gear on a provider card to open its settings in place. Changes save automatically. Use **Back** to return to monitoring. Global settings include a search for providers without a visible card.
+
+- **Default** uses automatic checks for API keys. Logins follow the subscription switch, off by default. **Full monitoring** explicitly enables automatic fingerprint checks for this provider, including subscriptions. Each round sends three requests, consumes quota and may trigger account restrictions.
+- **Passive only** uses existing usage logs and archives. Scheduled checks, anomaly checks, configuration checks, retries, automatic retests and new quarantines are disabled.
+- **Archived** keeps usage statistics only. The archive button uses this same setting. Restoring a provider from the archive keeps its previous monitoring mode.
+
+**Check** and **Check all** remain available when the line is reachable and has a target fingerprint. With automation disabled a manual check runs one round, preserves existing quarantines and never enables automatic checks. Use **Release** to clear an existing quarantine.
+
+Open the history button beside a line for active checks and passive observations. Magpie controls raw request retention. The plugin reads matched records from the last 24 hours and keeps two-hour counters in monthly slot files. The seven-day uptime tooltips show these counts even after raw records rotate. No request bodies, signatures or hashes are saved by the passive reader. Protocol compatibility alone cannot establish the model version, quantization or capability.
+
 ### Four-Cycle Scheduler
 
-Usage metrics and log anomalies only schedule checks; **the fingerprint verdict is the sole basis for quarantine**. Any check resets the timers for downstream cycles.
+Only lines eligible for automatic checks use the schedule below. **Only a conclusive fingerprint mismatch can start a quarantine.**
 
-| Cycle | Scope                                   | Cadence                            | Action                                                                            |
-| ----- | --------------------------------------- | ---------------------------------- | --------------------------------------------------------------------------------- |
-| Micro | All unarchived lines                    | Tails `usage.jsonl` every 2 s      | Self-reported model swap: quarantine & probe; repeated cold misses: trigger probe |
-| Short | Active lines (traffic within 15 min)    | Every 5 min (evaluated 30 s later) | Compare window medians per service tier against reference stretch p5–p95          |
-| Mid   | Active lines (traffic within 10 min)    | 20 min after the last verdict      | Scheduled fingerprint check                                                       |
-| Slot  | Always-watched idle & quarantined lines | Once per 2-hour slot               | Scheduled fingerprint check / quarantine retest                                   |
+| Cycle | Scope                                   | Cadence                            | Action                                                                   |
+| ----- | --------------------------------------- | ---------------------------------- | ------------------------------------------------------------------------ |
+| Micro | All unarchived lines                    | Tails `usage.jsonl` every 2 s      | Check on a model-name discrepancy or repeated cold misses                |
+| Short | Active lines (traffic within 15 min)    | Every 5 min (evaluated 30 s later) | Compare window medians per service tier against reference stretch p5–p95 |
+| Mid   | Active lines (traffic within 10 min)    | 20 min after the last verdict      | Scheduled fingerprint check                                              |
+| Slot  | Always-watched idle & quarantined lines | Once per 2-hour slot               | Scheduled fingerprint check / quarantine retest                          |
 
 Trigger details:
 
-- **Self-reported swap**: compares the reply's `served` model against the requested model using normalized matching (allowing vendor aliases, date/version/region suffixes, relay prefixes, deployment names, and provider model-list names). Unmatched names trigger immediate quarantine (if enabled) followed by a fingerprint check; passing the check restores the line and allowlists that served name for future requests.
+- **Reported model** compares the requested name with `served`, accounting for provider names, aliases, deployment, date, region and common effort suffixes. A difference can schedule a check. A passing fingerprint clears that name for the line.
 - **Cache collapse**: within the same `session`, consecutive requests `< 5` min apart with prompt length `≥ 90%`, prior prompt `≥ 8000` tokens with `> 50%` cache hit, and current cache hit `< 5%` count as a cold miss; 2 cold misses within 10 minutes trigger a check.
 - **Short-cycle reference stretch**: collects up to 40 active minutes prior to the line's last passing check (capped at 24 hours, never crossing a mismatch or quarantine), partitioned by service tier (`tier_served` → `tier_sent` → `tier_asked`). Requires `≥ 3` window samples and `≥ 10` reference samples; if a line has `< 10` reference samples, it pools with other lines sharing the same target fingerprint and tier whose 7-day median speed is within `±25%`. Speed median outside `p5–p95` or TTFT median above `p95` triggers a check.
 
 ### Probes, Verdicts & Quarantine
 
 - **Key-pinned probes**: each round sends 3 sampled requests pinned via `X-Magpie-Account`, then verifies the actual routed key from `usage.jsonl`.
-- **Verdict rules**: only a `scored` prediction matching one of the line's target fingerprints (punctuation-normalized exact match) passes. `partial`, `unscorable`, `not_model`, a different prediction, or 3× 2xx responses with zero scoreable samples (e.g., truncation evasion) all fail. If the prediction points to another version of the same model family, the UI suggests adding it without auto-applying.
-- **Retries & unreachable**: transport errors, timeouts, route mismatches, or top probability `< 60%` produce no verdict and retry immediately up to 3 rounds per slot. If all probe rounds in a slot reach the upstream and fail (3 rounds), or a failed round causes Magpie to rest the key, the line is marked `unreachable` and treated as a fingerprint mismatch.
+- **Verdicts** require three complete samples and a reliable `scored` result. A prediction matching any target passes. Partial, truncated, unscorable and unknown results are inconclusive. They end the current round without starting a quarantine.
+- **Retries** for transport errors, misrouting or low confidence (below 60%, unless the plausible candidates are all accepted) are limited to three rounds when automatic checks are allowed. Exhausted retries and unreachable lines remain inconclusive.
 - **Magpie key rests**: reads `keyList[].rest` (credit, quota, rate limit, auth, etc.) from the admin API and displays status badges. Resting keys are skipped by the scheduler and resume once the rest expires.
 - **Scoped quarantine & recovery**: narrows only the affected key's (or account's) allow list via `provider/accountmodels`. If excluding the model leaves the key empty, the key is switched off (`keys/off` or `login/off`) until 15 minutes past the next slot; the whole provider is switched off (`provider/off`) only when Magpie refuses because it is the provider's sole key. Original allow lists are stored in `monitor/incidents.json` and restored verbatim on a passing retest or manual **Release**. During a retest, the model is temporarily restored to the key for ~30 seconds.
   > Magpie's provider settings UI does not render per-account allow lists, so quarantined models still appear checked there; the plugin's Lines page reflects the effective state.
@@ -92,14 +104,14 @@ Trigger details:
 
 ## Lines Page & Status Strip
 
-The UI provides five tabs: **By provider** (`provider → model → key`, with multi-key models folded into a combined strip by default), **By target fingerprint** (`fingerprint → provider → key`), **Archive**, **Checks** (20 records/page, pinned when browsing past page 1, expandable per-request probe details), and **Settings**.
+**Overview** groups observations by provider or requested model. Line details show two-hour observation intervals alongside active checks, ten per page. Claude signature envelopes, Gemini thought signatures and Codex metadata are protocol indicators only. Neither a Magpie routing fallback nor a fallback declared in the response establishes a downgrade. **Events** separates 24-hour archive summaries from seven days of recorded anomalies by time slot. **Checks** shows active fingerprint history. **Archive** and **Settings** manage archived lines and global preferences.
 
 ### Line Controls
 
-- **Fingerprint**: searchable multi-select. On first sighting, the line's model name (stripped of tier/date suffixes) is auto-matched against the reference bank and persisted; subsequent bank updates do not overwrite it. Clearing re-runs auto-match; changes trigger an immediate check.
+- **Fingerprint**: searchable multi-select. On first sighting, the line's model name (stripped of tier/date suffixes) is auto-matched against the reference bank and persisted; subsequent bank updates do not overwrite it. Clearing re-runs auto-match; changes trigger a check only when automatic checks are allowed.
 - **Always watch**: checks once every 2-hour slot even when idle, preventing inactivity archiving and permanent quarantine.
 - **Quarantine on mismatch**: when disabled, mismatches notify only without calling Magpie's management API.
-- **Check / Release / Archive**: group headers support **Check all**; archiving in the main list requires a second confirmation click (resets after 5 s or `Esc`).
+- **Check all** is available on the group header. Lines retain manual checks and release controls.
 
 ### Archive Rules
 
@@ -133,13 +145,13 @@ Availability is request-weighted (`successful tries / total tries`, including pr
 
 State is written atomically under `~/.config/magpie/fingerprint/monitor/` with owner-only permissions and is never pruned automatically:
 
-| File                   | Contents                                                                                              |
-| ---------------------- | ----------------------------------------------------------------------------------------------------- |
-| `slots/YYYY-MM.json`   | Per-line 2-hour slot aggregates (tries, failures, probes, TTFT, speed, cache, anomalies)              |
-| `checks/YYYY-MM.jsonl` | Full check records and per-request probe details                                                      |
-| `settings.json`        | Target fingerprints, always-watch, enforce flags, archive/keep state, cleared swaps, permanent policy |
-| `incidents.json`       | Active and historical quarantines with original allow-list snapshots                                  |
-| `offline.json`         | Local offline intervals over the last 8 days                                                          |
+| File                   | Contents                                                                                                                                   |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `slots/YYYY-MM.json`   | Per-line 2-hour slot aggregates (tries, failures, probes, TTFT, speed, cache, anomalies)                                                   |
+| `checks/YYYY-MM.jsonl` | Full check records and per-request probe details                                                                                           |
+| `settings.json`        | Subscription switch, provider modes, target fingerprints, always-watch, enforce flags, archive/keep state, cleared swaps, permanent policy |
+| `incidents.json`       | Active and historical quarantines with original allow-list snapshots                                                                       |
+| `offline.json`         | Local offline intervals over the last 8 days                                                                                               |
 
 Per-request samples are retained in memory for 8 days for reference stretches and window evaluation; slot summaries are persisted permanently.
 

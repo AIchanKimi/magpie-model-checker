@@ -8,7 +8,38 @@ export type AnomalyKind = 'swap' | 'cache' | 'ttft' | 'speed';
  * (Magpie's reading of them) and the anomalies the monitor saw. The usage
  * numbers can be rebuilt from Magpie's log; the anomalies only exist here.
  */
+export const observationKeys = [
+  'total',
+  'complete',
+  'compared',
+  'mismatch',
+  'signed',
+  'missing',
+  'repeated',
+  'buffered',
+  'bufferReports',
+  'claudeFormat',
+  'geminiFormat',
+  'codexFormat',
+  'familyConflict',
+  'routeFallback',
+  'modelFallback',
+  'fallback',
+  'retries',
+  'replay',
+  'binding',
+  'headerConflicts',
+  'metadataConflicts',
+  'embeddedConflict',
+  'cut',
+  'overloaded',
+  'account',
+  'context',
+] as const;
+export type ObservedCounts = Record<(typeof observationKeys)[number], number>;
 export interface SlotRecord {
+  observed?: ObservedCounts;
+  observedThrough?: number;
   tries: number;
   failed: number;
   canceled: number;
@@ -78,6 +109,17 @@ export class SlotStore {
     return this.months.get(monthOf(start))?.get(line)?.get(start);
   }
 
+  latestObserved(line: string) {
+    let latest = 0;
+    for (const month of this.months.values()) {
+      const slots = month.get(line);
+      if (!slots) continue;
+      for (const [start, record] of slots)
+        if (record.observed?.total && start > latest) latest = start;
+    }
+    return latest;
+  }
+
   lines() {
     const out = new Set<string>();
     for (const month of this.months.values()) for (const line of month.keys()) out.add(line);
@@ -89,11 +131,23 @@ export class SlotStore {
     const before = this.get(line, start);
     const next: SlotRecord = {
       ...record,
+      ...(before?.observed
+        ? { observed: before.observed, observedThrough: before.observedThrough }
+        : {}),
       ...(before?.anomalies ? { anomalies: before.anomalies } : {}),
       ...(before?.anomalyAt ? { anomalyAt: before.anomalyAt } : {}),
     };
     if (same(before, next)) return;
     this.set(line, start, next);
+  }
+
+  addObserved(line: string, start: number, through: number, counts: ObservedCounts) {
+    const prev = this.get(line, start) ?? emptyRecord();
+    if ((prev.observedThrough ?? -1) >= through) return;
+    const observed = { ...counts };
+    for (const key of Object.keys(observed) as (keyof ObservedCounts)[])
+      observed[key] += prev.observed?.[key] ?? 0;
+    this.set(line, start, { ...prev, observed, observedThrough: through });
   }
 
   /** Notes an anomaly in a slot; the first message of each kind stays. Whether it was new. */

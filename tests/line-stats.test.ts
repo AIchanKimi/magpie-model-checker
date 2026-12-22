@@ -26,6 +26,21 @@ afterEach(async () => {
 });
 
 describe('line stats', () => {
+  test('reasoning metrics work without an archive and ignore missing, failed, forwarded and probe samples', () => {
+    const stats = new LineStats();
+    const now = BASE + HOUR;
+    for (const extra of [
+      { reasoning: 0 },
+      { reasoning: 12 },
+      { reasoning: 100, status: 500 },
+      { reasoning: 800, handed_on: true },
+      {},
+    ])
+      stats.ingest(row(now - 10000, extra), false, now);
+    stats.ingest(row(now - 10000, { reasoning: 1000 }), true, now);
+    expect(stats.window('acme/K1/m1', BASE, now, { own: true }).reasoning).toBe(6);
+  });
+
   test('slots start on Shanghai’s even hours', () => {
     expect(new Date(slotStart(BASE + 90 * 60_000)).toISOString()).toBe('2026-12-10T04:00:00.000Z');
     expect(new Date(slotStart(Date.parse('2026-12-10T15:59:00.000Z'))).toISOString()).toBe(

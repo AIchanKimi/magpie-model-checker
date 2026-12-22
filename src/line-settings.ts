@@ -8,6 +8,7 @@ import { join } from 'node:path';
  * line set to always watch is never off for good.
  */
 export interface Policy {
+  subscriptionProbes?: boolean;
   /** Off for good after this many judged slots in a row were bad (a day of retests by default). */
   streak: { on: boolean; count: number };
   /**
@@ -29,10 +30,18 @@ const clamp = (value: unknown, low: number, high: number, fallback: number) => {
 
 export function cleanPolicy(raw: unknown, base: Policy = DEFAULT_POLICY): Policy {
   const input = (raw && typeof raw === 'object' ? raw : {}) as {
+    subscriptionProbes?: boolean;
     streak?: Partial<Policy['streak']>;
     share?: Partial<Policy['share']>;
   };
   return {
+    ...((
+      typeof input.subscriptionProbes === 'boolean'
+        ? input.subscriptionProbes
+        : base.subscriptionProbes
+    )
+      ? { subscriptionProbes: true }
+      : {}),
     streak: {
       on: typeof input.streak?.on === 'boolean' ? input.streak.on : base.streak.on,
       count: Math.round(clamp(input.streak?.count, 1, 84, base.streak.count)),
@@ -71,7 +80,11 @@ export interface LineSetting {
   served?: string[];
 }
 
+export type MonitoringMode = 'inherit' | 'full' | 'passive' | 'archived';
+
 export interface ProviderSetting {
+  full?: boolean;
+  passive?: boolean;
   archived?: boolean;
 }
 
@@ -108,7 +121,12 @@ export class LineSettings {
           if (Object.keys(next).length) this.lines.set(line, next);
         }
       for (const [id, setting] of Object.entries(data.providers || {}))
-        if (setting?.archived === true) this.providers.set(id, { archived: true });
+        if (setting?.full === true || setting?.archived === true || setting?.passive === true)
+          this.providers.set(id, {
+            archived: setting.archived === true,
+            full: setting.full === true,
+            passive: setting.passive === true,
+          });
     } catch {
       /* No settings yet. */
     }
@@ -152,6 +170,7 @@ export class LineSettings {
     const input = (patch && typeof patch === 'object' ? patch : {}) as Partial<Policy>;
     this.rules = cleanPolicy(
       {
+        subscriptionProbes: input.subscriptionProbes,
         streak: { ...this.rules.streak, ...(input.streak || {}) },
         share: { ...this.rules.share, ...(input.share || {}) },
       },
@@ -163,7 +182,7 @@ export class LineSettings {
 
   async setProvider(id: string, patch: ProviderSetting) {
     const next = { ...this.provider(id), ...patch };
-    if (next.archived) this.providers.set(id, { archived: true });
+    if (next.full || next.archived || next.passive) this.providers.set(id, next);
     else this.providers.delete(id);
     await this.save();
     return this.provider(id);

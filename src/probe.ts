@@ -17,6 +17,7 @@ type Observed = {
 type Ticket = {
   secret: string;
   remaining: number;
+  allowed?: () => boolean;
   observations: Observed[];
   session: string;
   /** X-Magpie-Account: the key or account every request is pinned to. */
@@ -170,6 +171,8 @@ export class ProbeTransport {
     } catch {
       return new Response('Probe request too large', { status: 413 });
     }
+    // Settings can change while the SDK prepares the samples.
+    if (ticket.allowed && !ticket.allowed()) return new Response('Probe disabled', { status: 403 });
     let upstream: Response;
     try {
       upstream = await fetch(`${this.gateway.url}/v1/${match![2]}`, {
@@ -211,6 +214,7 @@ export class ProbeTransport {
     session: string,
     requests = 3,
     pin?: string,
+    allowed?: () => boolean,
   ): { baseUrl: string; apiKey: string; observed: () => Observed[] } {
     const server = this.ensure();
     const id = crypto.randomUUID();
@@ -219,6 +223,7 @@ export class ProbeTransport {
     const ticket: Ticket = {
       secret,
       remaining: Math.max(1, requests),
+      allowed,
       observations: [],
       session,
       ...(pin ? { pin } : {}),
@@ -248,10 +253,11 @@ export async function fingerprint(
   transport: ProbeTransport,
   target: ProbeTarget,
   signal: AbortSignal,
+  allowed?: () => boolean,
 ): Promise<ProbeResult> {
   const started = Date.now();
   const session = `mc-${crypto.randomUUID()}`;
-  const endpoint = transport.open(session, 3, target.pin);
+  const endpoint = transport.open(session, 3, target.pin, allowed);
   try {
     const result = await detector.detect(
       {
@@ -294,9 +300,7 @@ export async function fingerprint(
         Boolean(item.provider && item.provider.toLowerCase() !== target.provider.toLowerCase()) ||
         Boolean(item.model && !sameModel(item.model, line) && !sameModel(item.model, target.model)),
     );
-    // A request that never reached the gateway says nothing about the line;
-    // one that answered 2xx but could not be scored says the line answered
-    // in a way no real model reply does: a fingerprint failure.
+    // An empty or truncated response is not evidence of a different model.
     const answered =
       observed.length > 0 && observed.every((item) => item.status >= 200 && item.status < 300);
     if (!analysis)
@@ -314,13 +318,15 @@ export async function fingerprint(
         error: routeMismatch
           ? 'Magpie 把探针路由到了别的 provider/模型，本次不作判定'
           : answered
-            ? `${result.error || 'The probe produced no scoreable replies.'} 上游 ${observed.length} 个请求都返回 2xx，但回复无法用于指纹判定（疑似规避检测）。`
+            ? `${result.error || 'The probe produced no scoreable replies.'} 上游 ${observed.length} 个请求都返回 2xx，但回复无法用于指纹判定。`
             : result.error || 'The probe produced no scoreable replies.',
       };
     const prediction = analysis.prediction || '';
     const expected = target.expected?.length ? target.expected : [target.model];
-    const exact =
-      analysis.decision === 'scored' && expected.some((model) => sameModel(prediction, model));
+    // A score from a subset (including truncated samples) is diagnostic only.
+    const complete = sampleStates.length === 3 && sampleStates.every((s) => s.state === 'complete');
+    const decision = analysis.decision === 'scored' && !complete ? 'partial' : analysis.decision;
+    const exact = decision === 'scored' && expected.some((model) => sameModel(prediction, model));
     const candidates = (analysis.results || []).slice(0, 3).map((item) => ({
       model: item.model,
       score: item.score,
@@ -337,8 +343,8 @@ export async function fingerprint(
       plausible.every((item) => expected.some((model) => sameModel(item.model, model)));
     return {
       ok: exact && !routeMismatch,
-      settled: settled && !routeMismatch,
-      decision: routeMismatch ? 'route_mismatch' : analysis.decision,
+      settled: exact && settled && !routeMismatch,
+      decision: routeMismatch ? 'route_mismatch' : decision,
       prediction,
       predictionName: analysis.prediction_name || prediction,
       family: analysis.family_prediction_name || analysis.family_prediction || '',

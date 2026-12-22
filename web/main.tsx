@@ -10,6 +10,7 @@ import {
   CircleNotch,
   ClockCounterClockwise,
   Info,
+  Gear,
   Moon,
   Monitor,
   Play,
@@ -21,6 +22,7 @@ import {
 } from '@phosphor-icons/react';
 import {
   checkOutcome,
+  mergeObserved,
   mergeSlots,
   slotPercent,
   slotRate,
@@ -43,6 +45,7 @@ import {
   type WirePageState,
 } from '../src/monitor-types';
 import { embedded, pluginOptions, subscribeTheme } from './magpie';
+import { AppMenu } from './AppMenu';
 import { SearchMenu } from './SearchMenu';
 import { localeFor, type Locale } from './locale';
 import './vendor/magpie-ui.css';
@@ -136,9 +139,9 @@ function decisionLabel(check: Pick<LineCheck, 'decision' | 'ok'>) {
     case 'swap':
       return tr('回复自称其他模型', 'Reply named another model');
     case 'uncertain':
-      return tr('置信度低，重试', 'Unsure, retried');
+      return tr('置信度不足', 'Low confidence');
     case 'route_mismatch':
-      return tr('路由不符，重试', 'Misrouted, retried');
+      return tr('路由不符', 'Misrouted');
     case 'unknown_model':
       return tr('没有目标指纹', 'No fingerprint set');
     case 'busy':
@@ -150,7 +153,7 @@ function decisionLabel(check: Pick<LineCheck, 'decision' | 'ok'>) {
     case 'resting':
       return tr('Magpie 暂停了这把 Key', 'Key resting in Magpie');
     case 'unreachable':
-      return tr('探针打不通（按不符）', 'Unreachable (a mismatch)');
+      return tr('探针不可达，未判定', 'Unreachable, inconclusive');
     default:
       return tr('探针出错', 'Probe failed');
   }
@@ -205,13 +208,156 @@ function rowStatus(row: ModelView): { tone: Tone; label: string } {
       : row.incident.decision === 'unreachable'
         ? { tone: 'black', label: tr('打不通，已隔离', 'Unreachable, quarantined') }
         : { tone: 'black', label: tr('已隔离', 'Quarantined') };
-  if (!row.judgeable) return { tone: 'muted', label: tr('未设目标指纹', 'No fingerprint') };
-  const check = row.check;
-  if (!check) return { tone: 'muted', label: tr('未检测', 'Not checked') };
-  const outcome = checkOutcome(check);
-  if (outcome === 'pass') return { tone: 'green', label: tr('指纹相符', 'Matches') };
-  if (outcome === 'inconclusive') return { tone: 'amber', label: decisionLabel(check) };
-  return { tone: 'black', label: tr('不符（未隔离）', 'Mismatch (kept on)') };
+  if (row.check && checkOutcome(row.check) === 'mismatch')
+    return { tone: 'black', label: tr('上次指纹不符', 'Last fingerprint differed') };
+  if (row.archived) return { tone: 'muted', label: tr('仅统计用量', 'Usage only') };
+  const issue = signals(row)[0];
+  if (issue) return { tone: 'amber', label: issue };
+  if (row.anomalies.length) return { tone: 'amber', label: tr('指标异动', 'Metric change') };
+  return {
+    tone: 'muted',
+    label:
+      row.passive || row.slots.some((s) => s.observed)
+        ? tr('已观测', 'Observed')
+        : tr('暂无观测', 'No observations'),
+  };
+}
+
+function signals(row: ModelView) {
+  const d = row.passive;
+  if (!d) return [];
+  return [
+    d.familyConflict && tr('返回家族名冲突', 'Reported family conflict'),
+    (d.mismatch || d.headerConflicts || d.metadataConflicts || d.embeddedConflict) &&
+      tr('型号差异', 'Model difference'),
+    d.replay && tr('思考块回传异常', 'Thinking replay error'),
+    d.repeated && tr('签名重复', 'Repeated signature'),
+    d.missing && tr('未见思考签名', 'Missing signature'),
+    (d.binding || d.account || d.context) && tr('绑定变化', 'Binding change'),
+    d.overloaded && tr('服务过载', 'Overload'),
+    d.routeFallback && tr('路由回退', 'Route fallback'),
+    d.modelFallback && tr('上游回退', 'Upstream fallback'),
+    d.buffered && tr('发生安全缓冲', 'Safety buffering'),
+  ].filter((v): v is string => typeof v === 'string');
+}
+
+function countText(d: NonNullable<UptimeSlot['observed']>) {
+  return [
+    tr(`完成 ${d.complete}/${d.total}`, `Completed ${d.complete}/${d.total}`),
+    d.compared &&
+      tr(`型号差异 ${d.mismatch}/${d.compared}`, `Model differences ${d.mismatch}/${d.compared}`),
+    d.signed && tr(`带签名 ${d.signed}`, `Signed ${d.signed}`),
+    d.bufferReports &&
+      tr(`安全缓冲 ${d.buffered}/${d.bufferReports}`, `Buffered ${d.buffered}/${d.bufferReports}`),
+    d.retries && tr(`重试 ${d.retries}`, `Retries ${d.retries}`),
+    ...countIssues(d),
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+function countIssues(d: NonNullable<UptimeSlot['observed']>) {
+  return [
+    [d.routeFallback, tr('路由回退', 'Route fallback')],
+    [d.modelFallback, tr('上游回退', 'Upstream fallback')],
+    [
+      !d.routeFallback && !d.modelFallback && d.fallback,
+      tr('回退（来源未知）', 'Fallback (unknown source)'),
+    ],
+    [d.familyConflict, tr('返回家族名冲突', 'Reported family conflict')],
+    [d.replay, tr('回传异常', 'Replay errors')],
+    [d.missing, tr('缺签名', 'Missing signature')],
+    [d.repeated, tr('重复签名', 'Repeated signatures')],
+    [d.binding + d.context + d.account, tr('绑定变化', 'Binding changes')],
+    [d.overloaded, tr('过载', 'Overload')],
+    [d.headerConflicts + d.metadataConflicts, tr('型号头差异', 'Model header differences')],
+    [d.embeddedConflict, tr('签名型号差异', 'Signature model differences')],
+  ]
+    .filter(([n]) => n)
+    .map(([n, label]) => label + ' ' + n);
+}
+
+function Events({ state }: { state: PageState }) {
+  const lines = state.providers.flatMap((provider) =>
+    provider.models.map((row) => ({
+      row,
+      name: [provider.name, row.model, row.keyLabel].join(' · '),
+    })),
+  );
+  const observed = lines.filter(({ row }) => signals(row).length);
+  const timeline = lines
+    .flatMap(({ row, name }) =>
+      row.slots.flatMap((slot) => {
+        const entries = [...slot.anomalies];
+        if (slot.observed) {
+          const d = slot.observed;
+          entries.push(...countIssues(d));
+          if (d.mismatch)
+            entries.push(
+              tr(
+                `型号差异 ${d.mismatch}/${d.compared}`,
+                `Model differences ${d.mismatch}/${d.compared}`,
+              ),
+            );
+          if (d.buffered)
+            entries.push(
+              tr(
+                `安全缓冲 ${d.buffered}/${d.bufferReports}`,
+                `Buffered ${d.buffered}/${d.bufferReports}`,
+              ),
+            );
+        }
+        if (slot.mismatched)
+          entries.push(
+            tr(`指纹不符 ${slot.mismatched} 次`, `${slot.mismatched} fingerprint mismatches`),
+          );
+        return entries.length ? [{ name, slot, entries, line: row.line }] : [];
+      }),
+    )
+    .sort((a, b) => Date.parse(b.slot.from) - Date.parse(a.slot.from));
+  return (
+    <div className="groups events">
+      <section className="group">
+        <h3>{tr('真实请求 · 近 24 小时', 'Archive observations · last 24h')}</h3>
+        <p>
+          {tr(
+            '仅汇总在监控线路上观察到的差异、回退、缓冲与错误。这些记录无法单独证明换模。',
+            'Observed differences, fallbacks, buffering and errors on monitored lines. These observations cannot establish model identity.',
+          )}
+        </p>
+        {observed.map(({ row, name }) => (
+          <div className="pref-line" key={row.line}>
+            <strong>{name}</strong>
+            <PassiveDetails data={row.passive!} claude={/claude/i.test(row.model)} />
+          </div>
+        ))}
+        {!observed.length && (
+          <p>
+            {lines.some(({ row }) => row.passive)
+              ? tr('暂无相关记录', 'No observations to review')
+              : tr('暂无匹配的请求记录', 'No matched archives')}
+          </p>
+        )}
+      </section>
+      <section className="group">
+        <h3>
+          {tr(
+            '指标异动与指纹不符 · 近 7 天',
+            'Metric anomalies and fingerprint mismatches · last 7 days',
+          )}
+        </h3>
+        {timeline.map(({ name, slot, entries, line }) => (
+          <div className="pref-line" key={line + slot.from}>
+            <small>
+              {clock(slot.from)} – {hourMinute(slot.to)}
+            </small>
+            <strong>{name}</strong>
+            <div className="model-note">{entries.join(' · ')}</div>
+          </div>
+        ))}
+        {!timeline.length && <p>{tr('暂无相关记录', 'No events recorded')}</p>}
+      </section>
+    </div>
+  );
 }
 
 /** Magpie's rest on a key, as its routing page would say it. */
@@ -280,6 +426,7 @@ function SlotTip({ slot }: { slot: UptimeSlot }) {
         `${slot.tries} tries · ${slot.failed} failed${slot.canceled ? ` · ${slot.canceled} canceled` : ''}`,
       ),
     );
+  if (slot.observed) lines.push(countText(slot.observed));
   if (slot.ownTries)
     lines.push(
       tr(
@@ -525,6 +672,9 @@ function metricsText(label: string, metrics: LineMetrics) {
       ? tr(`首字 ${seconds(metrics.ttft)}`, `first token ${seconds(metrics.ttft)}`)
       : '',
     metrics.speed !== null ? `${metrics.speed.toFixed(1)} tok/s` : '',
+    metrics.reasoning != null
+      ? tr(`思考中位数 ${metrics.reasoning} token`, `median reasoning ${metrics.reasoning} tokens`)
+      : '',
     metrics.hitRate !== null
       ? tr(`缓存 ${share(metrics.hitRate)}`, `cache ${share(metrics.hitRate)}`)
       : '',
@@ -533,7 +683,19 @@ function metricsText(label: string, metrics: LineMetrics) {
     .join(' · ');
 }
 
+type ProviderMonitoring = PageState['monitoring'][number];
+function effectiveMode(provider: ProviderMonitoring) {
+  return provider.mode === 'inherit' ? provider.defaultMode : provider.mode;
+}
+
+function ProviderBadge({ mode }: { mode?: ReturnType<typeof effectiveMode> }) {
+  if (mode === 'mixed') return <Badge tone="blue">{tr('混合监控', 'Mixed monitoring')}</Badge>;
+  if (mode === 'passive') return <Badge tone="blue">{tr('仅被动监控', 'Passive only')}</Badge>;
+  return null;
+}
+
 type Row = ModelView & {
+  providerMode?: ReturnType<typeof effectiveMode>;
   providerName: string;
   providerOff: boolean;
   providerArchived: boolean;
@@ -541,8 +703,8 @@ type Row = ModelView & {
   keyCount: number;
 };
 /** How the lines are grouped; the archive, the check log and the settings are tabs of their own. */
-type View = 'provider' | 'fingerprint';
-type Tab = View | 'archive' | 'history' | 'settings';
+type View = 'provider' | 'model';
+type Tab = 'provider' | 'events' | 'archive' | 'history' | 'settings';
 interface Group {
   key: string;
   /** The provider's id, in the provider view. */
@@ -626,10 +788,12 @@ function groupsOf(state: PageState, view: View, query: string, archived: boolean
       .join(' ')
       .toLowerCase()
       .includes(needle);
+  const modes = new Map(state.monitoring.map((p) => [p.id, effectiveMode(p)]));
   const rows: Row[] = state.providers.flatMap((provider) =>
     provider.models.map((model) => ({
       ...model,
       providerName: provider.name,
+      providerMode: modes.get(provider.id),
       providerOff: provider.off,
       providerArchived: provider.archived,
       keyCount: provider.keys.length,
@@ -646,17 +810,7 @@ function groupsOf(state: PageState, view: View, query: string, archived: boolean
               () => providerGroup(state, `provider:${row.provider}`, row),
             ],
           ]
-        : row.expected.length
-          ? row.expected.map((model) => [
-              `fingerprint:${model}`,
-              () => blankGroup(`fingerprint:${model}`, model),
-            ])
-          : [
-              [
-                'fingerprint:',
-                () => blankGroup('fingerprint:', tr('没有目标指纹', 'No fingerprint set')),
-              ],
-            ];
+        : [[`model:${row.model}`, () => blankGroup(`model:${row.model}`, row.model)]];
     for (const [key, make] of keys) {
       let group = groups.get(key);
       if (!group) groups.set(key, (group = make()));
@@ -669,7 +823,7 @@ function groupsOf(state: PageState, view: View, query: string, archived: boolean
       // As a provider's: each slot the worst line's, the figure over all their tries.
       group.slots = mergeSlots(group.rows.map((row) => row.slots));
       group.uptime = slotPercent(group.slots);
-      // Fingerprint → provider (its model) → key: the provider tab's levels, the outer two swapped.
+      // Model → provider → key: the provider tab's levels, the outer two swapped.
       group.rows.sort(
         (a, b) =>
           a.providerName.localeCompare(b.providerName) ||
@@ -703,7 +857,7 @@ function App() {
   const [tab, setTab] = useState<Tab>(() => {
     try {
       const saved = localStorage.getItem('mc-view');
-      return saved === 'fingerprint' ||
+      return saved === 'events' ||
         saved === 'archive' ||
         saved === 'history' ||
         saved === 'settings'
@@ -713,7 +867,7 @@ function App() {
       return 'provider';
     }
   });
-  const view: View = tab === 'fingerprint' ? 'fingerprint' : 'provider';
+  const [view, setView] = useState<View>('provider');
   const [open, setOpen] = useState<Set<string>>(
     () => new Set(boot().initialProvider ? [`provider:${boot().initialProvider}`] : []),
   );
@@ -761,6 +915,8 @@ function App() {
       const message = event.data;
       const id = message?.magpie === 1 && message.event === 'action' && message.data?.provider?.id;
       if (typeof id !== 'string') return;
+      setView('provider');
+      setQuery('');
       setTab('provider');
       setOpen((current) => new Set([...current, `provider:${id}`]));
       focus.current = id;
@@ -832,6 +988,7 @@ function App() {
     check: (lines, key = lines[0]) => act(`check:${key}`, 'api/lines/check', { lines }),
     configure: (line, patch) => act(`config:${line}`, 'api/lines/config', { line, ...patch }),
     release: (line) => act(`release:${line}`, 'api/lines/unquarantine', { line }),
+    mode: (id, patch) => act('provider:' + id, 'api/providers/config', { ...patch, id }),
     archiveProvider: (id, archived, all = false) =>
       act(`provider:${id}`, 'api/providers/config', { id, archived, all }),
   };
@@ -870,6 +1027,7 @@ function App() {
   const card = (group: Group, archiveList: boolean) => (
     <GroupCard
       key={group.key}
+      state={state!}
       group={group}
       view={archiveList ? 'provider' : view}
       archiveList={archiveList}
@@ -889,15 +1047,15 @@ function App() {
         <nav className="segs" aria-label={tr('视图', 'View')} hidden={Boolean(setup)}>
           {(
             [
-              ['provider', tr('按 Provider', 'By provider')],
-              ['fingerprint', tr('按目标指纹', 'By target fingerprint')],
+              ['provider', tr('监控概览', 'Overview')],
+              ['events', tr('异常事件', 'Events')],
+              ['history', tr('检测记录', 'Checks')],
               [
                 'archive',
                 state
                   ? tr(`归档（${archivedCount}）`, `Archive (${archivedCount})`)
                   : tr('归档', 'Archive'),
               ],
-              ['history', tr('检测记录', 'Checks')],
               ['settings', tr('设置', 'Settings')],
             ] as const
           ).map(([value, label]) => (
@@ -1003,30 +1161,53 @@ function App() {
                 </b>
               )}
             </span>
-            <span className="bank">
-              {state.bank.state === 'ready'
-                ? tr(
-                    `参考库 ${state.references.length} 个模型 · ${state.bank.builtAt ? clock(state.bank.builtAt) : ''}`,
-                    `Reference: ${state.references.length} models · ${state.bank.builtAt ? clock(state.bank.builtAt) : ''}`,
-                  )
-                : tr('参考库未加载', 'Reference data not loaded')}
-              {state.bank.update.state === 'failed' && (
-                <span className="amber">{tr(' · 更新失败', ' · update failed')}</span>
-              )}
-              <button
-                className="text"
-                disabled={state.bank.checking || pending.has('bank')}
-                onClick={() => void checkBank()}
-              >
-                {state.bank.checking || pending.has('bank')
-                  ? tr('检查中…', 'Checking…')
-                  : tr('检查更新', 'Check for updates')}
-              </button>
-            </span>
+            {tab === 'history' ? (
+              <span className="bank">
+                {state.bank.state === 'ready'
+                  ? tr(
+                      `参考库 ${state.references.length} 个模型 · ${state.bank.builtAt ? clock(state.bank.builtAt) : ''}`,
+                      `Reference: ${state.references.length} models · ${state.bank.builtAt ? clock(state.bank.builtAt) : ''}`,
+                    )
+                  : tr('参考库未加载', 'Reference data not loaded')}
+                {state.bank.update.state === 'failed' && (
+                  <span className="amber">{tr(' · 更新失败', ' · update failed')}</span>
+                )}
+                <button
+                  className="text"
+                  disabled={state.bank.checking || pending.has('bank')}
+                  onClick={() => void checkBank()}
+                >
+                  {state.bank.checking || pending.has('bank')
+                    ? tr('检查中…', 'Checking…')
+                    : tr('检查更新', 'Check for updates')}
+                </button>
+              </span>
+            ) : (
+              <span>
+                {tr(
+                  '用量含探针，被动观测不含探针',
+                  'Usage includes probes. Archive observations exclude them.',
+                )}
+              </span>
+            )}
           </div>
         )}
-        {state && !setup && tab !== 'history' && tab !== 'settings' && (
+        {state && !setup && tab !== 'history' && tab !== 'settings' && tab !== 'events' && (
           <div className="filters">
+            {tab === 'provider' && (
+              <div className="segs">
+                {(['provider', 'model'] as const).map((v) => (
+                  <button
+                    key={v}
+                    className={'opt ' + (view === v ? 'on' : '')}
+                    aria-pressed={view === v}
+                    onClick={() => setView(v)}
+                  >
+                    {v === 'provider' ? tr('按 Provider', 'By provider') : tr('按模型', 'By model')}
+                  </button>
+                ))}
+              </div>
+            )}
             <input
               type="search"
               value={query}
@@ -1061,7 +1242,7 @@ function App() {
         {state && !setup && !loaded && tab !== 'settings' && (
           <div className="empty">{tr('加载中…', 'Loading…')}</div>
         )}
-        {state && !setup && loaded && (tab === 'provider' || tab === 'fingerprint') && (
+        {state && !setup && loaded && tab === 'provider' && (
           <>
             {!groups.length && (
               <div className="empty">
@@ -1095,13 +1276,14 @@ function App() {
             )}
           </>
         )}
+        {state && !setup && loaded && tab === 'events' && <Events state={state} />}
         {state && !setup && tab === 'history' && (
           <section className="history-tab">
             <CheckHistory showLine stamp={state.lastTailAt || ''} />
           </section>
         )}
         {state && !setup && tab === 'settings' && (
-          <SettingsPage state={state} onPolicy={() => void load()} />
+          <SettingsPage state={state} onPolicy={() => load()} />
         )}
       </main>
       {dialog === 'about' && (
@@ -1135,10 +1317,12 @@ interface Actions {
   check: (lines: string[], key?: string) => void;
   configure: (line: string, patch: Record<string, unknown>) => void;
   release: (line: string) => void;
+  mode: (id: string, patch: object) => void;
   archiveProvider: (id: string, archived: boolean, all?: boolean) => void;
 }
 
 function GroupCard({
+  state,
   group,
   view,
   archiveList,
@@ -1149,6 +1333,7 @@ function GroupCard({
   references,
   actions,
 }: {
+  state: PageState;
   group: Group;
   view: View;
   archiveList: boolean;
@@ -1159,12 +1344,64 @@ function GroupCard({
   references: { value: string; label: string }[];
   actions: Actions;
 }) {
-  const byFingerprint = view === 'fingerprint' && !archiveList;
+  const [editing, setEditing] = useState(false);
+  const provider = group.provider
+    ? state.monitoring.find((p) => p.id === group.provider)
+    : undefined;
+  const byModel = view === 'model' && !archiveList;
   const quarantined = group.rows.filter((row) => row.incident).length;
   const active = group.rows.filter((row) => row.active).length;
   const checkable = group.rows.filter(
     (row) => row.judgeable && !unreachable(row.archived) && !row.checking && !row.queued,
   );
+  const allRows = editing
+    ? (state.providers.find((p) => p.id === group.provider)?.models ?? [])
+    : [];
+  if (editing && provider)
+    return (
+      <section
+        className="group prefs"
+        onKeyDown={(e) => {
+          if (e.key === 'Escape' && !e.defaultPrevented) setEditing(false);
+        }}
+      >
+        <div className="group-head">
+          <strong>
+            {provider.name} · {tr('设置', 'Settings')}
+          </strong>
+          <button className="ctl" onClick={() => setEditing(false)}>
+            {tr('返回监控', 'Back')}
+          </button>
+        </div>
+        <ProviderMode
+          state={state}
+          provider={provider}
+          busy={!enabled || pending.has('provider:' + provider.id)}
+          save={(_, patch) => actions.mode(provider.id, patch)}
+        />
+        {archiveList && (
+          <SetRow title={tr('恢复所有线路', 'Restore all lines')}>
+            <UnarchiveButton
+              label={tr('全部取消归档', 'Restore all')}
+              disabled={!enabled}
+              onUnarchive={() => actions.archiveProvider(provider.id, false, true)}
+            />
+          </SetRow>
+        )}
+        <div className="pref-caption">
+          {tr(
+            '线路与目标指纹 · 修改自动保存，允许自动检测的线路更换指纹后会重测。',
+            'Lines and fingerprints · Changes save automatically. A new target triggers a check when automation is allowed.',
+          )}
+        </div>
+        {allRows.map((row) => (
+          <LinePreferences
+            key={row.line}
+            {...{ row, archiveList, enabled, pending, references, actions }}
+          />
+        ))}
+      </section>
+    );
   return (
     <section
       id={`group-${group.key}`}
@@ -1178,6 +1415,7 @@ function GroupCard({
             {group.sub && <small>{group.sub}</small>}
           </span>
           <span className="group-badges">
+            {!archiveList && group.provider && <ProviderBadge mode={group.rows[0]?.providerMode} />}
             {group.off && <Badge tone="muted">{tr('已关闭', 'Off')}</Badge>}
             {group.missing && (
               <Badge tone="muted">{tr('Magpie 中已不存在', 'Gone from Magpie')}</Badge>
@@ -1202,6 +1440,16 @@ function GroupCard({
                 )}
           </span>
         </button>
+        {provider && (
+          <button
+            type="button"
+            className="ctl square"
+            aria-label={tr(`${provider.name} 设置`, `Settings for ${provider.name}`)}
+            onClick={() => setEditing(true)}
+          >
+            <Gear size={16} />
+          </button>
+        )}
         <button
           type="button"
           className="ctl group-check"
@@ -1221,30 +1469,8 @@ function GroupCard({
           <Play size={12} />
           {tr('全部检测', 'Check all')}
         </button>
-        {group.provider &&
-          (archiveList ? (
-            <>
-              <UnarchiveButton
-                label={tr(
-                  '取消归档这个 provider 及其全部线路',
-                  'Unarchive this provider and all its lines',
-                )}
-                disabled={!enabled || pending.has(`provider:${group.provider}`)}
-                onUnarchive={() => actions.archiveProvider(group.provider!, false, true)}
-              />
-            </>
-          ) : (
-            <>
-              <span className="ctl-gap" aria-hidden="true" />
-              <ArchiveButton
-                label={tr('归档这个 provider', 'Archive this provider')}
-                confirm={tr('归档 provider', 'Archive provider')}
-                disabled={!enabled || pending.has(`provider:${group.provider}`)}
-                onArchive={() => actions.archiveProvider(group.provider!, true)}
-              />
-            </>
-          ))}
       </div>
+
       {group.slots.length > 0 && (
         <div className="group-uptime">
           <Uptime value={group.uptime} slots={group.slots} />
@@ -1257,7 +1483,7 @@ function GroupCard({
               <ModelRow
                 key={family.key}
                 row={family.rows[0]}
-                view={byFingerprint ? 'fingerprint' : 'provider'}
+                view={byModel ? 'model' : 'provider'}
                 archiveList={archiveList}
                 enabled={enabled}
                 pending={pending}
@@ -1268,7 +1494,7 @@ function GroupCard({
               <ModelFamily
                 key={family.key}
                 rows={family.rows}
-                view={byFingerprint ? 'fingerprint' : 'provider'}
+                view={byModel ? 'model' : 'provider'}
                 archiveList={archiveList}
                 enabled={enabled}
                 pending={pending}
@@ -1294,7 +1520,7 @@ function ModelFamily({
   actions,
 }: {
   rows: Row[];
-  /** By fingerprint: named by its provider, the model under it. */
+  /** By model: named by its provider, the model under it. */
   view: View;
   archiveList: boolean;
   enabled: boolean;
@@ -1311,8 +1537,6 @@ function ModelFamily({
     (row) => row.judgeable && !unreachable(row.archived) && !row.checking && !row.queued,
   );
   const busy = rows.some((row) => row.checking || row.queued);
-  const tries = rows.reduce((sum, row) => sum + row.week.tries, 0);
-  const failed = rows.reduce((sum, row) => sum + row.week.failed, 0);
   const id = `family:${first.provider}/${first.model}`;
   return (
     <div className={`model-row model-family ${open ? 'open' : ''}`}>
@@ -1325,8 +1549,13 @@ function ModelFamily({
         >
           <CaretRight size={12} className="chevron" />
           {active && <i className="live" aria-label={tr('在用', 'In use')} />}
-          <strong>{view === 'fingerprint' ? first.providerName : first.model}</strong>
-          {view === 'fingerprint' && <small>{first.model}</small>}
+          <strong>{view === 'model' ? first.providerName : first.model}</strong>
+          {view === 'model' && (
+            <>
+              <ProviderBadge mode={first.providerMode} />
+              <small>{first.model}</small>
+            </>
+          )}
           {busy && <CircleNotch size={12} className="spin" />}
           {quarantined > 0 && (
             <Badge tone="black">
@@ -1353,22 +1582,6 @@ function ModelFamily({
           {tr('检测全部 Key', 'Check every key')}
         </button>
       </div>
-      <div className="model-meta">
-        {tries > 0 && (
-          <span>
-            {tr(`近 7 天 · 请求 ${tries}`, `7 days · ${tries} tries`)}
-            {failed ? tr(` · 失败 ${failed}`, ` · ${failed} failed`) : ''}
-          </span>
-        )}
-        <span className="family-keys-summary">
-          {rows.map((row) => (
-            <span key={row.line}>
-              Key {row.keyLabel}：{rowStatus(row).label}
-              {row.rest ? ` · ${restLabel(row.rest)}` : ''}
-            </span>
-          ))}
-        </span>
-      </div>
       <Uptime value={slotPercent(slots)} slots={slots} />
       {open && (
         <div className="family-keys">
@@ -1391,6 +1604,279 @@ function ModelFamily({
   );
 }
 
+function PassiveDetails({
+  data,
+  claude,
+}: {
+  data: NonNullable<ModelView['passive']>;
+  claude: boolean;
+}) {
+  const d = data;
+  const issues = [
+    d.mismatch &&
+      tr(
+        `型号差异 ${d.mismatch}/${d.compared}（${d.lastConflict}）`,
+        `Model differences ${d.mismatch}/${d.compared} (${d.lastConflict})`,
+      ),
+    d.metadataConflicts &&
+      tr(
+        `流内模型头差异 ${d.metadataConflicts}/${d.metadataReports}`,
+        `Stream model header differences ${d.metadataConflicts}/${d.metadataReports}`,
+      ),
+    d.overloaded && tr(`服务过载 ${d.overloaded}`, `Overloaded ${d.overloaded}`),
+    d.headerConflicts &&
+      tr(
+        `上游模型头差异 ${d.headerConflicts}/${d.headerReports}`,
+        `Upstream model header differences ${d.headerConflicts}/${d.headerReports}`,
+      ),
+    d.embeddedConflict &&
+      tr(`签名型号差异 ${d.embeddedConflict}`, `Signature model differences ${d.embeddedConflict}`),
+    d.missing && tr(`有思考但未见签名 ${d.missing}`, `Thinking without signature ${d.missing}`),
+    d.repeated && tr(`签名重复 ${d.repeated}`, `Repeated signatures ${d.repeated}`),
+    d.binding && tr(`模型绑定冲突 ${d.binding}`, `Model binding conflicts ${d.binding}`),
+    d.account && tr(`账号绑定冲突 ${d.account}`, `Account binding conflicts ${d.account}`),
+    d.context && tr(`上下文变化 ${d.context}`, `Context changes ${d.context}`),
+    d.replay && tr(`思考块回传异常 ${d.replay}`, `Thinking replay errors ${d.replay}`),
+  ].filter(Boolean);
+  return (
+    <details className="passive-details">
+      <summary>
+        {tr('近期请求 · 24 小时', 'Archive · last 24h')} ·{' '}
+        {tr(`完成 ${d.complete}/${d.total}`, `Completed ${d.complete}/${d.total}`)}
+        {(claude || d.signed > 0) && (
+          <> · {tr(`带签名 ${d.signed}/${d.complete}`, `Signed ${d.signed}/${d.complete}`)}</>
+        )}
+        {!!d.bufferReports && (
+          <>
+            {' '}
+            ·{' '}
+            {tr(
+              `安全缓冲 ${d.buffered}/${d.bufferReports}`,
+              `Safety buffering ${d.buffered}/${d.bufferReports}`,
+            )}
+          </>
+        )}
+        {!!d.routeFallback && (
+          <> · {tr(`路由回退 ${d.routeFallback}`, `Route fallback ${d.routeFallback}`)}</>
+        )}
+        {!!d.modelFallback && (
+          <> · {tr(`上游回退 ${d.modelFallback}`, `Upstream fallback ${d.modelFallback}`)}</>
+        )}
+        {!!issues.length && <span className="model-note amber"> · {issues.join(' · ')}</span>}
+      </summary>
+      <div className="model-meta">
+        <span>{familyText(d)}</span>
+        <span>
+          {tr('最近返回', 'Last reported')} {d.reported || '—'}
+        </span>
+        <span>
+          {tr('响应型号差异', 'Response model differences')}{' '}
+          {d.compared ? `${d.mismatch}/${d.compared}` : '—'}
+        </span>
+        {!!d.created && (
+          <span>
+            {tr('首帧含型号', 'Initial model reported')} {d.created}
+          </span>
+        )}
+        {!!d.metadata && (
+          <span>
+            {tr('流内元数据', 'Stream metadata')} {d.metadata}
+          </span>
+        )}
+        <span>
+          {tr('上游型号头', 'Upstream model headers')}{' '}
+          {d.headerReports || tr('未见', 'Not observed')}
+        </span>
+        {!!d.metadataReports && (
+          <span>
+            {tr('流内型号头', 'Stream model headers')} {d.metadataReports}
+          </span>
+        )}
+        {!!d.advertised && (
+          <span>
+            {tr('缓冲能力通告', 'Buffering advertised')} {d.advertised}
+            {d.fasterModel && tr(`（候选 ${d.fasterModel}）`, ` (candidate ${d.fasterModel})`)}
+          </span>
+        )}
+        {!d.advertised && d.complete > 0 && (
+          <span>
+            {tr('缓冲能力通告', 'Buffering capability')} {tr('未出现', 'Not observed')}
+          </span>
+        )}
+        {!d.bufferReports && d.complete > 0 && (
+          <span>
+            {tr('安全缓冲事件', 'Safety buffering events')} {tr('字段缺失', 'Fields absent')}
+          </span>
+        )}
+        <span>
+          {tr('额外上游尝试', 'Extra upstream attempts')} {d.retries}
+        </span>
+        {!!d.fallback && (
+          <span>
+            {tr(
+              '路由回退由 Magpie 标记，上游回退由响应声明。两者均可能保持原型号。',
+              'Route fallbacks are marked by Magpie. Upstream fallbacks are declared in responses. Both can retain the same model.',
+            )}
+          </span>
+        )}
+        <span>
+          {tr('存档截断', 'Truncated archives')} {d.cut}
+        </span>
+        {(claude || d.signed > 0) && (
+          <span>
+            {tr('含 v4 签名', 'With v4 signature')} {d.v4} · {tr('未知格式', 'Unknown format')}{' '}
+            {d.unknown}
+          </span>
+        )}
+        {d.reasoning !== null && (
+          <span>
+            {tr(
+              `思考 token 中位数（${d.effort || '未上报档位'}，每组最多 20 次）`,
+              `Median reasoning tokens (${d.effort || 'effort unknown'}, up to 20 per group)`,
+            )}{' '}
+            {d.previous !== null ? `${d.previous} → ` : ''}
+            {d.reasoning}
+          </span>
+        )}
+      </div>
+      <div className="model-note muted">
+        {tr(
+          '仅统计能与用量关联的存档。截断时保留已收到的响应头和流事件。签名和缓冲能力通告不能证明型号，被动观测不触发隔离。',
+          'Only matched archives count. Truncated records retain observed headers and events. Signatures and advertised capabilities cannot verify identity. Observations never quarantine a line.',
+        )}
+      </div>
+    </details>
+  );
+}
+
+function LinePreferences({
+  row,
+  archiveList,
+  enabled,
+  pending,
+  references,
+  actions,
+}: {
+  row: ModelView;
+  archiveList: boolean;
+  enabled: boolean;
+  pending: Set<string>;
+  references: { value: string; label: string }[];
+  actions: Actions;
+}) {
+  const configuring = pending.has('config:' + row.line);
+  const options = useMemo(() => {
+    const known = new Set(references.map((option) => option.value));
+    return [
+      ...row.expected
+        .filter((model) => !known.has(model))
+        .map((model) => ({ value: model, label: model })),
+      ...references,
+    ];
+  }, [references, row.expected]);
+  return (
+    <div className="pref-line">
+      <strong>{row.model}</strong> · {row.keyLabel}
+      {!row.automatic && (
+        <div className="model-note muted">
+          {tr(
+            '自动检测暂停中。下方两个开关在允许自动检测后生效。',
+            'Automatic checks are paused. Both switches apply when automatic checks are enabled.',
+          )}
+        </div>
+      )}
+      <div className="model-controls">
+        {' '}
+        <SearchMenu
+          multiple
+          label={tr('目标指纹', 'Fingerprints')}
+          value={row.expected}
+          options={options}
+          none={tr('未设目标指纹', 'No fingerprint')}
+          placeholder={tr('搜索参考模型，可多选', 'Search references; pick several')}
+          empty={tr('没有匹配的参考模型', 'No reference matches')}
+          disabled={!enabled || configuring || !references.length}
+          onChange={(expected) => actions.configure(row.line, { expected })}
+        />
+        <Toggle
+          on={row.settings.always}
+          label={tr('常态监测', 'Always watch')}
+          hint={
+            !row.automatic
+              ? tr('启用自动检测后生效', 'Applies when automatic checks are enabled')
+              : tr('没在使用时也每个时段检测一次', 'Check once a slot even when it is not in use')
+          }
+          disabled={!enabled || configuring}
+          onChange={(always) =>
+            actions.configure(row.line, {
+              always,
+            })
+          }
+        />
+        <Toggle
+          on={row.settings.enforce}
+          label={tr('不符即隔离', 'Quarantine')}
+          hint={tr(
+            '指纹不符时把它从 provider 的模型范围里移除；关掉则只通知',
+            'Take the model out of the provider on a mismatch; off only notifies',
+          )}
+          disabled={!enabled || configuring}
+          onChange={(enforce) => actions.configure(row.line, { enforce })}
+        />
+        {archiveList ? (
+          row.archived === 'provider' ? (
+            <UnarchiveButton
+              label={tr('取消归档所属的 provider', 'Unarchive its provider')}
+              disabled={!enabled || pending.has(`provider:${row.provider}`)}
+              onUnarchive={() => actions.archiveProvider(row.provider, false)}
+            />
+          ) : (
+            <UnarchiveButton
+              label={tr('取消归档这条线路', 'Unarchive this line')}
+              disabled={!enabled || configuring}
+              onUnarchive={() => actions.configure(row.line, { archived: false })}
+            />
+          )
+        ) : (
+          <>
+            <span className="ctl-gap" aria-hidden="true" />
+            <ArchiveButton
+              label={
+                row.incident
+                  ? tr('已隔离的线路不能归档', 'A quarantined line cannot be archived')
+                  : tr('归档这条线路', 'Archive this line')
+              }
+              confirm={tr('归档线路', 'Archive line')}
+              disabled={!enabled || configuring || Boolean(row.incident)}
+              onArchive={() => actions.configure(row.line, { archived: true })}
+            />
+          </>
+        )}
+      </div>{' '}
+      {row.suggestion && (
+        <div className="model-note suggestion">
+          <span>
+            {tr(
+              `最近一次检测指向 ${row.suggestion}，它和目标指纹是同一模型的不同版本。确认是同一个模型的话，可以把它加为可接受的指纹。`,
+              `The last check pointed to ${row.suggestion}, another release of the expected model. If it is the same model, accept it as well.`,
+            )}
+          </span>
+          <button
+            type="button"
+            className="ctl"
+            disabled={!enabled || configuring}
+            onClick={() =>
+              actions.configure(row.line, { expected: [...row.expected, row.suggestion!] })
+            }
+          >
+            <Plus size={12} />
+            {tr(`接受 ${row.suggestion}`, `Accept ${row.suggestion}`)}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
 function ModelRow({
   row,
   view,
@@ -1402,7 +1888,7 @@ function ModelRow({
   actions,
 }: {
   row: Row;
-  /** By fingerprint: named by its provider, the model under it. */
+  /** By model: named by its provider, the model under it. */
   view: View;
   /** One of a family's keys: named by its key, under the model. */
   asKey?: boolean;
@@ -1414,29 +1900,16 @@ function ModelRow({
 }) {
   const [history, setHistory] = useState(false);
   const status = rowStatus(row);
+  const cached = history ? mergeObserved(row.slots).observed : undefined;
   const check = row.check;
-  const title = asKey
-    ? `Key ${row.keyLabel}`
-    : view === 'fingerprint'
-      ? row.providerName
-      : row.model;
+  const title = asKey ? `Key ${row.keyLabel}` : view === 'model' ? row.providerName : row.model;
   const sub = asKey
     ? row.keyLabel !== row.ref
       ? row.ref
       : ''
-    : [view === 'fingerprint' ? row.model : '', row.keyCount > 1 ? `Key ${row.keyLabel}` : '']
+    : [view === 'model' ? row.model : '', row.keyCount > 1 ? `Key ${row.keyLabel}` : '']
         .filter(Boolean)
         .join(' · ');
-  const configuring = pending.has(`config:${row.line}`);
-  const options = useMemo(() => {
-    const known = new Set(references.map((option) => option.value));
-    return [
-      ...row.expected
-        .filter((model) => !known.has(model))
-        .map((model) => ({ value: model, label: model })),
-      ...references,
-    ];
-  }, [references, row.expected]);
   const week = metricsText(tr('近 7 天', '7 days'), row.week);
   const span = `${hourMinute(row.recentFrom)}–${hourMinute(row.recentTo)}`;
   const recent = metricsText(
@@ -1460,52 +1933,13 @@ function ModelRow({
               {restLabel(row.rest)}
             </span>
           )}
+          {!asKey && view === 'model' && <ProviderBadge mode={row.providerMode} />}
           {row.archived && <Badge tone="muted">{archiveLabel(row.archived)}</Badge>}
           {!row.picked && !row.incident && (
             <Badge tone="muted">{tr('未在 provider 中勾选', 'Not ticked in the provider')}</Badge>
           )}
         </div>
         <div className="model-controls">
-          <SearchMenu
-            multiple
-            label={tr('目标指纹', 'Fingerprints')}
-            value={row.expected}
-            options={options}
-            none={tr('未设目标指纹', 'No fingerprint')}
-            placeholder={tr('搜索参考模型，可多选', 'Search references; pick several')}
-            empty={tr('没有匹配的参考模型', 'No reference matches')}
-            disabled={!enabled || configuring || !references.length}
-            onChange={(expected) => actions.configure(row.line, { expected })}
-          />
-          <Toggle
-            on={row.settings.always}
-            label={tr('常态监测', 'Always watch')}
-            hint={
-              row.archived && !row.settings.always
-                ? tr(
-                    '打开会取消归档，并在每个时段检测一次',
-                    'Turns it on by unarchiving, and checks it once a slot',
-                  )
-                : tr('没在使用时也每个时段检测一次', 'Check once a slot even when it is not in use')
-            }
-            disabled={!enabled || configuring}
-            onChange={(always) =>
-              actions.configure(row.line, {
-                always,
-                ...(always && row.archived ? { archived: false } : {}),
-              })
-            }
-          />
-          <Toggle
-            on={row.settings.enforce}
-            label={tr('不符即隔离', 'Quarantine')}
-            hint={tr(
-              '指纹不符时把它从 provider 的模型范围里移除；关掉则只通知',
-              'Take the model out of the provider on a mismatch; off only notifies',
-            )}
-            disabled={!enabled || configuring}
-            onChange={(enforce) => actions.configure(row.line, { enforce })}
-          />
           {row.incident && (
             <button
               type="button"
@@ -1518,10 +1952,13 @@ function ModelRow({
           )}
           <button
             type="button"
-            className="ctl primary"
+            className="ctl"
             title={
               !row.judgeable
-                ? tr('没有目标指纹，先在右侧选一个', 'No target fingerprint; pick one first')
+                ? tr(
+                    '请先在 Provider 设置中选择目标指纹',
+                    'Pick a fingerprint in provider settings first',
+                  )
                 : unreachable(row.archived)
                   ? unreachableText(row.archived)
                   : undefined
@@ -1545,63 +1982,19 @@ function ModelRow({
               ? tr('检测中', 'Checking')
               : row.queued
                 ? tr('排队中', 'Queued')
-                : tr('检测', 'Check')}
+                : tr('手动检测', 'Check manually')}
           </button>
           <button
             type="button"
             className={`ctl square ${history ? 'on' : ''}`}
             aria-expanded={history}
-            aria-label={tr('检测历史', 'Check history')}
+            title={tr('观测与检测详情', 'Observation and check details')}
+            aria-label={tr('观测与检测详情', 'Observation and check details')}
             onClick={() => setHistory(!history)}
           >
             <ClockCounterClockwise size={14} />
           </button>
-          {archiveList ? (
-            row.archived === 'provider' ? (
-              <UnarchiveButton
-                label={tr('取消归档所属的 provider', 'Unarchive its provider')}
-                disabled={!enabled || pending.has(`provider:${row.provider}`)}
-                onUnarchive={() => actions.archiveProvider(row.provider, false)}
-              />
-            ) : (
-              <UnarchiveButton
-                label={tr('取消归档这条线路', 'Unarchive this line')}
-                disabled={!enabled || configuring}
-                onUnarchive={() => actions.configure(row.line, { archived: false })}
-              />
-            )
-          ) : (
-            <>
-              <span className="ctl-gap" aria-hidden="true" />
-              <ArchiveButton
-                label={
-                  row.incident
-                    ? tr('已隔离的线路不能归档', 'A quarantined line cannot be archived')
-                    : tr('归档这条线路', 'Archive this line')
-                }
-                confirm={tr('归档线路', 'Archive line')}
-                disabled={!enabled || configuring || Boolean(row.incident)}
-                onArchive={() => actions.configure(row.line, { archived: true })}
-              />
-            </>
-          )}
         </div>
-      </div>
-      <div className="model-meta">
-        {week && <span>{week}</span>}
-        {recent && <span>{recent}</span>}
-        {reference && <span>{reference}</span>}
-        {row.lastSeen && (
-          <span>{tr(`最近使用 ${ago(row.lastSeen)}`, `used ${ago(row.lastSeen)}`)}</span>
-        )}
-        {check && (
-          <span>
-            {tr(`上次检测 ${ago(check.at)}`, `checked ${ago(check.at)}`)}：{decisionLabel(check)}
-            {check.prediction && !check.ok
-              ? tr(`，指向 ${check.prediction}`, `, looks like ${check.prediction}`)
-              : ''}
-          </span>
-        )}
       </div>
       <Uptime value={row.uptime} slots={row.slots} />
       {row.incident && (
@@ -1628,60 +2021,144 @@ function ModelRow({
                   `key ${row.keyLabel} is the provider's only one, so the provider is off`,
                 )}
           {' · '}
-          {row.incident.permanent
+          {!row.automatic
             ? tr(
-                `永久隔离：${row.incident.permanent.reason}。不再自动复测；打开常态监测或手动解除隔离可恢复复测`,
-                `off for good: ${row.incident.permanent.reason}. No retest of its own accord; turn on always-watch or release it by hand`,
+                '自动复测已暂停，可手动检测或解除隔离',
+                'Retests paused. Check or release manually.',
               )
-            : tr(`${ago(row.incident.retryAt)}复测`, `retest ${ago(row.incident.retryAt)}`)}
-        </div>
-      )}
-      {row.anomalies.length > 0 && !row.incident && (
-        <div className="model-note amber">
-          {tr('本时段指标异动：', 'Anomalies this slot: ')}
-          {row.anomalies.join('；')}
-        </div>
-      )}
-      {row.suggestion && (
-        <div className="model-note suggestion">
-          <span>
-            {tr(
-              `最近一次检测指向 ${row.suggestion}，它和目标指纹是同一模型的不同版本。确认是同一个模型的话，可以把它加为可接受的指纹。`,
-              `The last check pointed to ${row.suggestion}, another release of the expected model. If it is the same model, accept it as well.`,
-            )}
-          </span>
-          <button
-            type="button"
-            className="ctl"
-            disabled={!enabled || configuring}
-            onClick={() =>
-              actions.configure(row.line, { expected: [...row.expected, row.suggestion!] })
-            }
-          >
-            <Plus size={12} />
-            {tr(`接受 ${row.suggestion}`, `Accept ${row.suggestion}`)}
-          </button>
-        </div>
-      )}
-      {check?.error && checkOutcome(check) === 'inconclusive' && (
-        <div className="model-note muted clamp" title={check.error}>
-          {check.error}
-        </div>
-      )}
-      {!row.judgeable && (
-        <div className="model-note muted">
-          {tr(
-            '参考库里没有和这个名字对应的指纹，在右上角选择目标指纹后才能检测。',
-            'No reference matches this name; pick a fingerprint above to check it.',
-          )}
+            : row.incident.permanent
+              ? tr(
+                  `永久隔离：${row.incident.permanent.reason}。不再自动复测；打开常态监测或手动解除隔离可恢复复测`,
+                  `off for good: ${row.incident.permanent.reason}. No retest of its own accord; turn on always-watch or release it by hand`,
+                )
+              : tr(`${ago(row.incident.retryAt)}复测`, `retest ${ago(row.incident.retryAt)}`)}
         </div>
       )}
       {history && (
         <div className="model-history">
-          <CheckHistory line={row.line} stamp={check?.at || ''} />
+          <div className="detail-grid">
+            <section>
+              <strong>{tr('被动观测', 'Passive observations')}</strong>
+              <PassiveHistory row={row} />
+            </section>
+            <section>
+              <strong>{tr('主动检测', 'Active checks')}</strong>
+              <p>
+                {tr('目标指纹', 'Targets')} · {row.expected.join(' / ') || '—'}
+              </p>
+              <CheckHistory line={row.line} stamp={check?.at || ''} />
+            </section>
+          </div>
+          <details className="more-observations">
+            <summary>{tr('用量与近期请求详情', 'Usage and recent response details')}</summary>
+            {week && <p>{week}</p>}
+            {recent && <p>{recent}</p>}
+            {reference && <p>{reference}</p>}
+            {cached && (
+              <p>
+                {tr('7 天汇总', '7-day totals')} · {countText(cached)}
+              </p>
+            )}
+            {row.passive && (
+              <PassiveDetails data={row.passive} claude={/claude/i.test(row.model)} />
+            )}
+            <p>
+              {tr(
+                '协议特征只能说明响应格式兼容。缺少特征时家族未判定，不能据此推断换模。路由回退表示网关使用备用路径，上游回退表示响应声明了备用处理。',
+                'Features indicate protocol compatibility only. Missing evidence leaves the family unresolved. Route fallback is a gateway marker, upstream fallback comes from the response.',
+              )}
+            </p>
+          </details>
         </div>
       )}
     </div>
+  );
+}
+
+function familyText(d: NonNullable<UptimeSlot['observed']>) {
+  const labels = [
+    d.claudeFormat && `Claude ${d.claudeFormat}`,
+    d.geminiFormat && `Gemini ${d.geminiFormat}`,
+    d.codexFormat && `Codex ${d.codexFormat}`,
+  ].filter(Boolean);
+  return labels.length
+    ? tr('协议特征 ', 'Protocol ') + labels.join(' · ')
+    : tr('家族未判定', 'Family unresolved');
+}
+function PassiveHistory({ row }: { row: ModelView }) {
+  // Keep the history focused on intervals that actually contain traffic or observations.
+  const slots = [...row.slots]
+    .filter((slot) => Boolean(slot.observed?.total || slot.tries || slot.failed))
+    .reverse();
+  const [index, setIndex] = useState(1);
+  const pages = Math.ceil(slots.length / HISTORY_PAGE);
+  const page = Math.min(index, Math.max(1, pages));
+  return (
+    <>
+      <p>{tr('每 2 小时 · 与上方状态条对应', '2-hour intervals · same as uptime')}</p>
+      {row.passive && (
+        <p>
+          {tr('近 24 小时', 'Last 24h')} · {familyText(row.passive)} ·{' '}
+          {tr(`完成 ${row.passive.complete} 次`, `${row.passive.complete} completed`)}
+        </p>
+      )}
+      {slots.slice((page - 1) * HISTORY_PAGE, page * HISTORY_PAGE).map((slot) => {
+        const d = slot.observed;
+        const date = new Date(slot.from).toLocaleDateString(undefined, {
+          month: 'numeric',
+          day: 'numeric',
+        });
+        return (
+          <details className="timeline-row" key={slot.from}>
+            <summary>
+              <b>
+                {date} {hourMinute(slot.from)}–{hourMinute(slot.to)}
+              </b>
+              <span>
+                {d
+                  ? tr(`完成 ${d.complete}/${d.total}`, `Completed ${d.complete}/${d.total}`)
+                  : slot.tries
+                    ? tr(`请求 ${slot.tries}`, `${slot.tries} requests`)
+                    : tr('无请求', 'No traffic')}
+              </span>
+              <small>
+                {d ? familyText(d) : tr('无被动样本', 'No passive samples')}
+                {d?.mismatch
+                  ? tr(` · 型号差异 ${d.mismatch}`, ` · Model differences ${d.mismatch}`)
+                  : ''}
+                {d?.routeFallback
+                  ? tr(` · 路由回退 ${d.routeFallback}`, ` · Route fallback ${d.routeFallback}`)
+                  : ''}
+                {d?.modelFallback
+                  ? tr(` · 上游回退 ${d.modelFallback}`, ` · Upstream fallback ${d.modelFallback}`)
+                  : ''}
+                {d?.familyConflict
+                  ? tr(
+                      ` · 家族名冲突 ${d.familyConflict}`,
+                      ` · Family conflicts ${d.familyConflict}`,
+                    )
+                  : ''}
+                {slot.speed != null && ` · ${slot.speed.toFixed(1)} tok/s`}
+                {slot.hitRate != null &&
+                  tr(` · 缓存 ${share(slot.hitRate)}`, ` · Cache ${share(slot.hitRate)}`)}
+              </small>
+            </summary>
+            {d && <p>{countText(d)}</p>}
+            <p>
+              {tr('请求 / 失败', 'Requests / failed')} {slot.tries} / {slot.failed} ·{' '}
+              {slot.speed != null ? slot.speed.toFixed(1) + ' tok/s' : '—'} · {tr('首字', 'TTFT')}{' '}
+              {slot.ttft != null ? seconds(slot.ttft) : '—'} · {tr('缓存', 'Cache')}{' '}
+              {slot.hitRate != null ? share(slot.hitRate) : '—'}
+            </p>
+            {slot.anomalies.map((a, i) => (
+              <p key={i}>{a}</p>
+            ))}
+          </details>
+        );
+      })}
+      {!slots.length && <p>{tr('暂无时段记录', 'No intervals yet')}</p>}
+      {pages > 1 && <Pager page={page} pages={pages} busy={false} onPage={setIndex} />}
+    </>
   );
 }
 
@@ -1749,95 +2226,117 @@ function CheckHistory({
     );
   return (
     <div className="history">
-      <table className="checks">
-        <thead>
-          <tr>
-            <th>{tr('时间', 'Time')}</th>
-            {showLine && <th>{tr('线路', 'Line')}</th>}
-            <th>{tr('触发', 'Trigger')}</th>
-            <th>{tr('结果', 'Result')}</th>
-            <th>{tr('检测结果（概率）', 'Detected (probability)')}</th>
-            <th>{tr('目标指纹', 'Expected')}</th>
-            <th>{tr('样本 · 耗时', 'Samples · time')}</th>
-            <th>{tr('说明', 'Note')}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {checks.map((check) => {
-            const outcome = checkOutcome(check);
-            const key = `${check.line}@${check.at}`;
-            const expanded = open.has(key);
-            const truncated =
-              check.sampleStates?.filter((sample) => sample.state === 'truncated').length || 0;
-            return (
-              <React.Fragment key={key}>
-                <tr
-                  className={`check-row ${expanded ? 'open' : ''}`}
-                  aria-expanded={expanded}
-                  title={tr(
-                    '点击展开这条检测的请求与样本',
-                    'Click for this check’s requests and samples',
-                  )}
-                  onClick={() => toggle(key)}
-                >
-                  <td className="time">
-                    <span className="when">
-                      <CaretRight size={10} weight="bold" className={expanded ? 'rot' : ''} />
-                      {ago(check.at)}
-                    </span>
-                    <small>{clock(check.at)}</small>
-                  </td>
-                  {showLine && <td className="line">{check.name || check.line}</td>}
-                  <td>{triggerLabel(check.trigger)}</td>
-                  <td>
-                    <Badge
-                      tone={
-                        outcome === 'pass' ? 'green' : outcome === 'mismatch' ? 'black' : 'amber'
-                      }
-                    >
-                      {decisionLabel(check)}
-                    </Badge>
-                  </td>
-                  <td className="prediction">
-                    <span>
-                      {check.prediction || '—'}
-                      {check.prediction ? percentText(check.probability) : ''}
-                    </span>
-                    {check.candidates && check.candidates.length > 1 && (
-                      <small>
-                        {tr('其次', 'then')} {check.candidates[1].model}
-                        {percentText(check.candidates[1].probability)}
-                      </small>
+      {line ? (
+        checks.map((check) => (
+          <details className="timeline-row" key={check.line + check.at}>
+            <summary>
+              <b>{clock(check.at)}</b>
+              <span>{decisionLabel(check)}</span>
+              <small>
+                {triggerLabel(check.trigger)} · {check.prediction || '—'}{' '}
+                {check.probability != null ? share(check.probability) : ''} ·{' '}
+                {tr(`${check.samples} 个样本`, `${check.samples} samples`)}
+              </small>
+            </summary>
+            <p>
+              {tr('目标', 'Targets')} {(check.expected || []).join(' / ') || '—'} ·{' '}
+              {seconds(check.durationMs)}
+            </p>
+            {check.error && <p>{check.error}</p>}
+            <CheckDetails check={check} />
+          </details>
+        ))
+      ) : (
+        <table className="checks">
+          <thead>
+            <tr>
+              <th>{tr('时间', 'Time')}</th>
+              {showLine && <th>{tr('线路', 'Line')}</th>}
+              <th>{tr('触发', 'Trigger')}</th>
+              <th>{tr('结果', 'Result')}</th>
+              <th>{tr('检测结果（概率）', 'Detected (probability)')}</th>
+              <th>{tr('目标指纹', 'Expected')}</th>
+              <th>{tr('样本 · 耗时', 'Samples · time')}</th>
+              <th>{tr('说明', 'Note')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {checks.map((check) => {
+              const outcome = checkOutcome(check);
+              const key = `${check.line}@${check.at}`;
+              const expanded = open.has(key);
+              const truncated =
+                check.sampleStates?.filter((sample) => sample.state === 'truncated').length || 0;
+              return (
+                <React.Fragment key={key}>
+                  <tr
+                    className={`check-row ${expanded ? 'open' : ''}`}
+                    aria-expanded={expanded}
+                    title={tr(
+                      '点击展开这条检测的请求与样本',
+                      'Click for this check’s requests and samples',
                     )}
-                  </td>
-                  <td className="expected">{check.expected?.join(' / ') || '—'}</td>
-                  <td>
-                    {tr(`${check.samples} 个`, `${check.samples}`)}
-                    {check.durationMs ? ` · ${(check.durationMs / 1000).toFixed(1)}s` : ''}
-                    {truncated > 0 && (
-                      <small className="truncated">
-                        {tr(` · 截断 ${truncated}`, ` · ${truncated} truncated`)}
-                      </small>
-                    )}
-                  </td>
-                  <td className="error" title={check.error || ''}>
-                    {check.error && check.error.length > 42
-                      ? `${check.error.slice(0, 42)}…`
-                      : check.error || ''}
-                  </td>
-                </tr>
-                {expanded && (
-                  <tr className="check-detail-row">
-                    <td colSpan={showLine ? 8 : 7}>
-                      <CheckDetails check={check} />
+                    onClick={() => toggle(key)}
+                  >
+                    <td className="time">
+                      <span className="when">
+                        <CaretRight size={10} weight="bold" className={expanded ? 'rot' : ''} />
+                        {ago(check.at)}
+                      </span>
+                      <small>{clock(check.at)}</small>
+                    </td>
+                    {showLine && <td className="line">{check.name || check.line}</td>}
+                    <td>{triggerLabel(check.trigger)}</td>
+                    <td>
+                      <Badge
+                        tone={
+                          outcome === 'pass' ? 'green' : outcome === 'mismatch' ? 'black' : 'amber'
+                        }
+                      >
+                        {decisionLabel(check)}
+                      </Badge>
+                    </td>
+                    <td className="prediction">
+                      <span>
+                        {check.prediction || '—'}
+                        {check.prediction ? percentText(check.probability) : ''}
+                      </span>
+                      {check.candidates && check.candidates.length > 1 && (
+                        <small>
+                          {tr('其次', 'then')} {check.candidates[1].model}
+                          {percentText(check.candidates[1].probability)}
+                        </small>
+                      )}
+                    </td>
+                    <td className="expected">{check.expected?.join(' / ') || '—'}</td>
+                    <td>
+                      {tr(`${check.samples} 个`, `${check.samples}`)}
+                      {check.durationMs ? ` · ${(check.durationMs / 1000).toFixed(1)}s` : ''}
+                      {truncated > 0 && (
+                        <small className="truncated">
+                          {tr(` · 截断 ${truncated}`, ` · ${truncated} truncated`)}
+                        </small>
+                      )}
+                    </td>
+                    <td className="error" title={check.error || ''}>
+                      {check.error && check.error.length > 42
+                        ? `${check.error.slice(0, 42)}…`
+                        : check.error || ''}
                     </td>
                   </tr>
-                )}
-              </React.Fragment>
-            );
-          })}
-        </tbody>
-      </table>
+                  {expanded && (
+                    <tr className="check-detail-row">
+                      <td colSpan={showLine ? 8 : 7}>
+                        <CheckDetails check={check} />
+                      </td>
+                    </tr>
+                  )}
+                </React.Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
       <div className="history-foot">
         <span>
           {tr(
@@ -1859,7 +2358,7 @@ function CheckHistory({
   );
 }
 
-const HISTORY_PAGE = 20;
+const HISTORY_PAGE = 10;
 
 /** What one check's probe actually saw: each request, each reply, and the verdict. */
 type ProbeTry = NonNullable<LineCheck['tries']>[number];
@@ -2155,6 +2654,7 @@ function SettingsPage({ state, onPolicy }: { state: PageState; onPolicy: () => v
         </header>
         <SettingsForm state={state} />
       </section>
+      <MonitoringCard state={state} onSaved={onPolicy} />
       <PolicyCard policy={state.policy} enabled={state.enabled} onSaved={onPolicy} />
     </div>
   );
@@ -2218,6 +2718,235 @@ function NumberField({
   );
 }
 
+function ProviderMode({
+  state,
+  provider,
+  save,
+  busy,
+}: {
+  state: PageState;
+  provider: ProviderMonitoring;
+  save: (path: string, patch: object) => void;
+  busy: boolean;
+}) {
+  const follows =
+    provider.defaultMode === 'mixed'
+      ? tr('混合监控', 'Mixed')
+      : provider.defaultMode === 'passive'
+        ? tr('仅被动', 'Passive')
+        : tr('完整监控', 'Full');
+  const options = [
+    { value: 'inherit', label: tr(`跟随默认 · ${follows}`, `Default · ${follows}`) },
+    { value: 'full', label: tr('完整监控', 'Full monitoring') },
+    { value: 'passive', label: tr('仅被动监控', 'Passive only') },
+    { value: 'archived', label: tr('归档', 'Archived') },
+  ];
+  const explanation =
+    provider.mode === 'archived'
+      ? tr('仅保留用量，可手动检测。', 'Usage and manual checks only.')
+      : provider.mode === 'passive'
+        ? tr('仅观察现有请求，可手动检测。', 'Observe existing traffic and allow manual checks.')
+        : provider.mode === 'full'
+          ? tr(
+              '所有账号允许自动检测，覆盖订阅默认值。每轮 3 个请求，消耗额度并可能触发账号限制。',
+              'Automatic checks override subscription defaults. Three requests per round consume quota and may trigger account restrictions.',
+            )
+          : tr(
+              'API Key 默认自动检测，登录账号跟随全局设置。选择完整监控可单独开启订阅自动检测，每轮消耗 3 次请求。',
+              'API keys default to automatic checks. Logins follow global settings. Full monitoring overrides this and sends three requests per round.',
+            );
+  return (
+    <>
+      {' '}
+      {provider && (
+        <SetRow title={tr('此 Provider 的监控方式', 'Provider monitoring mode')} hint={explanation}>
+          <AppMenu
+            label={tr(`${provider.name} 监控方式`, `Monitoring mode for ${provider.name}`)}
+            options={options}
+            value={provider.mode}
+            disabled={busy || !state.enabled}
+            onChange={(mode) => {
+              if (mode !== provider.mode)
+                void save('api/providers/config', { id: provider.id, mode });
+            }}
+          />
+        </SetRow>
+      )}
+    </>
+  );
+}
+function MonitoringCard({ state, onSaved }: { state: PageState; onSaved: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState('');
+  const [selected, setSelected] = useState(boot().initialProvider || '');
+  const allow = !!state.policy.subscriptionProbes;
+  const save = async (path: string, patch: object) => {
+    setBusy(true);
+    setProblem('');
+    try {
+      await api(path, patch);
+      await onSaved();
+    } catch (e) {
+      setProblem(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const providers = useMemo(
+    () =>
+      state.monitoring
+        .map((p) => ({
+          value: p.id,
+          label: p.name === p.id ? p.name : `${p.name} · ${p.id}`,
+        }))
+        .sort((a, b) => a.label.localeCompare(b.label)),
+    [state.monitoring],
+  );
+  const provider =
+    state.monitoring.find((p) => p.id === selected) ??
+    (state.monitoring.length === 1 ? state.monitoring[0] : undefined);
+  return (
+    <section className="group set-card">
+      <header className="set-head">
+        <h2>{tr('全局监控设置', 'Global monitoring settings')}</h2>
+        <p>
+          {tr(
+            '在「监控概览」按 Provider 分组，点击卡片齿轮即可配置监控方式和各线路指纹。',
+            'In Overview, group by provider and open the gear on a card to edit monitoring and line fingerprints.',
+          )}
+        </p>
+      </header>
+      <SetRow
+        title={tr('订阅账号默认自动检测指纹', 'Default automatic checks for subscriptions')}
+        hint={tr(
+          '仅影响跟随默认设置的登录账号。每轮并发 3 个请求，会消耗额度，可能触发账号限制。',
+          'Applies only to signed-in accounts following the default. Each round sends three concurrent requests, consumes quota and may trigger account restrictions.',
+        )}
+      >
+        <Toggle
+          on={allow}
+          label={tr('允许', 'Allow')}
+          hint={tr('自动检测订阅账号', 'Automatically check subscription accounts')}
+          disabled={!state.enabled || busy}
+          onChange={(subscriptionProbes) => void save('api/policy', { subscriptionProbes })}
+        />
+      </SetRow>
+      <SetRow
+        title={tr('Magpie 请求记录', 'Local request archive')}
+        hint={tr(
+          '原始请求由 Magpie 的「用量 → 请求存档」管理。插件按两小时保存计数，不另存对话或签名。',
+          'Magpie manages raw requests under Usage. The plugin stores two-hour counts without messages or signatures.',
+        )}
+      >
+        <Badge tone={state.archiveStatus === 'ready' ? 'green' : 'muted'}>
+          {!state.enabled
+            ? tr('未启动', 'Off')
+            : state.archiveStatus === 'ready'
+              ? tr('已读取', 'Ready')
+              : state.archiveStatus === 'reading'
+                ? tr('读取中', 'Reading')
+                : state.archiveStatus === 'error'
+                  ? tr('读取异常', 'Read error')
+                  : tr('未找到记录', 'No archive')}
+        </Badge>
+      </SetRow>
+      <details className="provider-fallback">
+        <summary>{tr('被动监控项目与原始字段', 'Passive signals and source fields')}</summary>
+        {[
+          [
+            'GPT / Codex',
+            'codex.response.metadata · response.created.response.model · openai-model · x-openai-model',
+            tr(
+              '对比请求与返回型号。型号一致仍不能证明能力没有变化。',
+              'Compare requested and reported models. Matching names cannot establish capability.',
+            ),
+          ],
+          [
+            'GPT / Codex',
+            'safety_buffering · x-codex-safety-buffering-enabled · reasoning_tokens',
+            tr(
+              '区分实际缓冲与能力通告。同档位思考用量仅供观察。',
+              'Separate observed buffering from advertised support. Reasoning trends are contextual.',
+            ),
+          ],
+          [
+            'Gemini',
+            'candidates[].content.parts[].thoughtSignature',
+            tr(
+              '原生响应中的思考签名。中转转换后可能不可见。',
+              'Native thought signature. Protocol conversion can hide it.',
+            ),
+          ],
+          [
+            'Claude',
+            'thinking.signature · signature_delta · reasoning.encrypted_content',
+            tr(
+              '识别思考块格式与签名复用。兼容格式不能证明具体型号，缺失也不能排除 Claude。',
+              'Inspect thinking format and reuse. Presence cannot prove a specific model, and absence does not rule out Claude.',
+            ),
+          ],
+          [
+            'Claude',
+            'native_thinking_replay_mismatch · model_binding_mismatch',
+            tr(
+              '回传错误也可能来自中转协议转换。',
+              'Replay errors can also result from protocol conversion.',
+            ),
+          ],
+          [
+            tr('通用 · 含 DeepSeek', 'All models · including DeepSeek'),
+            'served · ttft_ms · cache_read · reasoning · upstream',
+            tr(
+              '观察型号、延迟、缓存、思考用量及重试。仅凭这些数据无法判定量化或能力下降。',
+              'Model name, latency, cache, reasoning and retries cannot establish quantization or a loss of capability.',
+            ),
+          ],
+        ].map(([name, fields, description]) => (
+          <div className="pref-line" key={fields}>
+            <strong>{name}</strong>
+            <p>{description}</p>
+            <code>{fields}</code>
+          </div>
+        ))}
+      </details>
+      <details className="provider-fallback">
+        <summary>{tr('查找未显示的 Provider', 'Find a provider outside the overview')}</summary>
+        <SetRow
+          title={tr('选择 Provider', 'Select provider')}
+          hint={tr(
+            `共 ${providers.length} 个，可按名称或 ID 搜索。`,
+            `${providers.length} providers. Search by name or ID.`,
+          )}
+        >
+          <SearchMenu
+            label={tr('选择 Provider', 'Select provider')}
+            options={providers}
+            value={provider?.id ?? ''}
+            none={
+              providers.length
+                ? tr('搜索 Provider', 'Search providers')
+                : tr('暂无 Provider', 'No providers')
+            }
+            placeholder={tr('搜索名称或 ID', 'Search name or ID')}
+            empty={tr('没有匹配的 Provider', 'No matching providers')}
+            disabled={busy || !providers.length}
+            onChange={(id) => {
+              setSelected(id);
+              setProblem('');
+            }}
+          />
+        </SetRow>
+        {provider && <ProviderMode state={state} provider={provider} save={save} busy={busy} />}
+      </details>
+      {problem && (
+        <div role="alert" className="model-note amber">
+          {problem}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function PolicyCard({
   policy,
   enabled,
@@ -2248,16 +2977,16 @@ function PolicyCard({
         <h2>{tr('永久隔离', 'Off for good')}</h2>
         <p>
           {tr(
-            '隔离的线路每 2 小时复测一次。满足下面任一条件时改为永久隔离：这把 Key 的这个模型保持关闭，不再自动复测。按 7 天内的 2 小时时段计算，每个时段看它最后一次检测结论。开了常态监测的线路不会永久隔离；对永久隔离的线路打开常态监测，或手动解除隔离，都会恢复复测。',
-            'A quarantined line is retested every two hours. Meeting either rule below turns it off for good: the model stays off this key and is not retested of its own accord. Rules read the two-hour slots of the last seven days, each by its last verdict. A line set to always watch is never off for good; turning always-watch on, or releasing it by hand, brings the retests back.',
+            '开启自动检测的隔离线路每 2 小时复测一次。满足下面任一条件时改为永久隔离：这把 Key 的这个模型保持关闭，不再自动复测。按 7 天内的 2 小时时段计算，每个时段看它最后一次检测结论。开了常态监测的线路不会永久隔离；对永久隔离的线路打开常态监测，或手动解除隔离，都会恢复复测。',
+            'With automatic checks enabled, quarantined lines are retested every two hours. Meeting either rule below turns it off for good: the model stays off this key and is not retested of its own accord. Rules read the two-hour slots of the last seven days, each by its last verdict. A line set to always watch is never off for good; turning always-watch on, or releasing it by hand, brings the retests back.',
           )}
         </p>
       </header>
       <SetRow
         title={tr('连续不符', 'In a row')}
         hint={tr(
-          '最近连续这么多个检测过的时段都是指纹不符（探针一直打不通也算不符）；中间通过一次就重新计数。默认 6 个，即连续 12 小时复测都不符。',
-          'This many judged slots in a row ended on a mismatch (probes that never get through count as one); a pass starts the count again. 6 by default: twelve hours of retests.',
+          '最近连续这么多个检测过的时段都是指纹不符；中间通过一次就重新计数。默认 6 个，即连续 12 小时复测都不符。',
+          'This many judged slots in a row ended on a mismatch; a pass starts the count again. 6 by default: twelve hours of retests.',
         )}
       >
         <NumberField
@@ -2527,8 +3256,8 @@ function AboutDialog({ version, onClose }: { version?: string; onClose: () => vo
         </p>
         <p className="hint">
           {tr(
-            '监控实际在用的 provider/模型：在用线路每 20 分钟测一次指纹；每 5 分钟把指标和上次通过检测前的参考段比，异动就提前检测；回复自称其他模型时立即隔离再检测，会话内缓存连续冷掉也立即检测。指纹是唯一判定标准，不符即通过管理 API 隔离该模型，之后每个两小时时段复测一次。',
-            'Watches the provider/models in use: a line in use is fingerprinted every 20 minutes; every 5 minutes its figures are held against the stretch before its last pass, and an anomaly checks it early; a reply that names another model quarantines it at once and checks it, as cold misses in a conversation check it. The fingerprint is the only verdict, and a mismatch quarantines the model through the management API, retested once every two-hour slot.',
+            '被动监控读取用量和请求存档。完整监控还会定时检测指纹，出现异动时可提前检测。只有明确的指纹不符才会触发自动隔离。订阅账号默认只做被动监控。',
+            'Passive monitoring reads usage and request archives. Full monitoring also runs scheduled and anomaly-triggered fingerprints. Only a conclusive mismatch can quarantine a line. Subscription accounts default to passive monitoring.',
           )}
         </p>
         <p>

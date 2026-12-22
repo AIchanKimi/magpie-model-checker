@@ -94,9 +94,7 @@ provider. `MAGPIE_FINGERPRINT_USAGE` overrides the default
 `~/.config/magpie/usage.jsonl`. It reads new lines every 2 seconds and judges each
 row as it comes: a reply whose `served` names another model by Magpie's own
 rules (first taken from `internal/usage/served.go` `Swapped`, now kept on their own in `src/served.ts`, plus the
-`name` the provider's model list gives the model) quarantines the line at once
-and probes it; two cold misses in one conversation (`session`) within 10 minutes
-probe it. Every 15 seconds it looks for a 5-minute window that has ended and not
+`name` the provider's model list gives the model) can schedule a fingerprint check. Two cold misses in one conversation (`session`) within 10 minutes can also schedule one. Both require automatic checks to be allowed. Every 15 seconds it looks for a 5-minute window that has ended and not
 been judged, 30 seconds after it ends, on the requests that ended in it (`t` is
 when Magpie started a request; the row is written when it ends, at `t + ms`),
 against the requests before the line's last passing check, tier by tier
@@ -141,9 +139,9 @@ These calls are used:
   read only, to notify when every member of a group is quarantined.
 
 The page's own API adds `GET /api/policy` and `POST /api/policy`
-(`{ streak: { on, count }, share: { on, share, coverage } }`, defaults 6 / 0.5 / 0.5;
+(`{ subscriptionProbes?: boolean, streak: { on, count }, share: { on, share, coverage } }`, defaults 6 / 0.5 / 0.5;
 `coverage` is the share of the week's 84 slots that must have a verdict before the share rule applies)
-for the off-for-good policy. Each slot counts by its last conclusive check.
+for automatic login checks and permanent quarantine. In inherited mode, logins follow `subscriptionProbes` (default off), API keys allow automatic checks and unknown types stay passive. Explicit `full` enables checks on a resolved entry regardless of the login default. Passive providers and archived lines do not run unattended checks. A manual check on such a line allows one round and preserves existing quarantine state. Each slot counts by its last conclusive check.
 
 No usage call is made: the swap rules run on each row in the plugin, so a swap
 is caught as soon as its row is logged.
@@ -164,13 +162,36 @@ and the probe declares itself with `User-Agent: magpie/…` so the route headers
 survive. Both headers are compared with the claimed line. If they are absent the
 route check is skipped, and the fingerprint verdict alone decides. The
 fingerprint verdict is the only enforcement trigger; anomalies only schedule a
-check. A probe error, a routing mismatch or a top probability under 60% is no
-verdict and is retried at once, up to three rounds per two-hour slot. A round
-whose requests all answered 2xx but produced no scoreable sample is the
-exception: the line answered, but unusably, so it is a fingerprint mismatch
-(quarantine and notify). Rounds whose requests all reached the upstream and
-failed, through the slot's three rounds or followed by Magpie resting the key,
-are the other: the line is `unreachable`, which counts as a mismatch.
+check. A verdict needs three complete samples and a reliable scored prediction.
+Partial, truncated, unscorable and unknown results end the current attempt without a verdict.
+Transport failures, misrouting and low confidence can retry up to three rounds
+on automatically monitored lines. Unreachable and low-confidence outcomes
+remain inconclusive even after all retries.
+
+The passive reader looks for `request-archive/YYYY-MM-DD/*.json` next to
+`usage.jsonl`. It joins final usage rows to calls by route ID, provider,
+time (less than one second apart) and response ID when available. It skips
+ambiguous matches, probes and files over 16 MiB. Only the last 24 hours are
+summarized. Native Claude thinking blocks and Magpie's converted Responses
+items are inspected on the response side only. Repeated frames within one
+reply count once. Signature metadata is observational and cannot authenticate
+a model. No archive content is replayed. The overview exposes counters and
+model labels, with no request text, signature or digest.
+
+The initial Responses model takes priority over later echoes. The final
+upstream response and archived `codex.response.metadata` headers are checked
+separately. Advertised buffering support and its candidate model do not
+count as observed buffering. A truncated archive can contribute initial
+events and headers, never a completed signature sample. The archive trend
+compares up to two groups of 20 completed responses at the same effort.
+Usage windows also show median reasoning tokens without requiring archives.
+
+Passive counters share the monthly two-hour slot files with usage. A per-slot archive modification-time checkpoint avoids recounting unchanged files across restarts. Backfilled files older than this checkpoint may be missed. Signature hashes remain in memory only.
+
+In `monitoring`, `mode` stores the provider preference. When it is `inherit`,
+`defaultMode` gives the effective policy for the current credentials and
+subscription switch (`full`, `mixed` or `passive`). The other preferences
+override that default. Individual archived lines stay excluded.
 
 `GET admin/providers` carries each key's rest (`keyList[].rest`: `why`,
 `status`, `until`, `by`, `model`, `error`). Lines carry it as `rest` for the
@@ -212,12 +233,12 @@ offline scoring.
 Under the data directory, `monitor/` holds the plugin's own state, written
 atomically with owner-only permissions and never pruned:
 
-| File                   | Contents                                                                                                                                                 |
-| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `incidents.json`       | Active quarantines with the allow lists to restore, and every released one                                                                               |
-| `settings.json`        | Per line: fingerprints, always watch, quarantine on mismatch, archived (`archived`) or kept by hand (`kept`); per provider: archived                     |
-| `checks/YYYY-MM.jsonl` | Every check with its trigger, the fingerprints it was judged against and the top candidates. A legacy `checks.jsonl` is migrated and renamed `.migrated` |
-| `slots/YYYY-MM.json`   | Per line and two-hour slot (even Shanghai hours): tries, failures, probe tries, median TTFT and speed, cache tokens, self-named swaps, anomalies         |
+| File                   | Contents                                                                                                                                                                      |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `incidents.json`       | Active quarantines with the allow lists to restore, and every released one                                                                                                    |
+| `settings.json`        | Per line: fingerprints, always watch, quarantine on mismatch, archived (`archived`) or kept by hand (`kept`); per provider: archived or passive, plus the subscription policy |
+| `checks/YYYY-MM.jsonl` | Every check with its trigger, the fingerprints it was judged against and the top candidates. A legacy `checks.jsonl` is migrated and renamed `.migrated`                      |
+| `slots/YYYY-MM.json`   | Per line and two-hour slot (even Shanghai hours): tries, failures, probe tries, median TTFT and speed, cache tokens, self-named swaps, anomalies                              |
 
 Per-request samples are kept in memory for eight days and rebuilt from
 `usage.jsonl` at start; slot totals stay on disk. These files are independent
@@ -227,16 +248,16 @@ strip is derived from slots, checks and incidents.
 The page talks to the service with a bearer token injected into its boot
 document:
 
-| Endpoint                                          | Purpose                                                                                                                                                                                                                                                                                               |
-| ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/overview`                               | `?scope=main\|archive\|none` (default all): the lines not archived, the archived ones, or none; with `summary` counts over all lines, states, settings, status strips, archive reasons and bank state. A slot with nothing in it is sent as its span alone, `from/to` (`unpackPageState` rebuilds it) |
-| `GET /api/lines/checks?line=&page=&limit=&until=` | A numbered page of check records, newest first; `until` pins the list, `newer` counts the checks after it                                                                                                                                                                                             |
-| `POST /api/lines/check`                           | Queue `{ line }` or `{ lines: [] }`; answers `{ queued }` at once                                                                                                                                                                                                                                     |
-| `POST /api/lines/config`                          | `{ line, expected?, always?, enforce?, archived? }`; `expected` is up to 20 bank models, `null` re-matches; `archived` archives; `archived: false` also keeps a line archived by itself in the main list                                                                                              |
-| `POST /api/providers/config`                      | `{ id, archived, all? }`; `archived` archives the provider; `all` with `archived: false` also unarchives every line of it                                                                                                                                                                             |
-| `POST /api/lines/unquarantine`                    | `{ line }`: restore the saved allow lists                                                                                                                                                                                                                                                             |
-| `POST /api/bank/check`                            | Check the reference bank for an update now                                                                                                                                                                                                                                                            |
-| `GET /api/lines`                                  | The monitor's raw snapshot                                                                                                                                                                                                                                                                            |
+| Endpoint                                          | Purpose                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/overview`                               | `?scope=main\|archive\|none` (default all): the lines not archived, the archived ones, or none; with `summary` counts over all lines, provider `monitoring`, `archiveStatus`, line `automatic` and optional `passive` summaries, settings, status strips, archive reasons and bank state. A slot with nothing in it is sent as its span alone, `from/to` (`unpackPageState` rebuilds it) |
+| `GET /api/lines/checks?line=&page=&limit=&until=` | A numbered page of check records, newest first; `until` pins the list, `newer` counts the checks after it                                                                                                                                                                                                                                                                                |
+| `POST /api/lines/check`                           | Queue `{ line }` or `{ lines: [] }`; answers `{ queued }` at once                                                                                                                                                                                                                                                                                                                        |
+| `POST /api/lines/config`                          | `{ line, expected?, always?, enforce?, archived? }`; `expected` is up to 20 bank models, `null` re-matches; `archived` archives; `archived: false` also keeps a line archived by itself in the main list                                                                                                                                                                                 |
+| `POST /api/providers/config`                      | `{ id, mode: "inherit" \| "full" \| "passive" \| "archived" }` or `{ id, archived, all? }`; `archived` archives the provider; `all` with `archived: false` also unarchives every line of it                                                                                                                                                                                              |
+| `POST /api/lines/unquarantine`                    | `{ line }`: restore the saved allow lists                                                                                                                                                                                                                                                                                                                                                |
+| `POST /api/bank/check`                            | Check the reference bank for an update now                                                                                                                                                                                                                                                                                                                                               |
+| `GET /api/lines`                                  | The monitor's raw snapshot                                                                                                                                                                                                                                                                                                                                                               |
 
 The service checks the reference bank at start and every 24 hours. It compares
 the cached detector SHA-256 with `bundle.json` and downloads the new snapshot

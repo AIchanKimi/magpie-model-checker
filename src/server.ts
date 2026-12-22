@@ -317,14 +317,28 @@ export async function startServer(input: Options = {}, hooks: ServerHooks = {}) 
             if (typeof body.archived === 'boolean') patch.archived = body.archived;
             response = json(await monitor.configure(line, patch));
           } else if (path === '/api/providers/config' && req.method === 'POST') {
-            const body = await bodyOf<{ id?: unknown; archived?: unknown; all?: unknown }>(req);
+            const body = await bodyOf<{
+              id?: unknown;
+              mode?: unknown;
+              archived?: unknown;
+              all?: unknown;
+            }>(req);
             if (typeof body.id !== 'string' || !body.id)
               return json({ error: 'id is required' }, 400, cors);
             if (!monitor.enabled)
               return json({ error: monitor.reason || 'Monitoring is off.' }, 409, cors);
+            if (
+              body.mode !== undefined &&
+              body.mode !== 'inherit' &&
+              body.mode !== 'full' &&
+              body.mode !== 'passive' &&
+              body.mode !== 'archived'
+            )
+              return json({ error: 'Invalid monitoring mode' }, 400, cors);
             response = json(
               await monitor.configureProvider(body.id, {
-                archived: body.archived === true,
+                mode: body.mode,
+                archived: typeof body.archived === 'boolean' ? body.archived : undefined,
                 all: body.all === true,
               }),
             );

@@ -40,7 +40,7 @@ export const squash = (id: string) => id.replace(/[.\-_ ]/g, '');
 /** EffortFamily: the model an id with an effort word after it is a level of. */
 export function effortFamily(id: string) {
   for (const word of EFFORT_WORDS)
-    if (id.endsWith(`-${word}`) && id.length > word.length + 1)
+    if ((id.endsWith(`-${word}`) || id.endsWith(`_${word}`)) && id.length > word.length + 1)
       return id.slice(0, -(word.length + 1));
   return id;
 }
@@ -129,6 +129,26 @@ export function groupRouted(sent: string, served: string) {
   return served.trim() !== '' && (id.startsWith('group/') || id.startsWith('auto/'));
 }
 
+// A deployment can add the effort to either side of a dated or regional id.
+// Keep explicit, different tiers distinct; "max" can also be a real model name.
+function effortAlias(a: string, b: string) {
+  const strip = (id: string) => {
+    const regional = id.replace(REGION_TAIL, '');
+    const family = /^claude[-_]/.test(regional)
+      ? effortFamily(regional.replace(/[-_](?:max|thinking)$/, ''))
+      : effortFamily(regional);
+    return { base: bareModel(family), tagged: family !== regional };
+  };
+  const left = strip(a),
+    right = strip(b);
+  return (
+    left.tagged !== right.tagged &&
+    (sameSpelled(left.base, right.base) ||
+      vendorAlias(left.base, right.base) ||
+      regionTail(left.base, right.base))
+  );
+}
+
 /** Swapped: served is another model than sent, however dated, pinned or prefixed. */
 export function swapped(sent: string, served: string) {
   const a = bareModel(sent);
@@ -138,7 +158,7 @@ export function swapped(sent: string, served: string) {
     b !== '' &&
     squash(a) !== squash(b) &&
     a !== 'auto' &&
-    squash(bareModel(effortFamily(a))) !== squash(b) &&
+    !effortAlias(a, b) &&
     !groupRouted(sent, served) &&
     !servingName(sent, served) &&
     !relayRenamed(sent, served) &&
